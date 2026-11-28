@@ -4,11 +4,14 @@ from typing import Optional
 
 from nonebot import logger, on_command
 from nonebot.adapters import Bot as BaseBot, Event as BaseEvent, Message as BaseMessage
+from nonebot.adapters.qq import GroupMessageCreateEvent
 from nonebot.matcher import current_bot, current_event, current_matcher
-from nonebot.params import CommandArg, Depends
-from nonebot.permission import SUPERUSER
+from nonebot.params import Command, CommandArg, Depends
 from nonebot.rule import Rule, to_me
 from nonebot_plugin_alconna.uniseg import Image, Reply, UniMessage, UniMsg, image_fetch
+
+from src.plugin_adapters.context import BOT_ADMIN
+from src.plugin_routing import register_feature
 
 from .bg_provider import BgData, bg_preloader
 from .collectors import collect_all
@@ -21,8 +24,12 @@ def check_empty_arg_rule(arg: BaseMessage = CommandArg()):
     return not arg.extract_plain_text()
 
 
+def is_status_alias(event: BaseEvent, cmd: tuple[str, ...] = Command()):
+    return not isinstance(event, GroupMessageCreateEvent) or cmd != ("状态",)
+
+
 def trigger_rule():
-    rule = Rule(check_empty_arg_rule)
+    rule = Rule(check_empty_arg_rule, is_status_alias)
     if config.ps_need_at:
         rule = rule & to_me()
     return rule
@@ -33,8 +40,9 @@ stat_matcher = on_command(
     _cmd,
     aliases=set(_alias),
     rule=trigger_rule(),
-    permission=SUPERUSER if config.ps_only_su else None,
+    permission=BOT_ADMIN if config.ps_only_su else None,
 )
+register_feature(stat_matcher, "picstatus", stateless=True)
 
 
 async def _msg_pic(msg: UniMsg) -> Optional[BgData]:

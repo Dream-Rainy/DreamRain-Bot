@@ -173,7 +173,10 @@ async def test_natural_language_ambiguous_alias_selects_song_or_cancels(app, see
         await ctx.run()
     wait_for_choice = natural_language._wait_for_choice_text
     async def short_wait(**kwargs):
-        return await wait_for_choice(**kwargs, timeout_seconds=0.01)
+        # Only the timeout case needs a short deadline. The other cases dispatch a real reply.
+        if choice is None:
+            kwargs["timeout_seconds"] = 0.01
+        return await wait_for_choice(**kwargs)
     monkeypatch.setattr(natural_language, "_wait_for_choice_text", short_wait)
     monkeypatch.setattr(natural_language, "send_with", reply)
     monkeypatch.setattr(arcade, "load_song_jacket_bytes", jacket)
@@ -509,3 +512,154 @@ async def test_alias_add_selects_target_from_real_reply(app, seeded_song_db, mon
         assert request.payload["scope"] == ("game_song" if specified_game else "work")
         assert request.payload["origin_game"] == ("sdvx" if specified_game else None)
         assert request.payload["text"] == "新简称"
+
+
+@pytest.mark.parametrize("mode", ["qq-group", "qq-at", "qq-private", "onebot-group"])
+async def test_natural_song_question_replies_once_on_the_selected_transport(
+    app, loaded_chiffon_bot, seeded_song_db, qq_transport, monkeypatch, mode,
+):
+    from src.plugin_routing import restrict_legacy_matchers
+    from src.qq_identity import GroupBinding
+    from tests.fixtures.qq import qq_message
+    from tests.nonebot.test_entertainment import full_group
+
+    # Arrange an exact title in the temporary catalog, with both bots receiving group traffic.
+    title = "セツナトリップ"
+    query = f"{title}是什么歌"
+    song_id = await _import_song("sdvx", title=title)
+    official, sent = qq_transport
+    onebot = Bot(Adapter(nonebot.get_driver()), self_id="10000")
+    old_messages = []
+
+    async def record_onebot(_bot, api, **params):
+        if api == "set_msg_emoji_like":
+            return {}
+        if api.startswith("send_"):
+            old_messages.append(params["message"])
+            return {"message_id": 995}
+        raise AssertionError(api)
+
+    monkeypatch.setattr(onebot.adapter, "_call_api", record_onebot)
+    restrict_legacy_matchers([loaded_chiffon_bot])
+    delivery = "onebot" if mode == "onebot-group" else "qq"
+    route = await GroupBinding.create(
+        legacy_group="456", app_id=official.self_id, group_openid="group-007", delivery=delivery,
+    )
+    incoming = (
+        qq_message(mode == "qq-at", query) if mode in {"qq-at", "qq-private"}
+        else full_group(official, query, "natural-question")
+    )
+
+    # Act
+    try:
+        async with app.test_matcher(list(loaded_chiffon_bot.matcher)) as ctx:
+            if mode != "qq-private":
+                ctx.receive_event(onebot, _group_event(query, 943))
+            ctx.receive_event(official, incoming)
+    finally:
+        await route.delete()
+
+    # Assert the selected bot sends the detail for the exact title and binds it to the request.
+    detail = f"曲名: {title} ({song_id})"
+    if delivery == "onebot":
+        (reply,) = old_messages
+        assert str(reply[0].data["id"]) == "943"
+        assert detail in reply.extract_plain_text()
+        assert sent == []
+    else:
+        (path, packet), = sent
+        target = "users/000123" if mode == "qq-private" else "groups/group-007"
+        assert path == f"/v2/{target}/messages"
+        assert packet["msg_id"] == incoming.id and detail in packet["content"]
+        assert old_messages == []
+
+
+async def test_official_private_natural_queries_share_the_catalog_and_ignore_conversation(
+    app, loaded_chiffon_bot, seeded_song_db, qq_transport, monkeypatch,
+):
+    from src.plugin_routing import restrict_legacy_matchers
+    from src.plugins.chiffon_bot.integrations.lxns.client import lxns_client
+    from tests.fixtures.qq import qq_message
+
+    # Arrange one arcade song and its supported catalog site.
+    title = "セツナトリップ"
+    song_id = await _import_song("sdvx", title=title, artist="Last Note.")
+    bot, sent = qq_transport
+
+    async def sites(**_kwargs):
+        return [{"gameCode": "sdvx"}]
+
+    monkeypatch.setattr(lxns_client.data.catalog.arcade_songs, "sites", sites)
+    restrict_legacy_matchers([loaded_chiffon_bot])
+    texts = ("刚才放的是哪首歌啊", f"{title}在哪些游戏里？", "Last Note. 在 sdvx 里有哪些歌", f"查歌 sdvx {title}")
+
+    # Act
+    async with app.test_matcher(list(loaded_chiffon_bot.matcher)) as ctx:
+        for index, text in enumerate(texts):
+            event = qq_message(False, text).model_copy(update={"id": f"natural-private-{index}"})
+            ctx.receive_event(bot, event)
+
+    # Assert each supported phrase returns its own result and conversation produces no reply.
+    assert [p for p, _ in sent] == ["/v2/users/000123/messages"] * 3
+    assert [packet["msg_id"] for _, packet in sent] == [f"natural-private-{index}" for index in (1, 2, 3)]
+    assert [packet["content"].splitlines()[0] for _, packet in sent] == [
+        f"《{title}》在 1 个游戏中找到，共 1 条曲目记录：",
+        "[sdvx] 曲师名包含“Last Note.”的歌曲（1 首）：",
+        "[sdvx] 曲目详情",
+    ]
+    assert f"[sdvx] [{song_id}] {title}" in sent[0][1]["content"]
+
+
+@pytest.mark.parametrize("deny_keyboard", [False, True], ids=["without-intent", "denied"])
+async def test_official_natural_song_selection_requires_the_original_author_and_group(
+    app, loaded_chiffon_bot, seeded_song_db, qq_transport, monkeypatch, deny_keyboard,
+):
+    from nonebot.drivers import Response
+    from nonebot.message import handle_event
+    from src.plugin_routing import restrict_legacy_matchers
+    from src.plugins.chiffon_bot.app.commands import natural_language
+    from src.qq_identity import GroupBinding
+    from tests.nonebot.test_entertainment import full_group
+
+    # Arrange an ambiguous alias and a group served by the official bot.
+    await _import_song("sdvx", aliases=["same nickname"])
+    selected = await _import_song("sdvx", title="Different Work", aliases=["same nickname"], native="2")
+    bot, sent = qq_transport
+    monkeypatch.setattr(bot.bot_info.intent, "interaction", deny_keyboard)
+    rejected = []
+    route = await GroupBinding.create(
+        legacy_group="456", app_id=bot.self_id, group_openid="group-007", delivery="qq",
+    )
+    restrict_legacy_matchers([loaded_chiffon_bot])
+    matcher = _find_matcher(natural_language, "handle_cross_game_song_query")
+    transport = bot.adapter.request
+
+    async def reply_to_menu(request):
+        if request.url.path.endswith("/messages") and request.json.get("keyboard"):
+            rejected.append(request.url.path)
+            return Response(403, content=b'{"code":304057,"message":"not allowed custom keyboard"}')
+        receipt = await transport(request)
+        if request.url.path == "/v2/groups/group-007/messages" and "回复选项序号" in request.json.get("content", ""):
+            other_user = full_group(bot, "1", "choice-other-user")
+            other_user.author.member_openid = "member-B"
+            other_room = full_group(bot, "1", "choice-other-room").model_copy(update={"group_openid": "group-other"})
+            await handle_event(bot, other_user)
+            await handle_event(bot, other_room)
+            await handle_event(bot, full_group(bot, "2", "choice-original-author"))
+        return receipt
+
+    monkeypatch.setattr(bot.adapter, "request", reply_to_menu)
+
+    # Act via the real dispatcher so the dialogue matcher can register after the menu opens.
+    try:
+        with app.provider.context({matcher.priority: [matcher]}):
+            await handle_event(bot, full_group(bot, "same nickname是什么歌", "natural-ambiguous"))
+    finally:
+        await route.delete()
+
+    # Assert only the requester's reply in the original group selects the second entry.
+    assert rejected == (["/v2/groups/group-007/messages"] if deny_keyboard else [])
+    assert [path for path, _ in sent] == ["/v2/groups/group-007/messages"] * 2
+    assert f"2. sdvx [{selected}]" in sent[0][1]["content"]
+    assert f"曲名: Different Work ({selected})" in sent[1][1]["content"]
+    assert sent[1][1]["msg_id"] == "natural-ambiguous"

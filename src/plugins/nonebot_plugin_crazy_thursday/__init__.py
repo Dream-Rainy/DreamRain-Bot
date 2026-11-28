@@ -8,6 +8,9 @@ from nonebot.matcher import Matcher
 from nonebot.params import Depends, RegexStr
 from nonebot.plugin import PluginMetadata
 
+from src.command_syntax import command_pattern, strip_command_start
+from src.plugin_routing import register_feature
+
 __plugin_version__ = "v0.2.8"
 __plugin_usages__ = f"""
 KFC疯狂星期四 {__plugin_version__}
@@ -26,8 +29,10 @@ __plugin_meta__ = PluginMetadata(
     },
 )
 
-crazy_cn = on_regex(pattern=r"^疯狂星期\S$", priority=15)
-crazy_jp = on_regex(pattern=r"^狂乱\S曜日$", priority=15)
+crazy_cn = on_regex(pattern=command_pattern(r"疯狂星期\S"), priority=15)
+crazy_jp = on_regex(pattern=command_pattern(r"狂乱\S曜日"), priority=15)
+for matcher in (crazy_cn, crazy_jp):
+    register_feature(matcher, "crazy_thursday", stateless=True)
 
 
 async def get_weekday_cn(arg: Annotated[str, RegexStr()]) -> str:
@@ -35,7 +40,7 @@ async def get_weekday_cn(arg: Annotated[str, RegexStr()]) -> str:
 
 
 async def get_weekday_jp(arg: Annotated[str, RegexStr()]) -> str:
-    return arg[2]
+    return strip_command_start(arg)[2]
 
 
 @crazy_cn.handle()

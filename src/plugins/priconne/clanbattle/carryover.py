@@ -23,27 +23,6 @@ def _manual(record):
     return value if type(value) in (int, float) and value in (0, .5, 1) else None
 
 
-def _units(record):
-    meta = record.get("settlement")
-    owners = meta.get("unit_owners") if isinstance(meta, dict) else None
-    if not isinstance(owners, list) or not 1 <= len(owners) <= 5:
-        return frozenset(), None
-    own, possible, ids = set(), set(), set()
-    for item in owners:
-        if not isinstance(item, dict) or type(item.get("unit_id")) is not int or item["unit_id"] <= 0:
-            return frozenset(), None
-        uid, owner = item["unit_id"], item.get("viewer_id")
-        if uid in ids:
-            return frozenset(), None
-        ids.add(uid)
-        if type(owner) is not int or owner <= 0:
-            possible.add(uid)
-        elif str(owner) == str(record["pcrid"]):
-            own.add(uid)
-            possible.add(uid)
-    return frozenset(own), frozenset(possible)
-
-
 def _fallback(records, status, reason):
     verdicts = []
     for record in records:
@@ -54,7 +33,7 @@ def _fallback(records, status, reason):
         verdicts.append(dict(flag=flag, kind_status="manual" if manual is not None else "observed" if short else "pending",
                              kind_issue=reason if flag is None or status == "conflict" else "",
                              extended_seconds=seconds, carry_source=None, carry_sources=()))
-    return dict(records=verdicts, inventory=dict(status=status, reason=reason, seconds={}, total=None))
+    return dict(records=verdicts, inventory=dict(status=status, reason=reason, seconds={}, total=None), count=None)
 
 
 def analyse_day(records, *, complete, ordered=True):
@@ -89,23 +68,19 @@ def analyse_day(records, *, complete, ordered=True):
         return _fallback(records, "order", "出刀顺序待核验")
     if not complete:
         return _fallback(records, "incomplete", "历史覆盖待核验")
-    evidence = [_units(record) for record in records]
+    # 公开战绩的 viewer_id 无法区分出刀者自有角色和借来的支援角色。
     # 正常起刀次数、未消耗的(秒数, 来源序号)、逐刀类型、逐刀补偿来源。
     states = {(0, (), (), ())}
-    used = frozenset()
     for index, record in enumerate(records):
         start, killed, manual = record.get("remain_time"), record.get("killed"), _manual(record)
         meta = record.get("settlement")
         selected = meta.get("manual_source") if isinstance(meta, dict) else None
         if type(start) is not int or not 1 <= start <= 90:
             return _fallback(records, "incomplete", "起始秒数待核验")
-        own, _ = evidence[index]
-        reused = own & used
-        used |= own
         next_states = set()
         normal_flags = (manual,) if manual in (0, 1) else (1,) if killed is True else (0,) if killed is False else (0, 1)
         for starts, tokens, flags, sources in states:
-            if start == 90 and manual != .5 and starts < 3 and not reused:
+            if start == 90 and manual != .5 and starts < 3:
                 for flag in normal_flags:
                     if (flag == 0 and killed is True) or (flag == 1 and killed is False):
                         continue
@@ -115,8 +90,7 @@ def analyse_day(records, *, complete, ordered=True):
                 for position, (length, origin) in enumerate(tokens):
                     if selected is not None and records[origin].get("id") != selected:
                         continue
-                    allowed = evidence[origin][1]
-                    if (length is None or length == start) and (allowed is None or reused <= allowed):
+                    if length is None or length == start:
                         next_states.add((starts, tokens[:position] + tokens[position + 1:],
                                          flags + (.5,), sources + (origin,)))
         if not next_states:
@@ -145,5 +119,11 @@ def analyse_day(records, *, complete, ordered=True):
     lengths = {length for _, tokens, _, _ in states for length, _ in tokens}
     amounts = {length: (min(sum(token[0] == length for token in state[1]) for state in states),
                         max(sum(token[0] == length for token in state[1]) for state in states)) for length in lengths}
-    total = min(len(state[1]) for state in states), max(len(state[1]) for state in states)
-    return dict(records=verdicts, inventory=dict(status="ok", reason="", seconds=amounts, total=total))
+    remaining = [len(tokens) for _, tokens, _, _ in states]
+    starts = [starts for starts, _, _, _ in states]
+    # 未使用的每份补偿相当于半刀尚未结算。
+    equivalent = [starts - len(tokens) / 2 for starts, tokens, _, _ in states]
+    count = dict(normal_starts=(min(starts), max(starts)), equivalent=(min(equivalent), max(equivalent)),
+                 records=len(records))
+    inventory = dict(status="ok", reason="", seconds=amounts, total=(min(remaining), max(remaining)))
+    return dict(records=verdicts, inventory=inventory, count=count)

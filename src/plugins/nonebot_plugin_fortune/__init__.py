@@ -1,25 +1,25 @@
-from typing import Annotated
+import asyncio
+from datetime import date
 
-from nonebot import on_command, on_fullmatch, on_regex, require
-from nonebot.adapters.onebot.v11 import (
-    GROUP,
-    GROUP_ADMIN,
-    GROUP_OWNER,
-    GroupMessageEvent,
-    Message,
-    MessageSegment,
-)
+from nonebot import on_command, on_regex, require
+from nonebot.adapters import Bot
+from nonebot.adapters.onebot.v11 import MessageSegment
 from nonebot.log import logger
 from nonebot.matcher import Matcher
-from nonebot.params import CommandArg, Depends, RegexStr
-from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 
-from .config import FortuneConfig, FortuneThemesDict
+from src.platform_identity import active
+from src.plugin_adapters.context import GROUP_ADMIN, Group, GroupEvent
+from src.plugin_adapters.fortune import existing_slip, room_theme, set_theme
+from src.command_syntax import command_pattern, strip_command_start
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter import identity, send_to_event
+from .config import FortuneConfig, FortuneThemesDict, fortune_config
 from .data_source import FortuneManager, fortune_manager
+from .utils import drawing
 
 require("nonebot_plugin_apscheduler")
-from nonebot_plugin_apscheduler import scheduler  # isort:skip
+from nonebot_plugin_apscheduler import scheduler
 
 __fortune_version__ = "v0.4.12"
 __fortune_usages__ = f"""
@@ -44,164 +44,84 @@ __plugin_meta__ = PluginMetadata(
     },
 )
 
-general_divine = on_command("今日运势", aliases={"抽签", "运势", "jrrp", "jrys"}, permission=GROUP, priority=8)
-specific_divine = on_regex(r"^[^/]\S+抽签$", permission=GROUP, priority=8)
-limit_setting = on_regex(r"^指定(.*?)签$", permission=GROUP, priority=8)
-change_theme = on_regex(
-    r"^设置(.*?)签$",
-    permission=SUPERUSER | GROUP_ADMIN | GROUP_OWNER,
-    priority=8,
-    block=True,
-)
-reset_themes = on_regex(
-    "^重置(抽签)?主题$",
-    permission=SUPERUSER | GROUP_ADMIN | GROUP_OWNER,
-    priority=8,
-    block=True,
-)
-themes_list = on_fullmatch("主题列表", permission=GROUP, priority=8, block=True)
-show_themes = on_regex("^查看(抽签)?主题$", permission=GROUP, priority=8, block=True)
-
-
-@show_themes.handle()
-async def _(event: GroupMessageEvent):
-    gid: str = str(event.group_id)
-    theme: str = fortune_manager.get_group_theme(gid)
-    await show_themes.finish(f"当前群抽签主题：{FortuneThemesDict[theme][0]}")
+general_divine = on_command("今日运势", aliases={"抽签", "运势", "jrrp", "jrys"}, priority=8)
+specific_divine = on_regex(command_pattern(r"([^/\s]+)抽签"), priority=8)
+limit_setting = on_regex(command_pattern(r"指定(.+?)签"), priority=8)
+change_theme = on_regex(command_pattern(r"设置(.+?)签"), permission=GROUP_ADMIN, priority=8, block=True)
+reset_themes = on_regex(command_pattern(r"重置(?:抽签)?主题"), permission=GROUP_ADMIN, priority=8, block=True)
+themes_list = on_regex(command_pattern(r"主题列表"), priority=8, block=True)
+show_themes = on_regex(command_pattern(r"查看(?:抽签)?主题"), priority=8, block=True)
+for command in (general_divine, specific_divine, limit_setting, change_theme, reset_themes, themes_list, show_themes):
+    register_feature(command, "fortune", native=True)
 
 
 @themes_list.handle()
-async def _(event: GroupMessageEvent):
-    msg: str = FortuneManager.get_available_themes()
-    await themes_list.finish(msg)
+async def _(event: GroupEvent):
+    await themes_list.finish(FortuneManager.get_available_themes())
 
 
-@general_divine.handle()
-async def _(event: GroupMessageEvent, args: Annotated[Message, CommandArg()]):
-    arg: str = args.extract_plain_text()
-
-    if "帮助" in arg[-2:]:
-        await general_divine.finish(__fortune_usages__)
-
-    gid: str = str(event.group_id)
-    uid: str = str(event.user_id)
-
-    is_first, image_file = fortune_manager.divine(gid, uid, None, None)
-    if image_file is None:
-        await general_divine.finish("今日运势生成出错……")
-
-    if not is_first:
-        msg = MessageSegment.text("你今天抽过签了，再给你看一次哦🤗\n") + MessageSegment.image(
-            image_file
-        )
-    else:
-        logger.info(f"User {uid} | Group {gid} 占卜了今日运势")
-        msg = MessageSegment.text("✨今日运势✨\n") + MessageSegment.image(image_file)
-
-    await general_divine.finish(msg, at_sender=True)
+@show_themes.handle()
+async def _(subjects: Group):
+    async with identity.get_session() as db:
+        theme = await room_theme(db, fortune_config.fortune_path, subjects.group)
+    await show_themes.finish(f"当前群抽签主题：{FortuneThemesDict[theme][0]}")
 
 
-@specific_divine.handle()
-async def _(
-    matcher: Matcher, event: GroupMessageEvent, user_themes: Annotated[str, RegexStr()]
-):
-    user_theme: str = user_themes[:-2]
-    if len(user_theme) < 1:
-        await matcher.finish("输入参数错误")
-
-    for theme in FortuneThemesDict:
-        if user_theme in FortuneThemesDict[theme]:
-            if not FortuneManager.theme_enable_check(theme):
-                await specific_divine.finish("该抽签主题未启用~")
-            else:
-                gid: str = str(event.group_id)
-                uid: str = str(event.user_id)
-
-                is_first, image_file = fortune_manager.divine(gid, uid, theme, None)
-                if image_file is None:
-                    await specific_divine.finish("今日运势生成出错……")
-
-                if not is_first:
-                    msg = MessageSegment.text(
-                        "你今天抽过签了，再给你看一次哦🤗\n"
-                    ) + MessageSegment.image(image_file)
-                else:
-                    logger.info(f"User {uid} | Group {gid} 占卜了今日运势")
-                    msg = MessageSegment.text("✨今日运势✨\n") + MessageSegment.image(
-                        image_file
-                    )
-
-            await specific_divine.finish(msg, at_sender=True)
-
-    await specific_divine.finish("还没有这种抽签主题哦~")
-
-
-async def get_user_arg(matcher: Matcher, args: Annotated[str, RegexStr()]) -> str:
-    arg: str = args[2:-1]
-    if len(arg) < 1:
-        await matcher.finish("输入参数错误")
-
-    return arg
+def find_theme(value):
+    return next((name for name, aliases in FortuneThemesDict.items() if value in aliases), None)
 
 
 @change_theme.handle()
-async def _(
-    event: GroupMessageEvent, user_theme: Annotated[str, Depends(get_user_arg)]
-):
-    gid: str = str(event.group_id)
-
-    for theme in FortuneThemesDict:
-        if user_theme in FortuneThemesDict[theme]:
-            if not fortune_manager.divination_setting(theme, gid):
-                await change_theme.finish("该抽签主题未启用~")
-            else:
-                await change_theme.finish("已设置当前群抽签主题~")
-
-    await change_theme.finish("还没有这种抽签主题哦~")
-
-
-@limit_setting.handle()
-async def _(event: GroupMessageEvent, limit: Annotated[str, Depends(get_user_arg)]):
-    logger.warning("指定签底抽签功能将在 v0.5.x 弃用")
-
-    gid: str = str(event.group_id)
-    uid: str = str(event.user_id)
-
-    if limit == "随机":
-        is_first, image_file = fortune_manager.divine(gid, uid, None, None)
-        if image_file is None:
-            await limit_setting.finish("今日运势生成出错……")
-    else:
-        spec_path = fortune_manager.specific_check(limit)
-        if not spec_path:
-            await limit_setting.finish("还不可以指定这种签哦，请确认该签底对应主题开启或图片路径存在~")
-        else:
-            is_first, image_file = fortune_manager.divine(gid, uid, None, spec_path)
-            if image_file is None:
-                await limit_setting.finish("今日运势生成出错……")
-
-    if not is_first:
-        msg = MessageSegment.text("你今天抽过签了，再给你看一次哦🤗\n") + MessageSegment.image(
-            image_file
-        )
-    else:
-        logger.info(f"User {uid} | Group {gid} 占卜了今日运势")
-        msg = MessageSegment.text("✨今日运势✨\n") + MessageSegment.image(image_file)
-
-    await limit_setting.finish(msg, at_sender=True)
-
-
 @reset_themes.handle()
-async def _(event: GroupMessageEvent):
-    gid: str = str(event.group_id)
-    if not fortune_manager.divination_setting("random", gid):
-        await reset_themes.finish("重置群抽签主题失败！")
+async def _(matcher: Matcher, subjects: Group, event: GroupEvent):
+    reset = type(matcher) is reset_themes
+    theme = "random" if reset else find_theme(strip_command_start(event.get_plaintext().strip())[2:-1])
+    if not theme:
+        await matcher.finish("还没有这种抽签主题哦~")
+    if not FortuneManager.theme_enable_check(theme):
+        await matcher.finish("该抽签主题未启用~")
+    async with identity.get_session() as db, db.begin():
+        await set_theme(db, subjects.group, theme)
+    await matcher.finish("已重置当前群抽签主题为随机~" if reset else "已设置当前群抽签主题~")
 
-    await reset_themes.finish("已重置当前群抽签主题为随机~")
+
+@general_divine.handle()
+@specific_divine.handle()
+@limit_setting.handle()
+async def _(matcher: Matcher, bot: Bot, event: GroupEvent, subjects: Group):
+    text = strip_command_start(event.get_plaintext().strip())
+    theme = specific = None
+    if type(matcher) is general_divine and text.endswith("帮助"):
+        await matcher.finish(__fortune_usages__)
+    if type(matcher) is specific_divine:
+        theme = find_theme(text[:-2])
+        if not theme or not FortuneManager.theme_enable_check(theme):
+            await matcher.finish("还没有这种抽签主题或该主题未启用~")
+    if type(matcher) is limit_setting and text[2:-1] != "随机":
+        specific = fortune_manager.specific_check(text[2:-1])
+        if not specific:
+            await matcher.finish("还不可以指定这种签哦，请确认该签底对应主题开启或图片路径是否存在~")
+    root = fortune_config.fortune_path
+    async with identity.get_session() as db, db.begin():
+        room = await active(db, subjects.group, "group")
+        user = await active(db, subjects.user, "user")
+        today = date.today()
+        path = await existing_slip(db, root, room, user, today)
+        repeat = path is not None
+        if not repeat:
+            theme = theme or await room_theme(db, root, room)
+            try:
+                drawn = await asyncio.to_thread(drawing, room, user, theme, specific)
+                path = drawn.rename(drawn.with_name(f"{today}_{room}_{user}.png"))
+            except (OSError, ValueError):
+                logger.exception("运势图片生成失败")
+                await matcher.finish("今日运势生成出错……")
+        data = path.read_bytes()
+    message = MessageSegment.text("你今天抽过签了，再给你看一次哦🤗\n" if repeat else "✨今日运势✨\n")
+    await send_to_event(bot, event, message + MessageSegment.image(data), at_sender=True)
+    await matcher.finish()
 
 
-# 清空昨日生成的图片
 @scheduler.scheduled_job("cron", hour=0, minute=0, misfire_grace_time=60)
-async def _():
+async def expire_slips():
     FortuneManager.clean_out_pics()
-    logger.info("昨日运势图片已清空！")

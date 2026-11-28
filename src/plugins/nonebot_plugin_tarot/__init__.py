@@ -1,9 +1,15 @@
 from nonebot import on_command, on_regex
-from nonebot.adapters.onebot.v11 import Bot
-from nonebot.adapters.onebot.v11.event import GroupMessageEvent, MessageEvent
+from nonebot.adapters import Bot, Event
+from nonebot.adapters.onebot.v11.event import GroupMessageEvent
 from nonebot.matcher import Matcher
-from nonebot.permission import SUPERUSER
+from nonebot.params import RegexGroup
+from nonebot.adapters.qq import C2CMessageCreateEvent
 from nonebot.plugin import PluginMetadata
+
+from src.command_syntax import command_pattern
+from src.plugin_adapters.context import BOT_ADMIN
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.sender import send_to_event
 
 from .data_source import tarot_manager
 
@@ -26,12 +32,16 @@ __plugin_meta__ = PluginMetadata(
 
 divine = on_command(cmd="占卜", priority=7)
 tarot = on_command(cmd="塔罗牌", priority=7)
+register_feature(divine, "tarot", stateless=True)
+register_feature(tarot, "tarot", stateless=True)
 chain_reply_switch = on_regex(
-    pattern=r"^(开启|启用|关闭|禁用)群聊转发(模式)?$", permission=SUPERUSER, priority=7, block=True)
+    pattern=command_pattern(r"(开启|启用|关闭|禁用)群聊转发(?:模式)?"),
+    permission=BOT_ADMIN, priority=7, block=True)
+register_feature(chain_reply_switch, "tarot", stateless=True)
 
 
 @divine.handle()
-async def general_divine(bot: Bot, matcher: Matcher, event: MessageEvent):
+async def general_divine(bot: Bot, matcher: Matcher, event: Event):
     arg: str = event.get_plaintext()
 
     if "帮助" in arg[-2:]:
@@ -41,25 +51,21 @@ async def general_divine(bot: Bot, matcher: Matcher, event: MessageEvent):
 
 
 @tarot.handle()
-async def _(matcher: Matcher, event: MessageEvent):
+async def _(bot: Bot, matcher: Matcher, event: Event):
     arg: str = event.get_plaintext()
 
     if "帮助" in arg[-2:]:
         await matcher.finish(__tarot_usages__)
 
     msg = await tarot_manager.onetime_divine()
-    await matcher.finish(msg)
+    await send_to_event(bot, event, msg)
 
 
 @chain_reply_switch.handle()
-async def _(event: GroupMessageEvent):
-    arg: str = event.get_plaintext()
-
-    if arg[:2] == "开启" or arg[:2] == "启用":
-        tarot_manager.switch_chain_reply(True)
-        msg = "占卜群聊转发模式已开启~"
-    else:
-        tarot_manager.switch_chain_reply(False)
-        msg = "占卜群聊转发模式已关闭~"
-
-    await chain_reply_switch.finish(msg)
+async def set_chain_reply(event: GroupMessageEvent | C2CMessageCreateEvent, group: tuple = RegexGroup()):
+    enabled = group[0] in {"开启", "启用"}
+    tarot_manager.switch_chain_reply(enabled)
+    mode = "开启" if enabled else "关闭"
+    if isinstance(event, C2CMessageCreateEvent):
+        await chain_reply_switch.finish(f"OneBot 占卜群聊转发模式已{mode}。")
+    await chain_reply_switch.finish(f"占卜群聊转发模式已{mode}~")

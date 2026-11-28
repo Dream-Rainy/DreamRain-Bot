@@ -44,3 +44,53 @@ def test_context_marks_private_when_group_is_missing():
     assert ctx.group_id is None
     assert ctx.is_group is False
     assert ctx.is_private is True
+
+
+def test_qq_group_at_keeps_the_group_and_member_openids():
+    from tests.fixtures.qq import qq_message
+
+    event = qq_message(True, "/mai.song missing")
+
+    ctx = PlatformContext.from_event(event)
+
+    assert (ctx.platform, ctx.is_group, ctx.is_private) == ("qq", True, False)
+    assert (ctx.group_id, ctx.user_id, ctx.message_id) == ("group-007", "member-A", "msg-0007")
+
+
+def test_qq_private_keeps_leading_zeroes_in_the_friend_openid():
+    from tests.fixtures.qq import qq_message
+
+    event = qq_message(False, "/chuni.song 1")
+
+    ctx = PlatformContext.from_event(event)
+
+    assert (ctx.platform, ctx.is_group, ctx.is_private) == ("qq", False, True)
+    assert (ctx.group_id, ctx.user_id, ctx.message_id) == (None, "000123", "msg-0007")
+
+
+def test_official_numeric_openid_does_not_inherit_a_onebot_superuser():
+    from nonebot.adapters.qq import Adapter
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.permission_admin.privilege import PrivilegeLevel, resolve_user_level
+    from tests.fixtures.qq import qq_message
+
+    event = qq_message(False, "/mai.song 1")
+    event.author.id = event.author.user_openid = "123"
+    bot = SimpleNamespace(adapter=Adapter, config=SimpleNamespace(superusers={"123"}))
+
+    level = resolve_user_level(event, PermissionManager(), bot)
+
+    assert level == PrivilegeLevel.PRIVATE
+
+
+def test_group_identity_keeps_the_receiving_app_and_the_member_scope(qq_transport):
+    from tests.fixtures.qq import qq_message
+
+    bot, _ = qq_transport
+    event = qq_message(True, "/今天吃什么")
+
+    ctx = PlatformContext.from_event(event, bot)
+
+    assert (ctx.platform, ctx.bot_id, ctx.group_id, ctx.user_id) == (
+        "qq", "test-app", "group-007", "member-A",
+    )

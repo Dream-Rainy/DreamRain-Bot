@@ -59,9 +59,11 @@ _POWER_LEVEL_BY_NAME: dict[str, int] = {
 def resolve_user_level(event: Event, mgr: "PermissionManager", bot: Any = None) -> PrivilegeLevel:
     """解析用户在当前事件上下文中的特权等级。"""
     uid = get_user_id(event)
+    keys = getattr(event, "_dreamrain_legacy_keys", None)
+    business_uid = int(keys.qq) if keys and keys.qq and keys.qq.isdecimal() else uid
 
     # 1. 全局黑名单
-    if uid is not None and uid in mgr._global_blacklist:
+    if business_uid is not None and business_uid in mgr._global_blacklist:
         return PrivilegeLevel.BLACK
 
     # 2. SUPERUSER
@@ -69,18 +71,26 @@ def resolve_user_level(event: Event, mgr: "PermissionManager", bot: Any = None) 
         try:
             adapter_name = bot.adapter.get_name().split(maxsplit=1)[0].lower()
             superusers = bot.config.superusers
-            if f"{adapter_name}:{uid}" in superusers or str(uid) in superusers:
+            from nonebot.adapters.qq.event import Event as QQEvent
+            from src.qq_identity import official_superuser
+            if isinstance(event, QQEvent):
+                if official_superuser(bot, event):
+                    return PrivilegeLevel.SUPERUSER
+            elif f"{adapter_name}:{uid}" in superusers or (isinstance(uid, int) and str(uid) in superusers):
                 return PrivilegeLevel.SUPERUSER
         except Exception:
             pass
 
     # 3. 全局白名单
-    if uid is not None and uid in mgr._global_whitelist:
+    if business_uid is not None and business_uid in mgr._global_whitelist:
         return PrivilegeLevel.WHITE
 
     # 4. 群角色
     gid = get_group_id(event)
     if gid is not None:
+        from nonebot.adapters.qq import GroupMessageCreateEvent
+        if isinstance(event, GroupMessageCreateEvent):
+            return _POWER_LEVEL_BY_NAME[event.author.member_role]
         sender = getattr(event, "sender", None)
         if sender is not None:
             role = getattr(sender, "role", None)

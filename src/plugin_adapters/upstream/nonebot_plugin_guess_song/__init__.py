@@ -1,0 +1,333 @@
+from pkgutil import extend_path
+
+__path__ = extend_path(__path__, __name__)
+
+import random
+import asyncio
+import os
+import logging
+
+from nonebot import get_driver, logger
+from nonebot import on_startswith, on_command, on_fullmatch, on_message
+from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.params import Startswith
+from nonebot.matcher import Matcher
+from nonebot.adapters import Message as BaseMessage
+from src.command_syntax import command_names
+from src.plugin_adapters.context import GROUP_ADMIN as ADMIN
+from src.plugin_adapters.guess_song import (
+    GameEvent, GameReply, clear_old_scores, clip_folder, configure, game_disabled,
+    push_ranks, rank_text, round_in_progress, today,
+)
+from nonebot.plugin import PluginMetadata, require
+from nonebot.params import CommandArg
+
+from .libraries.utils import to_bytes_io, filter_random, song_txt, isplayingcheck, split_id_from_path, fault_tips
+from .libraries.music_model import game_alias_map_reverse, total_list, chart_preload_path, gameplay_list, continuous_stop, game_alias_map, alias_dict
+from .config import *
+from .libraries import *
+
+require('nonebot_plugin_apscheduler')
+
+from nonebot_plugin_apscheduler import scheduler
+
+__plugin_meta__ = PluginMetadata(
+    name="maimai猜歌小游戏",
+    description="音游猜歌游戏插件，提供开字母、听歌猜曲、谱面猜歌、猜曲绘、线索猜歌等游戏",
+    usage="/猜歌帮助",
+    type="application",
+    config=Config,
+    homepage="https://github.com/apshuang/nonebot-plugin-guess-song",
+    supported_adapters={"~onebot.v11", "~qq"},
+)
+
+driver = get_driver()
+@driver.on_startup
+async def _():
+    await init_listen_guess_list()
+    logger.success('听歌猜曲加载完成')
+    await init_chart_guess_info()
+    await init_chart_pool_by_existing_files(chart_preload_path, general_charts_pool, True)
+    logger.success('谱面猜歌加载完成')
+
+open_song = on_startswith(command_names("开歌", "猜歌"), priority=3, ignorecase=True, block=True, rule=round_in_progress)
+open_song_without_prefix = on_message(rule=round_in_progress, priority=10)
+stop_game = on_fullmatch(command_names("不玩了", "不猜了"), priority=5)
+stop_game_force = on_fullmatch(command_names("强制停止"), priority=5)
+stop_continuous = on_fullmatch(command_names('停止'), priority=5)
+top_three = on_command('前三', priority=5)
+guess_random = on_command('随机猜歌', priority=5)
+continuous_guess_random = on_command('连续随机猜歌', priority=5)
+help_guess = on_command('猜歌帮助', priority=5)
+charter_names = on_command('查看谱师', priority=5)
+enable_guess_game = on_command('开启猜歌', priority=5, permission=ADMIN)
+disable_guess_game = on_command('关闭猜歌', priority=5, permission=ADMIN)
+
+for passive_matcher in (guess_open, open_song, open_song_without_prefix):
+    passive_matcher.ordinary_group_message = True
+
+
+@help_guess.handle()
+async def _(matcher: GameReply):
+    if font_path.is_file():
+        await matcher.finish(MessageSegment.image(to_bytes_io(guess_help_message)))
+    await matcher.finish(guess_help_message)
+
+@charter_names.handle()
+async def _(event: GameEvent, matcher: GameReply):
+    await matcher.finish("\n".join(", ".join(names) for names in charterlist.values()))
+
+
+@guess_random.handle()
+async def _(event: GameEvent, matcher: GameReply, args: BaseMessage = CommandArg()):
+    if len(total_list.music_list) == 0:
+        await matcher.finish("本插件还没有配置好static资源噢，请让bot主尽快到 https://github.com/apshuang/nonebot-plugin-guess-song 下载资源吧！")
+    group_id = str(event.group_id)
+    game_name = "random"
+    if await game_disabled(group_id, game_name):
+        await matcher.finish(f"本群禁用了{game_alias_map[game_name]}游戏，请联系管理员使用“/开启猜歌 {game_alias_map[game_name]}”来开启游戏吧！")
+    params = args.extract_plain_text().strip().split()
+    await isplayingcheck(group_id, matcher)
+    choice = random.randint(1, 5)
+    if choice == 1:
+        await guess_cover_handler(group_id, matcher, params)
+    elif choice == 2:
+        await clue_guess_handler(group_id, matcher, params)
+    elif choice == 3:
+        await listen_guess_handler(group_id, matcher, params)
+    elif choice == 4:
+        await guess_chart_request(event, matcher, args)
+    elif choice == 5:
+        await maidle_guess_handler(group_id, matcher, params)
+    elif choice == 6:
+        await note_guess_handler(group_id, matcher, params)
+
+@continuous_guess_random.handle()
+async def _(event: GameEvent, matcher: GameReply, args: BaseMessage = CommandArg()):
+    if len(total_list.music_list) == 0:
+        await matcher.finish("本插件还没有配置好static资源噢，请让bot主尽快到 https://github.com/apshuang/nonebot-plugin-guess-song 下载资源吧！")
+    group_id = str(event.group_id)
+    game_name = "random"
+    if await game_disabled(group_id, game_name):
+        await matcher.finish(f"本群禁用了{game_alias_map[game_name]}游戏，请联系管理员使用“/开启猜歌 {game_alias_map[game_name]}”来开启游戏吧！")
+    params = args.extract_plain_text().strip().split()
+    await isplayingcheck(group_id, matcher)
+    if not filter_random(total_list.music_list, params, 1):
+        await matcher.finish(fault_tips, reply_message=True)
+    await matcher.send('连续随机猜歌已开启，发送\"停止\"以结束')
+    continuous_stop[group_id] = 1
+
+    charts_pool = None
+    # 此处开始preload一些谱面（如果是有参数的）
+    if len(params) != 0:
+        # 有参数的连续谱面猜歌
+        valid_music = filter_random(chart_total_list, params, 10)  # 至少需要有10首歌，不然失去“猜”的价值
+        if not valid_music:
+            continuous_stop.pop(group_id)
+            await matcher.finish(fault_tips)
+
+        groupID_params_map[group_id] = params
+        sub_path_name = clip_folder(event.group_id, params)
+        param_charts_pool.setdefault(sub_path_name, [])
+        charts_pool = param_charts_pool[sub_path_name]
+
+        # 先进行检验，查看旧的charts_pool里的文件是否都还存在（未被删除）
+        charts_already_old = []
+        for (question_clip_path, answer_clip_path) in charts_pool:
+            if not os.path.isfile(question_clip_path) or not os.path.isfile(answer_clip_path):
+                charts_already_old.append((question_clip_path, answer_clip_path))
+        for (question_clip_path, answer_clip_path) in charts_already_old:
+            charts_pool.remove((question_clip_path, answer_clip_path))
+            logging.info(f"删除了过时的谱面：{question_clip_path}")
+        make_param_chart_task = asyncio.create_task(make_param_chart_video(group_id, params))
+    else:
+        charts_pool = general_charts_pool
+
+
+    while continuous_stop.get(group_id):
+        if gameplay_list.get(group_id) is None:
+            choice = random.randint(1, 5)
+            if choice == 1:
+                await guess_cover_handler(group_id, matcher, params)
+            elif choice == 2:
+                await clue_guess_handler(group_id, matcher, params)
+            elif choice == 3:
+                await listen_guess_handler(group_id, matcher, params)
+            elif choice == 4:
+                for i in range(30):
+                    if len(charts_pool) > 0:
+                        break
+                    await asyncio.sleep(1)
+                if len(charts_pool) == 0:
+                    continuous_stop.pop(group_id)
+                    if groupID_params_map.get(group_id):
+                        groupID_params_map.pop(group_id)
+                    await matcher.finish("bot主的电脑太慢啦，过了30秒还没有一个谱面制作出来！建议vivo50让我换电脑！", reply_message=True)
+                (question_clip_path, answer_clip_path) = charts_pool.pop(random.randint(0, len(charts_pool) - 1))
+                await guess_chart_handler(group_id, matcher, question_clip_path, answer_clip_path, params)
+                await asyncio.sleep(2)
+            elif choice == 5:
+                await maidle_guess_handler(group_id, matcher, params)
+                await asyncio.sleep(2)
+            elif choice == 6:
+                await note_guess_handler(group_id, matcher, params)
+                await asyncio.sleep(2)
+        if continuous_stop[group_id] > 3:
+            continuous_stop.pop(group_id)
+            if groupID_params_map.get(group_id):
+                groupID_params_map.pop(group_id)
+            await matcher.finish('没人猜了？ 那我下班了。')
+        await asyncio.sleep(1)
+
+
+async def open_song_dispatcher(matcher: GameReply, song_name, user_id, group_id, ignore_tag=False):
+    if gameplay_list[group_id].get("open_character"):
+        await character_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+    elif gameplay_list[group_id].get("listen"):
+        await listen_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+    elif gameplay_list[group_id].get("cover"):
+        await cover_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+    elif gameplay_list[group_id].get("clue"):
+        await clue_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+    elif gameplay_list[group_id].get("chart"):
+        await chart_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+    elif gameplay_list[group_id].get("note"):
+        await note_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+    elif gameplay_list[group_id].get("maidle"):
+        await maidle_open_song_handler(matcher, song_name, group_id, user_id, ignore_tag)
+
+@open_song.handle()
+async def open_song_handler(event: GameEvent, matcher: GameReply, start: str = Startswith()):
+    song_name = event.get_plaintext().lower()[len(start):].strip()
+    if song_name == "":
+        await matcher.finish("无效的请求，请使用格式：开歌xxxx（xxxx 是歌曲名称）", reply_message=True)
+    await open_song_dispatcher(matcher, song_name, event.user_id, str(event.group_id))
+
+
+@open_song_without_prefix.handle()
+async def open_song_without_prefix_handler(event: GameEvent, matcher: GameReply):
+    # 直接输入曲名也可以视作答题，但是答题错误的话不返回任何信息（防止正常聊天也被视作答题）
+    song_name = event.get_plaintext().strip().lower()
+    if song_name == "" or alias_dict.get(song_name) is None:
+        return
+    await open_song_dispatcher(matcher, song_name, event.user_id, str(event.group_id), True)
+
+
+@stop_game_force.handle()
+async def _(event: GameEvent, matcher: GameReply):
+    # 中途停止的处理函数
+    group_id = str(event.group_id)
+    if gameplay_list.get(group_id):
+        gameplay_list.pop(group_id)
+    if continuous_stop.get(group_id):
+        continuous_stop.pop(group_id)
+    if groupID_params_map.get(group_id):
+        groupID_params_map.pop(group_id)
+    await matcher.finish("已强行停止当前游戏")
+
+
+@stop_game.handle()
+async def _(event: GameEvent, matcher: GameReply):
+    # 中途停止的处理函数
+    group_id = str(event.group_id)
+    if gameplay_list.get(group_id) is not None:
+        now_playing_game = list(gameplay_list[group_id].keys())[0]
+        if now_playing_game == "open_character":
+            message = open_character_message(group_id, early_stop = True)
+            await matcher.finish(message)
+        elif now_playing_game in ["listen", "cover", "clue"]:
+            music = gameplay_list[group_id].get(now_playing_game)
+            gameplay_list.pop(group_id)
+            await matcher.finish(
+                MessageSegment.text(f'很遗憾，你没有猜到答案，正确的答案是：\n') + song_txt(music) + MessageSegment.text('\n\n。。30秒都坚持不了吗')
+                ,reply_message=True)
+        elif now_playing_game == "chart":
+            answer_clip_path = gameplay_list[group_id].get("chart")
+            gameplay_list.pop(group_id)  # 需要先pop，不然的话发了答案之后还能猜
+            random_music_id, start_time = split_id_from_path(answer_clip_path)
+            is_remaster = False
+            if int(random_music_id) > 500000:
+                # 是白谱，需要找回原始music对象
+                random_music_id = str(int(random_music_id) % 500000)
+                is_remaster = True
+            random_music = total_list.by_id(random_music_id)
+            charts_save_list.append(answer_clip_path)  # 但是必须先把它保护住，否则有可能发到一半被删掉
+            if random_music:
+                reply_message = MessageSegment.text("很遗憾，你没有猜到答案，正确的答案是：\n") + song_txt(random_music, is_remaster) + "\n对应的原片段如下："
+                await matcher.send(reply_message, reply_message=True)
+            if answer_clip_path in loading_clip_list:
+                for i in range(31):
+                    await asyncio.sleep(1)
+                    if answer_clip_path not in loading_clip_list:
+                        break
+                    if i == 30:
+                        await matcher.finish(f"答案文件可能坏掉了，这个谱的开始时间是{start_time}秒，如果感兴趣可以自己去搜索噢", reply_message=True)
+            await matcher.send(MessageSegment.video(f"file://{answer_clip_path}"))
+            os.remove(answer_clip_path)
+            charts_save_list.remove(answer_clip_path)  # 发完了就可以解除保护了
+        elif now_playing_game == "note":
+            (answer_music, start_time) = gameplay_list[group_id].get(now_playing_game)
+            random_music_id = answer_music.id
+            is_remaster = False
+            if int(random_music_id) > 500000:
+                # 是白谱，需要找回原始music对象
+                random_music_id = str(int(random_music_id) % 500000)
+                is_remaster = True
+            random_music = total_list.by_id(random_music_id)
+            gameplay_list.pop(group_id)
+            if random_music:
+                await matcher.send(
+                MessageSegment.text(f'很遗憾，你没有猜到答案，正确的答案是：\n') + song_txt(random_music, is_remaster) + MessageSegment.text('\n\n。。30秒都坚持不了吗')
+                ,reply_message=True)
+            answer_input_path = id_mp3_file_map.get(answer_music.id)  # 这个是旧的id，即白谱应该找回白谱的id
+            answer_output_path: Path = guess_resources_path / f"{group_id}_{start_time}_answer.mp3"
+            await asyncio.to_thread(make_note_sound, answer_input_path, start_time, answer_output_path)
+            await matcher.send(MessageSegment.record(f"file://{answer_output_path}"))
+            os.remove(answer_output_path)
+        elif now_playing_game == "maidle":
+            maidle_info = gameplay_list[group_id]["maidle"]
+            answer_music = maidle_info["answer"]
+            gameplay_list.pop(group_id)
+            stats = generate_statistics(maidle_info, is_success=False)
+            reply_message = [MessageSegment.text(f"很遗憾，你没有猜到答案！\n正确答案是：\n")]
+            reply_message.extend(song_txt(answer_music))
+            if stats:
+                reply_message.append(MessageSegment.text("\n\n"))
+                reply_message.extend(stats)
+            await matcher.finish(Message(reply_message), reply_message=True)
+
+@stop_continuous.handle()
+async def _(event: GameEvent, matcher: GameReply):
+    group_id = str(event.group_id)
+    if groupID_params_map.get(group_id):
+        groupID_params_map.pop(group_id)
+    if continuous_stop.get(group_id):
+        continuous_stop.pop(group_id)
+        await matcher.finish('已停止，坚持把最后一首歌猜完吧！')
+
+@enable_guess_game.handle()
+@disable_guess_game.handle()
+async def set_games(event: GameEvent, matcher: Matcher, args: BaseMessage = CommandArg()):
+    value = args.extract_plain_text().strip().lower()
+    enabled = type(matcher) is enable_guess_game
+    if value in {"all", "全部"}:
+        modes = [*point_per_credit_dict, "random"]
+    else:
+        mode = value if value in game_alias_map else game_alias_map_reverse.get(value)
+        if not mode:
+            await matcher.finish("请输入游戏名、英文名或「全部」。")
+        modes = [mode]
+    await configure(event.group_id, enabled=dict.fromkeys(modes, enabled))
+    await matcher.finish(f"已将本群的{value}猜歌游戏设为{'开启' if enabled else '禁用'}")
+
+
+@top_three.handle()
+async def top_three_handler(event: GameEvent, matcher: GameReply):
+    await matcher.finish(await rank_text(event.group_id, today()) or "本群还没有猜歌排名数据噢！快来玩一下猜歌游戏吧！")
+
+
+for slot in ("15:00", "23:57"):
+    hour, minute = map(int, slot.split(":"))
+    scheduler.add_job(push_ranks, "cron", hour=hour, minute=minute, args=[slot],
+                      id=f"dreamrain.guess.rank.{slot}", replace_existing=True)
+scheduler.add_job(clear_old_scores, "cron", hour=0, minute=0, id="dreamrain.guess.reset", replace_existing=True)

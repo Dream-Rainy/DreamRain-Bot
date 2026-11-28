@@ -810,7 +810,7 @@
         {% for chart in charts %}
         <div class="row-item level-stack">
             <div class="level-display">{{ chart.internalLevelValue }}</div>
-            {% if chart.internalLevelValue is not none and chart.internalLevelValueNew is not none and chart.difficulty in ['expert', 'master', 'remaster'] %}
+            {% if chart.get('internalLevelValue') is not none and chart.get('internalLevelValueNew') is not none and chart.difficulty in ['expert', 'master', 'remaster'] %}
                 {% set delta = (chart.internalLevelValueNew|float) - (chart.internalLevelValue|float) %}
                 {% if delta > 0 %}
                 <div class="level-delta level-delta-up">↑{{ '%.1f'|format(delta) }}</div>

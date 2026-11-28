@@ -1,28 +1,23 @@
-import os
-import traceback
-from asyncio import Lock
+from nonebot import on_message
+from nonebot.adapters import Bot, Event
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
+from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.rule import Rule
 
-from nonebot import logger
+from src.command_syntax import strip_command_start
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.identity import subjects_for_event
+from src.plugins.platform_adapter.sender import send_to_event
 
 from .captcha import CaptchaContext, create_captcha_verifier
-from .compat import Service
-from .credentials import build_stored_account
+from . import monitor_accounts as accounts
+from .credentials import CredentialKeyError
 from .pcrclient import pcrclient, bsdkclient
-from .util.tools import DATA_PATH, check_client, write_config
+from .util.tools import check_client
 
-sv_help = '【绑定账号+账号+密码】加号为空格'
+HELP = "请在本人好友私聊发送【绑定账号 账号 密码】，用【会战账号】查看账号及选择默认账号。"
+COMMANDS = {"绑定账号", "绑定账号帮助", "会战账号", "priconne.validate", "公主连结验证码", "自动报刀验证码"}
 
-sv = Service('你只需要好好出刀', help_=sv_help, visible=True)
-
-
-@sv.on_fullmatch('绑定账号帮助', only_to_me=False)
-async def send_jjchelp(bot, ev):
-    await bot.send_private_msg(user_id=ev.user_id, message=sv_help)
-
-account_path = os.path.join(DATA_PATH, 'account')
-bind_lck = Lock()
-qu_bind_lck = Lock()
-client = None
 client_cache = {}
 
 
@@ -36,28 +31,75 @@ async def query(acccount_info, is_force=False, captcha_context: CaptchaContext |
                 return client
         client = pcrclient(bsdkclient(acccount_info, create_captcha_verifier(captcha_context)))
         await client.login()
-        client_cache[player] = client
+        if not (captcha_context and captcha_context.owner):
+            client_cache[player] = client
         return client
     except Exception as e:
         raise Exception(f"登录失败：{e}") from e
 
 
-@sv.on_prefix("绑定账号")
-async def bind_support(bot, ev):
-    acccount = {'platform': 2, 'channel': 1, }
-    content = ev.message.extract_plain_text().split()
-    qq_id = ev.user_id
-    if len(content) != 2:
-        await bot.send_private_msg(user_id=qq_id, message=sv_help)
-    else:
-        acccount["account"] = content[0]
-        acccount['password'] = content[1]
-        try:
-            captcha_context = CaptchaContext(bot=bot, user_id=qq_id)
-            client = await query([acccount.copy()], True, captcha_context)
-            bound_account = build_stored_account(acccount, client.uid, client.access_key)
-            await write_config(os.path.join(account_path, f'{qq_id}.json'), [bound_account])
-            await bot.send_private_msg(user_id=qq_id, message="绑定成功")
-        except Exception as e:
-            logger.info(traceback.format_exc())
-            await bot.send_private_msg(user_id=qq_id, message="绑定失败" + str(e))
+def private_scope(bot):
+    protocol = "qq" if isinstance(bot, QQBot) else "onebot"
+    return f"{protocol}:{bot.self_id}:private"
+
+
+def is_account_command(text):
+    return text.split(maxsplit=1)[0] in COMMANDS if text else False
+
+
+async def account_command(event: Event):
+    if not isinstance(event, (PrivateMessageEvent, GroupMessageEvent, C2CMessageCreateEvent, GroupMessageCreateEvent)):
+        return False
+    return is_account_command(strip_command_start(event.get_plaintext().strip()))
+
+
+account_matcher = on_message(priority=5, block=False, rule=Rule(account_command))
+register_feature(account_matcher, "clanbattle", native=True, command_match=is_account_command)
+
+
+@account_matcher.handle()
+async def account_action(bot: Bot, event: Event):
+    async def reply(message):
+        await send_to_event(bot, event, message)
+
+    if not (isinstance(event, C2CMessageCreateEvent) or
+            isinstance(event, PrivateMessageEvent) and event.sub_type == "friend"):
+        await reply(HELP)
+        return
+    command, *args = strip_command_start(event.get_plaintext().strip()).split()
+    member = await subjects_for_event(bot, event)
+    scope = private_scope(bot)
+    try:
+        if command == "绑定账号帮助":
+            await reply(HELP)
+        elif command == "绑定账号":
+            if len(args) != 2:
+                await reply(HELP)
+                return
+            data = {"platform": 2, "channel": 1, "account": args[0], "password": args[1]}
+            ctx = CaptchaContext(owner=member.user, scope=scope, prompt=reply)
+            client = await query([data], is_force=True, captcha_context=ctx)
+            await accounts.bind(member.user, data, client.uid, client.access_key)
+            await reply("绑定成功。可用【会战账号】查看或选择默认账号。")
+        elif command == "会战账号":
+            items = await accounts.choices(member.user)
+            if not args:
+                names = [f"{item.ref}  {item.name or ('登录账号 ' + item.uid)}{'（默认）' if item.preferred else ''}" for item in items]
+                await reply("\n".join([*names, "发送【会战账号 默认 账号编号】选择默认账号。"]) if names else HELP)
+            elif len(args) == 2 and args[0] == "默认":
+                await accounts.select_default(member.user, args[1])
+                await reply("会战默认账号已更新。")
+            else:
+                await reply("用法：会战账号 默认 账号编号")
+        elif not args:
+            pending = await accounts.pending_challenges(member.user, scope)
+            await reply("\n".join(f"{token} {url}" for token, url in pending) or "本会话没有待处理验证码。")
+        elif len(args) == 2:
+            await accounts.answer_challenge(member.user, scope, args[0], args[1])
+            await reply("本次登录的验证码已提交。")
+        else:
+            await reply("用法：/priconne.validate 编号 人工验证结果")
+    except (ValueError, CredentialKeyError) as exc:
+        await reply(str(exc))
+    except Exception:
+        await reply("游戏登录或存储失败，请核对账号及服务状态后再试。")

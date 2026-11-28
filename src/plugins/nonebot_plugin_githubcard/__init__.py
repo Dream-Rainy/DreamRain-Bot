@@ -1,19 +1,21 @@
-from nonebot.typing import T_State
-from nonebot import get_driver
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, MessageSegment
-from .config import Config
-from .data_source import get_github_reposity_information
+from nonebot.adapters import Bot
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageSegment
+from nonebot.adapters.qq import GroupMessageCreateEvent
+from nonebot.params import RegexGroup
 from nonebot.plugin import on_regex, PluginMetadata
 
-import re
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.sender import send_to_event
+
+from .data_source import get_github_reposity_information
 
 __plugin_meta__ = PluginMetadata(
     name="githubcard",
-    description="检测GitHub仓库链接并自动发送卡片信息（适用于Onebot V11）",
+    description="检测GitHub仓库链接并自动发送卡片信息",
     usage='通过正则表达式检测Github链接',
     type='application',
     homepage='https://github.com/ElainaFanBoy/nonebot_plugin_githubcard',
-    supported_adapters={"~onebot.v11"},
+    supported_adapters={"~onebot.v11", "~qq"},
     extra={
         "unique_name": "githubcard",
         "author": "Nanako <demo0929@vip.qq.com>",
@@ -21,24 +23,11 @@ __plugin_meta__ = PluginMetadata(
     },
 )
 
-global_config = get_driver().config
-config = Config(**global_config.model_dump())
-github = on_regex(r"https?://github\.com/([^/]+/[^/]+)", priority=10, block=False)
+github = on_regex(r"https?://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)", priority=10, block=False)
+register_feature(github, "githubcard", passive=True, stateless=True)
 
-def match_link_parts(link):
-    pattern = r'https?://github\.com/([^/]+/[^/]+)'
-    match = re.search(pattern, link)
-    if match:
-        return match.group(0)
-    else:
-        return None
-    
+
 @github.handle()
-async def github_handle(bot: Bot, event: GroupMessageEvent, state: T_State):
-    url = match_link_parts(event.get_plaintext())
-    if url is None:
-        await github.finish()
-    imageUrl = await get_github_reposity_information(url)
-    assert(imageUrl != "获取信息失败")
-    await github.send(MessageSegment.image(imageUrl))
-    
+async def github_handle(bot: Bot, event: GroupMessageEvent | GroupMessageCreateEvent, match: tuple = RegexGroup()):
+    image_url = await get_github_reposity_information("https://github.com/" + match[0])
+    await send_to_event(bot, event, MessageSegment.image(image_url))

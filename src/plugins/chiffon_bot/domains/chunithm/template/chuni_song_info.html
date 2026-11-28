@@ -56,6 +56,18 @@
         background: rgba(0, 0, 0, 0.06);
     }
 
+    .jacket-placeholder {
+        width: 256px;
+        height: 256px;
+        border-radius: 10px;
+        display: grid;
+        place-items: center;
+        color: #49515b;
+        background: rgba(0, 0, 0, .06);
+    }
+
+    .diff-fallback[hidden] { display: none; }
+
     .lock-icon, .new-song-icon {
         position: absolute;
         pointer-events: none;
@@ -341,20 +353,30 @@
 {# 难度图：有文件则显示，否则 onerror 显示 CSS 标签 #}
 {% macro chuni_diff_badge(difficulty) %}
     {% set diff_key = (difficulty or '')|lower|replace(' ', '_') %}
+    {% if diff_key in ['basic', 'advanced', 'expert', 'master', 'ultima'] %}
     <img src="assets/chuni/diff_{{ diff_key }}.png" alt="" style="height:28px;"
-         onerror="this.outerHTML='<span class=\'diff-fallback {{ diff_key }}\'>{{ difficulty }}</span>'">
+         onerror="this.hidden=true;this.nextElementSibling.hidden=false;">
+    <span class="diff-fallback {{ diff_key }}" hidden>{{ difficulty | e }}</span>
+    {% else %}
+    <span class="diff-fallback">{{ difficulty | e }}</span>
+    {% endif %}
 {% endmacro %}
 
 {% block overlay_content %}
+{% autoescape true %}
 <div class="song-info-container">
     <div class="song-info-content">
         {% if song_info %}
         <div class="info-section">
             <div class="jacket-container">
+                {% if song_info.image_name %}
                 <img class="song-jacket"
                      src="{{ song_info.image_name }}"
                      alt=""
                      onerror="this.onerror=null; this.style.opacity=0.3;">
+                {% else %}
+                <span class="jacket-placeholder">暂无封面</span>
+                {% endif %}
                 {% if song_info.isLocked %}
                 <img class="lock-icon" src="assets/chuni/icon_lock.png" alt=""
                      onerror="this.style.display='none'">
@@ -368,7 +390,7 @@
                 <div>
                     <div class="base-info title-row">
                         <span class="title">{{ song_info.title | default('???') }}</span>
-                        <span class="song-id">#{{ song_info.id | default('-') }}</span>
+                        <span class="song-id">{{ 'catalog:' if song_info.catalog_only else '#' }}{{ song_info.id | default('-') }}</span>
                     </div>
                     <div class="base-info">
                         <span class="artist">{{ song_info.artist | default('-') }}</span>
@@ -377,13 +399,14 @@
                 <div class="extra-info">
                     <span>BPM: {{ song_info.bpm | default('-') }}</span>
                     <span>{{ song_info.category | default(song_info.genre) | default('-') }}</span>
-                    <span>Ver: {{ song_info.version | default('-') }}</span>
-                    <span>{{ song_info.releaseDate | default('') }}</span>
+                    {% if song_info.version or not song_info.catalog_only %}<span>Ver: {{ song_info.version | default('-', true) }}</span>{% endif %}
+                    <span>{{ song_info.releaseDate or song_info.release_date | default('') }}</span>
                 </div>
             </div>
         </div>
         {% endif %}
 
+        {% set missing_count = '—' if song_info.catalog_only else 0 %}
         {% set charts = standard_charts | default([]) %}
         <div class="table-container">
             {% if charts and charts | length > 0 %}
@@ -421,8 +444,8 @@
                         <td class="multi-row">
                             {% for chart in charts %}
                             <div class="row-item">
-                                <div class="level-display">{{ chart.internalLevelValue | default('-') }}</div>
-                                {% if chart.internalLevelValue is not none and chart.internalLevelValueNew is not none %}
+                                <div class="level-display">{{ chart.internalLevelValue | default(chart.internalLevelValueNew | default(chart.levelValue | default('—'))) }}</div>
+                                {% if chart.get('internalLevelValue') is not none and chart.get('internalLevelValueNew') is not none %}
                                     {% set d = (chart.internalLevelValueNew | float) - (chart.internalLevelValue | float) %}
                                     {% if d > 0 %}
                                     <div class="level-delta level-delta-up">↑{{ '%.1f' | format(d) }}</div>
@@ -441,37 +464,37 @@
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in charts %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['total'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('total') if nc.get('total') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in charts %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['tap'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('tap') if nc.get('tap') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in charts %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['hold'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('hold') if nc.get('hold') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in charts %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['slide'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('slide') if nc.get('slide') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in charts %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['air'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('air') if nc.get('air') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in charts %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['flick'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('flick') if nc.get('flick') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                     </tr>
@@ -522,37 +545,37 @@
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in we %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['total'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('total') if nc.get('total') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in we %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['tap'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('tap') if nc.get('tap') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in we %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['hold'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('hold') if nc.get('hold') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in we %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['slide'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('slide') if nc.get('slide') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in we %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['air'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('air') if nc.get('air') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                         <td class="multi-row" style="font-family:'SourceHanSansCN', Inter,sans-serif;">
                             {% for chart in we %}
                             {% set nc = chart.noteCounts or {} %}
-                            <div class="row-item"><strong>{{ nc['flick'] | default(0, true) }}</strong></div>
+                            <div class="row-item"><strong>{{ nc.get('flick') if nc.get('flick') is not none else missing_count }}</strong></div>
                             {% endfor %}
                         </td>
                     </tr>
@@ -563,10 +586,15 @@
 
     </div>
     <p style="margin-top:8px;font-size:small;color:#fff;font-weight:600;font-family:'SourceHanSansCN', '思源黑体','Microsoft YaHei',sans-serif;text-shadow:0 0 6px rgba(0,0,0,.8);">
+        {% if song_info.catalog_only %}
+        上游曲库收录，暂无原生 ID，成绩与收藏查询暂不可用。
+        {% else %}
         定数以国服（LXNS）为准，箭头为 arcade-songs 相对变动；数据仅供参考。
+        {% endif %}
     </p>
     <p style="margin-top:4px;font-size:medium;color:#fff;font-weight:600;font-family:'SourceHanSansCN', Inter,sans-serif;text-shadow:0 0 6px rgba(0,0,0,.8);">
         Powered By maimai.lxns.net &amp; arcade-songs / Generated By ChiffonBot
     </p>
 </div>
+{% endautoescape %}
 {% endblock %}

@@ -6,8 +6,13 @@ import requests
 
 
 async def run_sync_func(func, *args, **kwargs) -> Any:
-    return await asyncio.get_event_loop().run_in_executor(
-        None, partial(func, *args, **kwargs))
+    pending = asyncio.get_running_loop().run_in_executor(None, partial(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # requests runs in a thread. Finish its bounded HTTP call before releasing the account.
+        await asyncio.gather(pending, return_exceptions=True)
+        raise
 
 
 class AsyncResponse:

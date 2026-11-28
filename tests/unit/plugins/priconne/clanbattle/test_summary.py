@@ -84,7 +84,7 @@ async def test_overlapping_attempts_only_send_one_set(summary, tmp_path):
     assert results == [True, True] and sent == list(module.REVIEW_PAGES)
 
 
-async def test_broadcast_uses_registered_bot_and_skips_disabled_foreign_and_unregistered_groups(summary, monkeypatch):
+async def test_broadcast_uses_registered_bot_and_skips_disabled_foreign_and_unregistered_groups(summary, monkeypatch, uuid_storage, tmp_path):
     module, period = summary
     from src.plugins.priconne import clanbattle
     from src.plugins.permission_admin import core
@@ -102,11 +102,13 @@ async def test_broadcast_uses_registered_bot_and_skips_disabled_foreign_and_unre
     monkeypatch.setattr(clanbattle, "get_bot", lambda self_id: "bot:" + self_id)
     monkeypatch.setattr(clanbattle, "_send_event_summary", send)
     monkeypatch.setattr(core, "get_permission_manager", lambda: SimpleNamespace(get_snapshot=lambda pid: {"blocked_groups": [2]}))
-    monkeypatch.setattr(clanbattle, "run_group", {
-        1: {"summary": {"period_id": 42, "self_id": "10000"}},
-        2: {"summary": {"period_id": 42, "self_id": "20000"}},
-        3: {"summary": {"period_id": 41, "self_id": "30000"}},
-        4: {"self_id": "40000", "qq_id": 9},
-    })
+    from src.plugins.priconne import monitor_accounts
+    monkeypatch.setattr(clanbattle, "run_group", {})
+    await monitor_accounts.import_legacy(tmp_path, {
+        "1": {"summary": {"period_id": 42, "self_id": "10000"}},
+        "2": {"summary": {"period_id": 42, "self_id": "20000"}},
+        "3": {"summary": {"period_id": 41, "self_id": "30000"}},
+        "4": {"self_id": "40000", "qq_id": 9},
+    }, period.id)
     await clanbattle.final_summary_broadcast()
     assert sent == [("bot:10000", 1, 42)]

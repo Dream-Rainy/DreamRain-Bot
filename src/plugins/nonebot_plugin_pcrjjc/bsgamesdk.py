@@ -3,12 +3,11 @@ import json
 import time
 from urllib.parse import quote
 
-from nonebot import logger
-
 from . import rsacr
 from .aiorequests import post
 
 
+CAPTCHA_REQUIRED = 200000
 bili_login = "https://line1-sdk-center-login-sh.biligame.net/"
 
 
@@ -18,7 +17,7 @@ async def send_post(url: str, data):
         "Content-Type": "application/x-www-form-urlencoded",
         "Host": "line1-sdk-center-login-sh.biligame.net",
     }
-    res = await (await post(url=url, data=data, headers=headers)).content
+    res = await (await post(url=url, data=data, headers=headers, timeout=20)).content
     if res is None:
         raise Exception("登录接口返回空响应")
     return json.loads(res)
@@ -65,23 +64,17 @@ async def _login(account: str, password: str, challenge: str = "", gt_user: str 
 
 
 async def login(bili_account: str, bili_pwd: str, captcha_verifier):
-    logger.info("logging in with acc = {}, pwd = {}", bili_account, bili_pwd)
     login_sta = await _login(bili_account, bili_pwd)
     if login_sta.get("message", "") == "用户名或密码错误":
         raise Exception("用户名或密码错误")
 
     # 需要二次验证（geetest）
-    if login_sta.get("code") == 200000:
+    if login_sta.get("code") == CAPTCHA_REQUIRED:
         cap = await send_post(
             bili_login + "api/client/start_captcha",
             set_sign(json.loads(modolcaptch)),
         )
-        try:
-            challenge, gt_user_id, captcha_done = await captcha_verifier(
-                cap["gt"], cap["challenge"], cap["gt_user_id"]
-            )
-        except Exception as e:
-            raise Exception(f"验证码校验失败: {e}") from e
+        challenge, gt_user_id, captcha_done = await captcha_verifier(cap["gt"], cap["challenge"], cap["gt_user_id"])
         login_sta = await _login(
             bili_account, bili_pwd, challenge, gt_user_id, captcha_done
         )

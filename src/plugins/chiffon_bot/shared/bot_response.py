@@ -6,7 +6,23 @@ Handler 返回此类型替代 adapter 专属的 Message 对象，
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CommandChoice:
+    key: str
+    title: str
+    label: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class CommandChoices:
+    game: str
+    command: str
+    items: tuple[CommandChoice, ...]
+    footer: str = ""
 
 
 @dataclass
@@ -24,8 +40,9 @@ class BotResponse:
 
     text: str | None = None
     image: bytes | None = None
-    reply_to: int | None = None
+    reply_to: int | str | None = None
     suffix: str | None = None
+    choices: CommandChoices | None = None
 
     def __bool__(self) -> bool:
         return bool(self.text or self.image or self.suffix)

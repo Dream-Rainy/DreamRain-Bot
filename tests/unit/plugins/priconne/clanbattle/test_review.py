@@ -106,7 +106,7 @@ def test_range_stage_is_independent_of_unchanged_distribution_samples(review):
     assert empty_ranges["samples"] == data["samples"]
 
 
-def test_member_matrix_reuses_recorded_counts_marks_pending_and_never_caps_excess(review, monkeypatch):
+def test_member_matrix_keeps_unknown_counts_separate_and_never_caps_excess(review, monkeypatch):
     module, period = review
     rows = []
     def add(day, flag=0, **extra):
@@ -130,27 +130,47 @@ def test_member_matrix_reuses_recorded_counts_marks_pending_and_never_caps_exces
     table = captured[0][3][0][2]
     active, empty = table
     assert active[0] == "同名\n1" and empty[0] == "同名\n2"
-    assert [cell["text"] for cell in active[1:7]] == ["3刀", "1刀", "1刀*", "16刀*", "0.5刀", "21.5刀*"]
-    assert active[2]["detail"] == "整0 尾1 补1" and active[2]["color"] == active[3]["color"]
-    assert active[4]["color"] == active[6]["color"] == active[1]["color"] == "#118763"
+    assert [cell["text"] for cell in active[1:7]] == ["3刀", "1刀", "待核验", "16刀*", "0.5刀", "待核验*"]
+    assert active[2]["detail"] == "整0 尾1 补1" and active[3]["detail"] == "整0 尾0 补0"
+    assert active[4]["color"] == active[1]["color"] == "#118763"
+    assert active[3]["color"] == active[6]["color"] == "#667386"
     assert all(cell["text"] == "—" for cell in empty[1:7])
     assert active[-1] == f"{sum(row['damage'] for row in rows[:-1])/1e8:.2f}"
     assert rows[5]["flag"] is None and rows[5]["raw_flag"] == 0
 
 
 def test_member_matrix_colors_gradually_increase_and_keep_excess_green_with_one_marker(review):
-    module, _ = review
-    def cell(amount, quota=3, pending=0):
-        return module._member_knife_cell(dict(latest={}, pending=pending, knife=amount,
-                                               full=0, tail=0, comp=0), quota)
-    assert cell(0)["color"] == "#667386" and cell(.5)["color"] == "#c94354"
-    colors = [cell(amount)["color"] for amount in (.5, 1, 1.5, 2, 2.5, 3)]
+    # Arrange known daily tiers, legacy excess and an unobserved roster member.
+    module, period = review
+    records = []
+    def add(uid, day, amount):
+        flags = [0] * int(amount) + ([.5] if amount % 1 else [])
+        for flag in flags:
+            records.append(record(uid, period.start + day * 86400, 100, len(records) + 1, flag=flag))
+    for uid in range(1, 7):
+        add(uid, 0, uid / 2)
+    add(7, 0, 4)
+    for day in range(4):
+        add(8, day, 4)
+        add(9, day, 3)
+    add(9, 4, .5)
+    roster = {str(uid): f"成员{uid}" for uid in range(1, 11)}
+    data = module.build_review(records, {"clan_battle_id": period.id, "member_by_id": roster}, period.end, period, 456)
+
+    # Act
+    matrix = module.member_data(data)["sections"][0][2]
+
+    # Assert public cells use the same scale for a day's and the period's counts.
+    cells = {row[0]: row[1:7] for row in matrix}
+    assert cells["成员10"][0]["color"] == "#667386"
+    colors = [cells[f"成员{uid}"][0]["color"] for uid in range(1, 7)]
+    assert colors[0] == "#c94354"
     assert len(set(colors)) == 6
     assert [int(color[1:3], 16) for color in colors] == sorted((int(color[1:3], 16) for color in colors), reverse=True)
     assert [int(color[3:5], 16) for color in colors] == sorted(int(color[3:5], 16) for color in colors)
-    assert cell(3)["text"] == "3刀" and cell(4, pending=1)["text"] == "4刀*"
-    assert cell(4)["color"] == cell(16, quota=15)["color"] == cell(3)["color"] == "#118763"
-    assert cell(12.5, quota=15)["color"] == cell(2.5)["color"]
+    assert [cells["成员6"][0]["text"], cells["成员7"][0]["text"], cells["成员8"][5]["text"]] == ["3刀", "4刀*", "16刀*"]
+    assert cells["成员7"][0]["color"] == cells["成员8"][5]["color"] == colors[-1] == "#118763"
+    assert cells["成员9"][5]["color"] == colors[4]
 
 
 def test_member_matrix_future_days_and_game_day_boundary(review, monkeypatch):

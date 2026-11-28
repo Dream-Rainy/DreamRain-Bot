@@ -46,13 +46,13 @@
        request:async(path,body)=>{if(stale||stamp!==generation)throw new Error("请等待最新数据后再操作。");const result=await api(query(path,group),body);if(body===undefined&&stamp!==generation)throw new Error("页面已切换，请重新打开详情。");return result;},
        refresh:load,notice,focusRecords:uid=>chooseView('records',uid)});
      $("report-meta").textContent="群 "+group+" · 第"+data.period_id+"期 · "+data.total+"条";
-     $("report-note").textContent=target==='records'?"修正先预览整日影响；保存后可查看历史并撤销。":"QQ身份关联仅作用于会战调度。";
+     $("report-note").textContent=target==='records'?"修正先预览整日影响；保存后可查看历史并撤销。":"成员身份关联用于会战调度。";
    }else{const report=data.report;$("report-title").textContent=report.title;$("report-meta").textContent=report.metadata+(report.caption?"\n"+report.caption:"");$("report-note").textContent=report.note;window.clanUI.render(report,$("report"));}
    $("previous").disabled=page===0;$("next").disabled=!data.has_more;$("page-number").textContent="第 "+(page/30+1)+" 页";
  }
  async function load(){
    window.clanUI.editorFilters(view,$("editor-filters"),()=>{offset=0;load();});
-   if(!$("group-id").checkValidity()){notice("请先输入有效群号",true);return;}
+   if(!$("group-id").checkValidity()){notice("请输入群号或群 UUID",true);return;}
    const stamp=++generation,group=$("group-id").value,target=view,page=offset,path=query(target,group),started=performance.now(),old=previousResult(path);
    clearTimeout(expiryTimer);
    notice("");$("refresh").disabled=true;$("previous").disabled=$("next").disabled=true;

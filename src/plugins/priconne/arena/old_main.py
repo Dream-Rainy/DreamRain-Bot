@@ -13,6 +13,7 @@ import cv2
 from nonebot import logger
 
 from nonebot.adapters.onebot.v11 import MessageSegment
+from src.plugins.platform_adapter.message import coerce_message
 
 from .record import update_dic, update_record
 from .. import chara
@@ -476,7 +477,7 @@ async def _QueryArenaImageAsync(image_url: str, region: int, bot: HoshinoBot, ev
         await bot.finish(ev, "未识别到有4个及以上角色的阵容！")
 
     try:
-        await bot.send(ev, s)
+        await bot.send(ev, coerce_message(s))
     except:
         pass
 
@@ -704,10 +705,10 @@ async def generateCollisionFreeTeam(bot: HoshinoBot, ev: CQEvent, all_query_reco
     if collision_free_match_cnt:
         # print(f'\n\n总共无冲配队数={collision_free_match_cnt} len(outp_render)={len(outp_render)}')  # test
         teams = await render_atk_def_teams(outp_render[:-1])
-        await bot.finish(ev, str(MessageSegment.image(pic2b64(teams))))
+        await bot.finish(ev, MessageSegment.image(pic2b64(teams)))
     elif collision_free_match_cnt_2:
         teams = await render_atk_def_teams(outp_render_2[:-1])
-        await bot.finish(ev, str(MessageSegment.image(pic2b64(teams))))
+        await bot.finish(ev, MessageSegment.image(pic2b64(teams)))
     else:
         if len(all_query_records) == 2:  # 查两队
             if team_has_result == 0:
@@ -805,13 +806,13 @@ async def __arena_query(bot, ev: CQEvent, region: int, defen, raw=0, only_use_ca
     teams = pic2b64(teams)
     teams = MessageSegment.image(teams)
     logger.info('Arena picture ready!')
-    msg = [defen, str(teams)]
+    msg = MessageSegment.text(defen + '\n') + teams
 
     if region == 1:
-        msg.append('※使用"b怎么拆"或"台怎么拆"可按服过滤')
+        msg.append(MessageSegment.text('\n※使用"b怎么拆"或"台怎么拆"可按服过滤'))
 
     logger.debug('Arena sending result...')
-    await bot.send(ev, '\n'.join(msg))
+    await bot.send(ev, msg)
     logger.debug('Arena result sent!')
 
 

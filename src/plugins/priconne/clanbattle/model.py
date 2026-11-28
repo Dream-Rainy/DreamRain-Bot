@@ -4,7 +4,7 @@ import traceback
 from time import time as timestamp
 from nonebot import logger
 from .base import CancleError, find_item, format_bignum, format_precent, clan_path
-from .sql import group_write_lock, RecordDao, SubscribeDao, TreeDao, ApplyDao, clear_period_registrations
+from .sql import group_write_lock, RecordDao, bind_registration_period
 from .period import get_period
 from .settlement import analyse_records, facts
 from ..util.tools import load_config, write_config, lap2stage, stage_dict
@@ -25,9 +25,7 @@ class ClanBattle:
         self.event = None
         self.record_sync_lock = asyncio.Lock()
         self.notice_dao = []
-        self.notice_tree = []
         self.notice_fighter = []
-        self.notice_subscribe = []
         self.notice_coop = []
         self.settlements = {}
         self.collection_facts = {}
@@ -36,9 +34,6 @@ class ClanBattle:
 
     def init_database(self):
         self.record = RecordDao(self.group_id, self.event)
-        self.subscribe = SubscribeDao(self.group_id)
-        self.tree = TreeDao(self.group_id)
-        self.apply = ApplyDao(self.group_id)
 
     async def init(self, client, qq_id):
         try:
@@ -49,6 +44,9 @@ class ClanBattle:
             home_index = await self.client.callapi('/home/index', {'message_id': 1, 'tips_id_list': [], 'is_first': 1, 'gold_history': 0}, noerr=False)
             self.clan_id = home_index['user_clan']['clan_id']
             clan_battle_top = await self.get_clanbattle_top()
+            expected = getattr(self, "expected_period", None)
+            if expected and clan_battle_top["clan_battle_id"] != expected:
+                raise ValueError("游戏端会战期次已变更。")
             self.init_database()
             await self.bind_period(clan_battle_top["clan_battle_id"])
             self.lap_num = clan_battle_top["lap_num"]
@@ -62,21 +60,15 @@ class ClanBattle:
 
     async def bind_period(self, event_id):
         async with group_write_lock(self.group_id):
-            if self.event is not None and self.event.id == event_id:
+            same = self.event is not None and self.event.id == event_id
+            event = self.event if same else await get_period(event_id=event_id)
+            config, changed = await bind_registration_period(self.group_id, event)
+            if same and not changed:
                 return
-            event = await get_period(event_id=event_id)
-            path = os.path.join(clan_path, str(self.group_id), "clanbattle.json")
-            config = await load_config(path) or {}
-            if config.get("clan_battle_id") != event.id:
-                await clear_period_registrations(self.group_id)
-                self.boss = [Boss(), Boss(), Boss(), Boss(), Boss()]
-                for notices in (self.notice_dao, self.notice_tree, self.notice_fighter,
-                                self.notice_subscribe, self.notice_coop):
-                    notices.clear()
-                self.latest_time = event.start - 1
-                config.pop("record_coverage", None)
-                config.update(clan_battle_id=event.id, battle_start=event.start, battle_end=event.end - 1)
-                await write_config(path, config)
+            self.boss = [Boss() for _ in range(5)]
+            for notices in (self.notice_dao, self.notice_fighter, self.notice_coop):
+                notices.clear()
+            self.latest_time = event.start - 1
             self.rank, self.rank_at = 0, 0
             self.collection_facts = {}
             self.record_coverage = config.get("record_coverage", {})
@@ -150,7 +142,11 @@ class ClanBattle:
         for member in members["clan"]["members"]:
             member_dict[member["name"]] = member["viewer_id"]
         async with group_write_lock(self.group_id):
-            config = dict(await load_config(config_file))
+            config = await load_config(config_file)
+            if not isinstance(config, dict):
+                config = {}
+            if self.event and config.get("clan_battle_id", self.event.id) != self.event.id:
+                raise CancleError
             config["member"] = member_dict
             config["member_by_id"] = {
                 str(member["viewer_id"]): member["name"]
@@ -370,8 +366,10 @@ class ClanBattle:
                 async with group_write_lock(self.group_id):
                     if collected_event is not self.event:
                         raise CancleError
-                    config = await load_config(config_path) or {}
-                    if loop_num != self.loop_num:
+                    config = await load_config(config_path)
+                    if not isinstance(config, dict):
+                        config = {}
+                    if loop_num != self.loop_num or config.get("clan_battle_id", self.event.id) != self.event.id:
                         raise CancleError
                     new_coverage = dict(event_id=self.event.id, start=self.event.start,
                                         through=min(observed_at, self.event.end - 1) if complete else coverage.get("through", 0), complete=complete)

@@ -130,15 +130,9 @@ class BSdkClient:
         self.captcha_verifier = captcha_verifier
 
     async def login(self):
-        while True:
-            resp = await login(self.account, self.pwd, self.captcha_verifier)
-            if resp["code"] == 0:
-                logger.info("geetest or captcha succeed")
-                break
-            logger.info(resp["message"])
-            if str(resp["message"]) == "用户名或密码错误":
-                raise Exception("用户名或密码错误")
-
+        resp = await login(self.account, self.pwd, self.captcha_verifier)
+        if resp["code"] != 0:
+            raise ApiException(str(resp.get("message", "查询账号登录失败")), resp["code"])
         return resp["uid"], resp["access_key"]
 
 

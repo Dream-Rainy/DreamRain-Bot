@@ -1,24 +1,25 @@
-import contextlib
-import copy
+import asyncio
 import re
+from contextlib import suppress
 from typing import Any
 
 from loguru import logger
-from nonebot import get_bot, get_driver, require
-from zoneinfo import ZoneInfo
-require("nonebot_plugin_apscheduler")
-from nonebot_plugin_apscheduler import scheduler  # noqa: E402
+from nonebot import get_driver, on_fullmatch
+from nonebot.adapters import Event
+from nonebot.matcher import Matcher
+from src.command_syntax import command_names, strip_command_start
+from src.plugin_adapters.context import BOT_ADMIN
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.message import coerce_message
 
+from . import subscriptions
+from .push import SHANGHAI, daily_tick, check_expiring_events, deliver_pending
 from .base import ServerType
 from .download import update_pcr_database
 from .util import (
-    DEFAULT_GROUP_CONFIG,
     convert2gameid,
-    format_remaining,
     get_chara,
-    load_data,
     phase_dict,
-    save_data,
 )
 from src.plugins.priconne.compat import Service, priv
 from .handle import (
@@ -30,11 +31,7 @@ from .handle import (
     get_enemy_id,
     get_enemy_skill,
     get_schedule,
-    init,
     get_chara_introduce,
-    get_expiring_events,
-    send_calendar,
-    update_group_schedule,
 )
 from itertools import product
 
@@ -74,7 +71,6 @@ sv = Service(
 
 data_type = ("", "台", "日")
 type_dict = {"": "cn", "台": "tw", "日": "jp"}
-group_data = None
 
 introduce_query = tuple(
     f"{type_}{command}" for type_, command in product(data_type, ("简介", "介绍"))
@@ -114,12 +110,12 @@ max_time_line_query = tuple(
 )
 
 
-@sv.on_fullmatch("环奈笔记帮助")
+@sv.on_fullmatch("环奈笔记帮助", feature="calendar", stateless=True)
 async def help(bot: HoshinoBot, ev: CQEvent):
     await bot.send(ev, help_)
 
 
-@sv.on_prefix(introduce_query, only_to_me=True)
+@sv.on_prefix(introduce_query, only_to_me=True, feature="calendar", stateless=True)
 async def introduce(bot: HoshinoBot, ev: CQEvent):
     name = ev.message.extract_plain_text().strip()
     if not name:
@@ -134,10 +130,10 @@ async def introduce(bot: HoshinoBot, ev: CQEvent):
         type_ = "tw"
     elif "日" in ev.prefix:
         type_ = "jp"
-    await bot.send(ev, await get_chara_introduce(convert2gameid(_id), type_=type_))
+    await bot.send(ev, coerce_message(await get_chara_introduce(convert2gameid(_id), type_=type_)))
 
 
-@sv.on_prefix(unique_query, only_to_me=True)
+@sv.on_prefix(unique_query, only_to_me=True, feature="calendar", stateless=True)
 async def unique(bot: HoshinoBot, ev: CQEvent):
     name = ev.message.extract_plain_text().strip()
     if not name:
@@ -152,10 +148,10 @@ async def unique(bot: HoshinoBot, ev: CQEvent):
         type_ = "tw"
     elif "日" in ev.prefix:
         type_ = "jp"
-    await bot.send(ev, await get_chara_unique_equip(convert2gameid(_id), type_=type_))
+    await bot.send(ev, coerce_message(await get_chara_unique_equip(convert2gameid(_id), type_=type_)))
 
 
-@sv.on_prefix(kizuna_query, only_to_me=True)
+@sv.on_prefix(kizuna_query, only_to_me=True, feature="calendar", stateless=True)
 async def kizuna(bot: HoshinoBot, ev: CQEvent):
     name = ev.message.extract_plain_text().strip()
     if not name:
@@ -170,10 +166,10 @@ async def kizuna(bot: HoshinoBot, ev: CQEvent):
         type_ = "tw"
     elif "日" in ev.prefix:
         type_ = "jp"
-    await bot.send(ev, await get_chara_story(convert2gameid(_id), type_=type_))
+    await bot.send(ev, coerce_message(await get_chara_story(convert2gameid(_id), type_=type_)))
 
 
-@sv.on_prefix(skill_query, only_to_me=True)
+@sv.on_prefix(skill_query, only_to_me=True, feature="calendar", stateless=True)
 async def skill(bot, ev: CQEvent):
     name = ev.message.extract_plain_text().strip()
     if not name:
@@ -188,10 +184,10 @@ async def skill(bot, ev: CQEvent):
         type_ = "tw"
     elif "日" in ev.prefix:
         type_ = "jp"
-    await bot.send(ev, await get_chara_skill(convert2gameid(_id), type_=type_))
+    await bot.send(ev, coerce_message(await get_chara_skill(convert2gameid(_id), type_=type_)))
 
 
-@sv.on_prefix(enemy_skill_query, only_to_me=True)
+@sv.on_prefix(enemy_skill_query, only_to_me=True, feature="calendar", stateless=True)
 async def enemy_skill(bot, ev: CQEvent):
     args = ev.message.extract_plain_text().strip()
     type_ = ""
@@ -215,10 +211,10 @@ async def enemy_skill(bot, ev: CQEvent):
             type_=type_,
         )  # enemy_id 是实际的敌人ID，_id 更像是种类。例如今年的金牛座和去年的金牛座种类一样，数值技能什么不同
 
-    await bot.send(ev, await get_enemy_skill(_id, enemy_id=enemy_id, type_=type_))
+    await bot.send(ev, coerce_message(await get_enemy_skill(_id, enemy_id=enemy_id, type_=type_)))
 
 
-@sv.on_prefix(clan_battle_query)
+@sv.on_prefix(clan_battle_query, feature="calendar", stateless=True)
 async def clan_battle(bot: HoshinoBot, ev: CQEvent):
     page: str = ev.message.extract_plain_text().strip()
     if not page:
@@ -233,10 +229,10 @@ async def clan_battle(bot: HoshinoBot, ev: CQEvent):
         type_ = "tw"
     elif "日" in ev.prefix:
         type_ = "jp"
-    await bot.send(ev, await get_clan_battle_info(page, type_=type_))
+    await bot.send(ev, coerce_message(await get_clan_battle_info(page, type_=type_)))
 
 
-@sv.on_fullmatch(schedule_query)
+@sv.on_fullmatch(schedule_query, feature="calendar", stateless=True)
 async def schedule(bot: HoshinoBot, ev: CQEvent):
     command = (ev.prefix or ev.raw_message).replace("日历", "").replace("日程", "")
     type_ = ""
@@ -244,10 +240,10 @@ async def schedule(bot: HoshinoBot, ev: CQEvent):
         type_ = "tw"
     elif "日" in command:
         type_ = "jp"
-    await bot.send(ev, await get_schedule(type_=type_))
+    await bot.send(ev, coerce_message(await get_schedule(type_=type_)))
 
 
-@sv.on_prefix(max_time_line_query)
+@sv.on_prefix(max_time_line_query, feature="calendar", stateless=True)
 async def max_time_line(bot: HoshinoBot, ev: CQEvent):
     clan_id = ev.message.extract_plain_text().strip()
     type_ = ""
@@ -255,12 +251,11 @@ async def max_time_line(bot: HoshinoBot, ev: CQEvent):
         type_ = "tw"
     elif "日" in ev.prefix:
         type_ = "jp"
-    await bot.send(
-        ev, await get_boss_max_time_return_line(type_=type_, clan_battle_id=clan_id)
-    )
+    rendered = await get_boss_max_time_return_line(type_=type_, clan_battle_id=clan_id)
+    await bot.send(ev, coerce_message(rendered))
 
 
-@sv.on_prefix(schedule_remind_query)
+@sv.on_prefix(schedule_remind_query, feature="calendar", uuid_scope="both")
 async def schedule_remind(bot, ev: CQEvent):
     if not priv.check_priv(ev, priv.ADMIN):
         await bot.send(ev, "权限不足")
@@ -274,17 +269,11 @@ async def schedule_remind(bot, ev: CQEvent):
         type_ = "jp"
     else:
         type_ = "cn"
-    group_id = str(ev.group_id)
-    config = group_data.get(group_id, copy.deepcopy(DEFAULT_GROUP_CONFIG))
 
     if not command:
         return
     elif command == "关闭":
-        config["server_list"] = []
-        group_data[str(ev.group_id)] = config
-        save_data(group_data)
-        with contextlib.suppress(Exception):
-            scheduler.remove_job(f"pcr_wiki_schedule_{group_id}")
+        await subscriptions.configure(ev.group_id, enabled=False)
         await bot.send(ev, "日程推送已关闭")
         return
     else:
@@ -297,47 +286,24 @@ async def schedule_remind(bot, ev: CQEvent):
         if hour < 0 or hour > 23 or minute < 0 or minute > 59:
             await bot.send(ev, "请输入正确的时间，例如: 日程提醒设置 08:00")
             return
-        config["hour"] = hour
-        config["minute"] = minute
-        if type_ not in config["server_list"]:
-            config["server_list"].append(type_)
-        group_data[str(ev.group_id)] = config
-        save_data(group_data)
-
-        scheduler.add_job(
-            send_calendar,
-            "cron",
-            args=(str(ev.group_id), group_data[str(ev.group_id)]),
-            id=f"pcr_wiki_schedule_{str(ev.group_id)}",
-            replace_existing=True,
-            hour=hour,
-            minute=minute,
-            timezone=ZoneInfo("Asia/Shanghai"),
-            misfire_grace_time=60,
-            coalesce=True,
-        )
+        await subscriptions.configure(ev.group_id, server=type_, hour=hour, minute=minute)
         await bot.send(ev, f"日程推送时间已设置为: {hour}:{minute:02d}")
 
 
-@sv.on_prefix("日程提醒到期提醒")
+@sv.on_prefix("日程提醒到期提醒", feature="calendar", uuid_scope="both")
 async def schedule_remind_expire(bot: HoshinoBot, ev: CQEvent):
     if not priv.check_priv(ev, priv.ADMIN):
         await bot.send(ev, "权限不足")
         return
     command = ev.message.extract_plain_text().strip()
-    config = group_data.get(str(ev.group_id), copy.deepcopy(DEFAULT_GROUP_CONFIG))
     if not command:
         return
     elif command == "开启":
-        config["expire_remind"] = True
-        group_data[str(ev.group_id)] = config
-        save_data(group_data)
+        await subscriptions.configure(ev.group_id, expire=True)
         await bot.send(ev, "活动结束提醒已开启")
         return
     elif command == "关闭":
-        config["expire_remind"] = False
-        group_data[str(ev.group_id)] = config
-        save_data(group_data)
+        await subscriptions.configure(ev.group_id, expire=False)
         await bot.send(ev, "活动结束提醒已关闭")
         return
     else:
@@ -345,9 +311,9 @@ async def schedule_remind_expire(bot: HoshinoBot, ev: CQEvent):
         return
 
 
-@sv.on_fullmatch("日程提醒状态")
+@sv.on_fullmatch("日程提醒状态", feature="calendar", uuid_scope="both")
 async def schedule_remind_status(bot: HoshinoBot, ev: CQEvent):
-    config = group_data.get(str(ev.group_id), DEFAULT_GROUP_CONFIG)
+    config = await subscriptions.settings(ev.group_id)
     servers = "、".join(ServerType.get(s).name for s in config["server_list"]) or "无"
     expire_status = "开启" if config.get("expire_remind") else "关闭"
     msg = (
@@ -358,56 +324,89 @@ async def schedule_remind_status(bot: HoshinoBot, ev: CQEvent):
     await bot.send(ev, msg)
 
 
+_wiki_update: asyncio.Task[dict[str, bool]] | None = None
+
+
+def _request_wiki_update():
+    global _wiki_update
+    if _wiki_update is not None and not _wiki_update.done():
+        return _wiki_update, False
+    _wiki_update = asyncio.create_task(update_pcr_database(), name="wiki-database-update")
+    return _wiki_update, True
+
+
+def _wiki_update_status():
+    if _wiki_update is None:
+        return "还没有 Wiki 更新结果。"
+    if not _wiki_update.done():
+        return "Wiki 更新进行中。"
+    if _wiki_update.cancelled():
+        return "Wiki 更新已取消。"
+    names = {"cn": "国服", "tw": "台服", "jp": "日服"}
+    results = _wiki_update.result()
+    return "Wiki 更新结果\n" + "\n".join(
+        f"{name}：{'更新成功' if results[code] else '更新失败，保留现有数据'}"
+        for code, name in names.items()
+    )
+
+
 @sv.scheduled_job("cron", hour="11", minute="45", jitter=14)
-@sv.on_fullmatch("更新wiki数据库")
-async def update_data_base(bot=None, ev=None):
-    try:
-        await update_pcr_database()
-        await init()
-        if bot and ev:
-            await bot.send(ev, "更新成功")
-    except Exception as e:
-        logger.error(f"更新wiki数据库失败: {e}")
-        if bot and ev:
-            await bot.send(ev, f"更新失败: {e}")
+async def update_data_base():
+    task, _ = _request_wiki_update()
+    await asyncio.shield(task)
 
 
-@sv.scheduled_job("cron", minute=0, hour="*")
-async def check_expiring_events():
-    server_cache = {}
-    try:
-        bot = get_bot()
-    except Exception:
-        logger.warning("环奈笔记活动结束提醒跳过：当前没有可用 Bot")
-        return
-    for group_id, config in group_data.items():
-        if not config.get("expire_remind") or not config["server_list"]:
-            continue
-        try:
-            lines = []
-            for server in config["server_list"]:
-                if server not in server_cache:
-                    expiring = await get_expiring_events(type_=server)
-                    server_cache[server] = [
-                        f"[{ServerType.get(server).name}] {name}\n"
-                        f"结束时间: {end_time}\n"
-                        f"剩余: {format_remaining(remaining)}"
-                        for name, end_time, remaining in expiring
-                    ]
-                lines.extend(server_cache[server])
-            if not lines:
-                continue
-            await bot.send_group_msg(
-                group_id=int(group_id),
-                message="以下活动将在1小时内结束：\n" + "\n".join(lines),
-            )
-            logger.info(f"群{group_id}活动结束提醒已发送")
-        except Exception:
-            logger.exception(f"群{group_id}活动结束提醒失败")
+@get_driver().on_shutdown
+async def stop_database_update():
+    if _wiki_update is not None and not _wiki_update.done():
+        _wiki_update.cancel()
+        await asyncio.gather(_wiki_update, return_exceptions=True)
+
+
+wiki_update_cmd = on_fullmatch(command_names("更新wiki数据库", "wiki更新状态"), permission=BOT_ADMIN)
+register_feature(wiki_update_cmd, "management", stateless=True)
+
+
+@wiki_update_cmd.handle()
+async def wiki_update_command(matcher: Matcher, event: Event):
+    if strip_command_start(event.get_plaintext()) == "wiki更新状态":
+        await matcher.finish(_wiki_update_status())
+    _, started = _request_wiki_update()
+    status = "已受理 Wiki 更新。" if started else "Wiki 更新进行中。"
+    await matcher.finish(status + " 可发送 wiki更新状态 查询结果。")
+
+
+sv.scheduled_job("cron", minute="*", timezone=SHANGHAI, misfire_grace_time=60, coalesce=True,
+                 id="pcr_calendar_daily")(daily_tick)
+sv.scheduled_job("cron", minute=0, timezone=SHANGHAI, id="pcr_calendar_expiry")(check_expiring_events)
+sv.scheduled_job("interval", seconds=10, id="pcr_calendar_pending")(deliver_pending)
+
+
+_waiting_for_proof_store = False
 
 
 @get_driver().on_startup
 async def startup():
-    global group_data
-    group_data = load_data()
-    update_group_schedule(group_data)
+    from apscheduler.jobstores.base import JobLookupError
+    from nonebot_plugin_apscheduler import scheduler
+
+    global _waiting_for_proof_store
+    for job in scheduler.get_jobs():
+        if re.fullmatch(r"pcr_wiki_schedule_(?:g:)?[0-9]+", job.id):
+            with suppress(JobLookupError):
+                job.remove()
+    report = await subscriptions.import_legacy()
+    _waiting_for_proof_store = report.waiting_for_store
+    if report.shadowed:
+        logger.info(f"日程旧配置已被生效配置覆盖，原件保留 keys={report.shadowed}")
+    if report.unresolved:
+        logger.warning(f"日程旧配置暂无法关联群 keys={report.unresolved}")
+    return report
+
+
+@get_driver().on_bot_connect
+async def resume_legacy_import(bot):
+    from src.qq_identity import store_ready
+
+    if _waiting_for_proof_store and store_ready():
+        await startup()

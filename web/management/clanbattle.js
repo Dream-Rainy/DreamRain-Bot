@@ -47,27 +47,35 @@ window.clanUI.manage=function(view,data,root,actions){
   async function confirmChange(title,text,perform){const d=dialog(title);d.append(el('p',text,'muted'));const error=errorNode();
     d.append(error,button('确认',async()=>{try{await perform();d.close();await actions.refresh();}catch(e){error.textContent=e.message;}}));}
   function linkEditor(row){const d=dialog('关联会战成员'),form=el('form');form.onsubmit=e=>e.preventDefault();
-    const qq=el('input');qq.value=data.editable?(row.qq[0]||data.actor):data.actor;qq.readOnly=!data.editable;qq.inputMode='numeric';qq.maxLength=20;
+    const qq=el('input');qq.value=data.editable?(row.user_uuids[0]||data.actor):data.actor;qq.readOnly=!data.editable;qq.maxLength=36;
     const uid=el('input');uid.value=/^[0-9]+$/.test(row.pcrid)?row.pcrid:'';uid.readOnly=!!uid.value;uid.inputMode='numeric';uid.maxLength=20;
-    field(form,'QQ号',qq);field(form,'游戏ID',uid);const error=errorNode();form.append(error,button('保存关联',async()=>{
-      try{const result=await actions.request('people/link',{period_id:data.period_id,expected:data.version,qq:qq.value.trim(),uid:uid.value.trim()});
+    field(form,'用户 UUID 或 QQ 号',qq);field(form,'游戏ID',uid);const error=errorNode();form.append(error,button('保存关联',async()=>{
+      const identifier=qq.value.trim(),field=/^[0-9]+$/.test(identifier)?'qq':'user_uuid';
+      try{const result=await actions.request('people/link',{period_id:data.period_id,expected:data.version,[field]:identifier,uid:uid.value.trim()});
         d.close();await actions.refresh();actions.notice(result.message);}catch(e){error.textContent=e.message;}}));d.append(form);
   }
   if(view==='people'){
     const summary=el('div',undefined,'management-summary');summary.append(el('span','本期成员与身份登记'),el('small',data.total+'条 · 关联维护不会改变游戏名册'));root.append(summary);
-    const {wrap,tbody}=table(['成员 / 游戏ID','QQ关联','今日折算 / 补偿','当前登记','管理']);
+    const {wrap,tbody}=table(['成员 / 游戏ID','成员关联','今日折算 / 补偿','当前登记','管理']);
     for(const row of data.items){const tr=el('tr'),name=el('td'),identity=el('td'),daily=el('td'),queues=el('td'),operations=el('td');
       name.append(el('strong',row.name),el('small',row.pcrid,'subtext'));identity.append(el('span',labels[row.state]||row.state,'state-badge '+row.state));
+      if(row.display_name!==row.name)identity.append(el('small',row.display_name,'subtext'));
+      for(const id of row.user_uuids)identity.append(el('small',id,'subtext'));
       for(const qq of row.qq)identity.append(el('small','QQ '+qq,'subtext'));
-      daily.append(el('strong',row.knife===null?'—':row.knife+'刀'+(row.pending?' *':'')),el('small',row.inventory.filter(v=>v!=='—').join('；'),'subtext'));
-      for(const entry of row.registrations){const item=el('div',undefined,'queue-item');item.append(el('span',entry.boss+'王 · '+{apply:'申请',tree:'挂树',subscribe:'预约'}[entry.kind]),el('small',entry.text||'无留言','subtext'));
+      daily.append(el('strong',row.knife_label));
+      if(row.normal_starts){
+        const [minimum,maximum]=row.normal_starts;
+        daily.append(el('small','普通挑战 '+(minimum===maximum?minimum:minimum+'～'+maximum)+'/3','subtext'));
+      }
+      daily.append(el('small',row.inventory.filter(v=>v!=='—').join('；'),'subtext'));
+      for(const entry of row.registrations){const item=el('div',undefined,'queue-item');item.append(el('span',entry.boss+'王 · '+{apply:'申请',tree:'挂树',subscribe:'预约'}[entry.kind]),el('small',[entry.display_name,entry.description||entry.text||'无留言',entry.status].filter(Boolean).join(' · '),'subtext'));
         if(data.editable)item.append(button('清理',()=>confirmChange('清理登记',row.name+' · '+entry.boss+'王 · '+entry.text,
           ()=>actions.request('queues/delete',{period_id:data.period_id,id:entry.id,kind:entry.kind,expected:entry.expected}))));queues.append(item);}
       if(!row.registrations.length)queues.textContent='—';
       const opts=el('div',undefined,'row-actions');
-      if(data.editable||row.state==='unbound'||row.qq.includes(data.actor))opts.append(button('关联',()=>linkEditor(row)));
-      for(const qq of row.qq)if(data.editable||qq===data.actor)opts.append(button('解绑 '+qq,()=>confirmChange('解除关联',row.name+' ↔ QQ '+qq,
-        ()=>actions.request('people/link',{period_id:data.period_id,expected:data.version,qq,uid:null}))));
+      if((row.user_uuids.length || row.state==='unbound' && row.pcrid !== '—') && (data.editable||row.state==='unbound'||row.user_uuids.includes(data.actor)))opts.append(button('关联',()=>linkEditor(row)));
+      for(const qq of row.user_uuids)if(data.editable||qq===data.actor)opts.append(button('解绑 '+qq,()=>confirmChange('解除关联',row.name+' ↔ '+qq,
+        ()=>actions.request('people/link',{period_id:data.period_id,expected:data.version,user_uuid:qq,uid:null}))));
       if(/^[0-9]+$/.test(row.pcrid))opts.append(button('查看出刀',()=>actions.focusRecords(row.pcrid)));operations.append(opts);
       tr.append(name,identity,daily,queues,operations);tbody.append(tr);
     }root.append(wrap);if(!data.items.length)root.append(el('p','没有符合条件的成员','empty'));return;
@@ -111,7 +119,7 @@ window.clanUI.manage=function(view,data,root,actions){
   }
   function manualText(value){return value.manual_flag===undefined?'自动推断':kind(value.manual_flag)+(value.manual_source?'，来源 #'+value.manual_source:'');}
   function renderPreview(preview,container){container.replaceChildren(el('h3','整日影响预览'));
-    container.append(el('p','记录折算 '+preview.before.knife+' → '+preview.after.knife+'刀；库存：'+preview.after.inventory.filter(v=>v!=='—').join('；'),'preview-summary'));
+    container.append(el('p','记录折算 '+preview.before.knife_label+' → '+preview.after.knife_label+'，库存 '+preview.after.inventory.filter(v=>v!=='—').join('、'),'preview-summary'));
     if(preview.after.status!=='ok')container.append(el('p',preview.after.issue||'采集不足，补偿库存仍待核验','inline-warning'));
     const {wrap,tbody}=table(['记录','原结果','预览结果','来源']);
     for(const after of preview.after.records){const before=preview.before.records.find(r=>r.id===after.id);const tr=el('tr');tr.append(el('td','#'+after.id+' '+after.time_text),el('td',kind(before?.flag)),el('td',kind(after.flag)),el('td',sourceText(after)));tbody.append(tr);}container.append(wrap);

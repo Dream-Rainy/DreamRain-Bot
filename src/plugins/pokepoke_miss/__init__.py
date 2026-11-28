@@ -9,5 +9,5 @@ __plugin_meta__ = PluginMetadata(
     usage="戳一戳",
     type="application",
     homepage="https://github.com/shengwang52005/pokepoke_miss",
-    supported_adapters={"~onebot.v11"},
+    supported_adapters={"~onebot.v11", "~qq"},
 )

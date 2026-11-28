@@ -15,7 +15,7 @@ __plugin_meta__ = PluginMetadata(
     type="application",
     homepage="https://github.com/DreamRain/DreamRain-Bot",
     config=Config,
-    supported_adapters={"~onebot.v11"},
+    supported_adapters={"~onebot.v11", "~qq"},
     extra={"author": "DreamRain"},
 )
 

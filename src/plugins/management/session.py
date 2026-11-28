@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from secrets import token_urlsafe
 from time import monotonic
+from uuid import UUID
 
 from fastapi import HTTPException
 
@@ -16,8 +17,47 @@ class Identity:
     label: str
     expires: float
     bot_id: str = ""
-    group_id: int | None = None
+    group_id: int | str | None = None
     cleanup: list = field(default_factory=list, repr=False)
+    legacy_qq: str | None = None
+
+    subject: str | None = None
+
+    async def current_subject(self, db):
+        from src.platform_identity import active
+        from src.plugins.platform_adapter.identity import verified_user
+        from src.qq_identity import OfficialIdentity
+        if self.adapter == "qq":
+            return await verified_user(db, who=OfficialIdentity(self.bot_id, self.platform_id))
+        if self.adapter == "onebot":
+            return await verified_user(db, number=self.platform_id)
+        return await active(db, self.subject, "user")
+
+    async def arcade_user(self):
+        from src.plugins.platform_adapter import identity
+        from src.qq_identity import OfficialIdentity, arcade_owner
+        async with identity.get_session() as db, db.begin():
+            subject = await self.current_subject(db)
+        platform, key = self.adapter, self.platform_id
+        if platform == "qq":
+            platform, key = "qq_official", OfficialIdentity(self.bot_id, self.platform_id).key
+        elif platform == "onebot":
+            platform = "qq"
+        _, owner = await arcade_owner(subject, platform, key, self.bot_id)
+        return owner
+
+    @property
+    def business_id(self):
+        return self.legacy_qq if self.adapter == "qq" else self.platform_id
+
+
+def group_identifier(value):
+    if value.isascii() and value.isdecimal() and not value.startswith("0") and len(value) <= 19 and int(value) < 2**63:
+        return int(value)
+    identifier = str(UUID(value))
+    if identifier != value.lower():
+        raise ValueError("群 UUID 格式不正确")
+    return identifier
 
 
 class Sessions:
@@ -75,4 +115,6 @@ class Sessions:
 
     def admin(self, member):
         allowed = self.superusers()
+        if member.adapter == "qq":
+            return self.live(member) and f"qq:{member.bot_id}:{member.platform_id}" in allowed
         return self.live(member) and (member.platform_id in allowed or f"{member.adapter}:{member.platform_id}" in allowed)

@@ -1,15 +1,18 @@
 import re
 
 from nonebot import on_message, logger
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
+from nonebot.adapters import Bot
+from nonebot.adapters.onebot.v11 import GroupMessageEvent
+from src.plugin_adapters.context import GroupEvent
+from src.plugin_adapters.storage import subject_keys
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter import identity
 
 from . import config
 
-repeater_group = config.repeater_group
-shortest = config.shortest_length
-blacklist = config.blacklist
-
 m = on_message(priority=10, block=False)
+
+register_feature(m, "repeater", native=True, passive=True)
 
 last_message = {}
 message_times = {}
@@ -32,24 +35,24 @@ def message_preprocess(message: str):
 
 
 @m.handle()
-async def repeater(bot: Bot, event: GroupMessageEvent):
-    # 检查是否在黑名单中
-    if event.raw_message in blacklist:
-        logger.debug(f'[复读姬] 检测到黑名单消息: {event.raw_message}')
+async def repeater(bot: Bot, event: GroupEvent):
+    allowed = config.repeater_group
+    if not allowed:
         return
-    gid = str(event.group_id)
-    if gid in repeater_group or "all" in repeater_group:
-        global last_message, message_times
-        message, raw_message = message_preprocess(str(event.message))
-        logger.debug(f'[复读姬] 这一次消息: {message}')
-        logger.debug(f'[复读姬] 上一次消息: {last_message.get(gid)}')
-        if last_message.get(gid) != message:
-            message_times[gid] = 1
-        else:
-            message_times[gid] += 1
-        logger.debug(f'[复读姬] 已重复次数: {message_times.get(gid)}/{config.shortest_times}')
-        if message_times.get(gid) == config.shortest_times:
-            logger.debug(f'[复读姬] 原始的消息: {str(event.message)}')
-            logger.debug(f"[复读姬] 欲发送信息: {raw_message}")
-            await bot.send_group_msg(group_id=event.group_id, message=raw_message, auto_escape=False)
-        last_message[gid] = message
+    message = event.get_message()
+    raw = str(message)
+    if raw in config.blacklist or not raw.strip():
+        return
+    subjects = await identity.dispatch_subjects(bot, event)
+    room = subjects.group
+    if "all" not in allowed:
+        async with identity.get_session() as db:
+            ids, aliases = await subject_keys(db, room, "group")
+        keys = set(ids) | {a.external for a in aliases if a.provider == "onebot"}
+        if not keys.intersection(map(str, allowed)):
+            return
+    comparable = message_preprocess(raw)[0] if isinstance(event, GroupMessageEvent) else raw
+    count = message_times.get(room, 0) + 1 if last_message.get(room) == comparable else 1
+    last_message[room], message_times[room] = comparable, count
+    if count == config.shortest_times:
+        await bot.send(event, message)

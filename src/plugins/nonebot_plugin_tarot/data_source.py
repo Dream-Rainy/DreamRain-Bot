@@ -3,11 +3,15 @@ import random
 from io import BytesIO
 from pathlib import Path
 
-from nonebot.adapters.onebot.v11 import Bot, MessageSegment
-from nonebot.adapters.onebot.v11.event import (GroupMessageEvent, MessageEvent,
+from nonebot.adapters import Bot as BaseBot, Event
+from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
+from nonebot.adapters.onebot.v11.event import (GroupMessageEvent,
                                                PrivateMessageEvent)
+from nonebot.adapters.qq.event import QQMessageEvent
 from nonebot.matcher import Matcher
 from PIL import Image
+
+from src.plugins.platform_adapter.sender import send_to_event
 
 from .config import EventNotSupport, ResourceError, get_tarot, tarot_config
 
@@ -71,7 +75,7 @@ class Tarot:
         self.tarot_json: Path = Path(__file__).parent / "tarot.json"
         self.is_chain_reply: bool = tarot_config.chain_reply
 
-    async def divine(self, bot: Bot, matcher: Matcher, event: MessageEvent) -> None:
+    async def divine(self, bot: BaseBot, matcher: Matcher, event: Event) -> None:
         '''
             General tarot devination.
             1. Choose a theme
@@ -90,7 +94,9 @@ class Tarot:
             formation_name = random.choice(list(all_formations))
             formation = all_formations.get(formation_name)
 
-        await matcher.send(f"启用{formation_name}，正在洗牌中")
+        official = isinstance(event, QQMessageEvent)
+        if not official:
+            await matcher.send(f"启用{formation_name}，正在洗牌中")
 
         # 2. Get cards of "cards_num"
         cards_num: int = formation.get("cards_num")
@@ -103,6 +109,7 @@ class Tarot:
 
         # 4. Genrate message
         chain = []
+        spread = Message(f"牌阵：{formation_name}\n") if official else None
         for i in range(cards_num):
             # Select the #i tarot
             if is_cut and i == cards_num - 1:
@@ -113,9 +120,11 @@ class Tarot:
 
             flag, msg_body = await self._get_text_and_image(theme, cards_info_list[i])
             if not flag:
-                await matcher.finish(msg_body)
+                await matcher.finish(str(msg_body))
 
-            if isinstance(event, PrivateMessageEvent):
+            if spread is not None:
+                spread += msg_header + msg_body
+            elif isinstance(event, PrivateMessageEvent):
                 if i < cards_num:
                     await matcher.send(msg_header + msg_body)
                 else:
@@ -133,7 +142,9 @@ class Tarot:
             else:
                 raise EventNotSupport
 
-        if self.is_chain_reply:
+        if spread is not None:
+            await send_to_event(bot, event, spread)
+        elif chain:
             await bot.send_group_forward_msg(group_id=event.group_id, messages=chain)
 
     async def onetime_divine(self) -> MessageSegment:

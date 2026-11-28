@@ -1,16 +1,17 @@
 import contextlib
+from dataclasses import dataclass
 from datetime import datetime
+import time
 from functools import wraps
 
 import traceback
 from typing import DefaultDict, Dict, List, Union
 
 from loguru import logger
-from nonebot import get_bot, get_driver, require
+from nonebot import get_driver
 from zoneinfo import ZoneInfo
 
-require("nonebot_plugin_apscheduler")
-from nonebot_plugin_apscheduler import scheduler  # noqa: E402
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 from .draw.draw_max_boss_time_return import draw_max_boss_time_return
 
@@ -64,7 +65,6 @@ from .skill_text_handle import get_skill_ids, get_skill_level
 from .draw.draw_introduce import draw_introduce
 from .draw.draw_story import draw_story
 from .draw.draw_skill import draw_all_skill, draw_pattern
-from src.plugins.platform_adapter.sender import send_group
 
 database_dict = {"cn": cn_data, "jp": jp_data, "tw": tw_data}
 
@@ -556,7 +556,7 @@ def fliter_event_list(
 ):
     in_progress_list = []
     coming_soon_list = []
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
     for event in event_list:
         if is_in_progress(now, event.start_time, event.end_time, is_fix_jp):
             in_progress_list.append(event)
@@ -612,26 +612,42 @@ def format_event_name(
     return "活动"
 
 
-@judge_platform
-async def get_expiring_events(
-    type_: str = None, data: PCRDatabase = None, within_seconds: int = 3600
-):
-    is_fix_jp = type_ == "jp"
-    now = datetime.now()
-    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+@dataclass(frozen=True)
+class ExpiringEvent:
+    source: str
+    name: str
+    end_time: str
+    expires_at: int
+
+
+def event_source(event):
+    if isinstance(event, EventData):
+        return f"{event.source_table}/{event.event_id}"
+    if isinstance(event, GachaHistoryData):
+        return f"gacha/{event.gacha_id}"
+    if isinstance(event, CampaignFreegachaData):
+        return f"free/{event.id}"
+    if isinstance(event, ClanBattleData):
+        return f"battle/{event.clan_battle_id}"
+    return event.source_id
+
+
+async def get_expiring_events(type_: str, within_seconds: int = 3600):
+    data = get_db_by_type(type_)
+    if data is None:
+        raise ValueError(f"无法获取 {type_} 类型的数据")
+    jp = type_ == "jp"
+    now = int(time.time())
     expiring = []
     for event in await fetch_calendar_events(data):
-        start_time = getattr(event, "start_time", None)
-        end_time = getattr(event, "end_time", None)
-        if not start_time or not end_time:
+        if not event.start_time or not event.end_time:
             continue
-        if not is_in_progress(now_str, start_time, end_time, is_fix_jp):
-            continue
-        remaining = (parse_datetime(end_time, is_fix_jp) - now).total_seconds()
-        if 0 < remaining <= within_seconds:
-            expiring.append((format_event_name(event), end_time, remaining))
-    expiring.sort(key=lambda item: item[2])
-    return expiring
+        end = int(parse_datetime(event.end_time, jp).replace(tzinfo=SHANGHAI).timestamp())
+        if now < end <= now + within_seconds:
+            start = parse_datetime(event.start_time, jp).replace(tzinfo=SHANGHAI)
+            if start.timestamp() < now:
+                expiring.append(ExpiringEvent(event_source(event), format_event_name(event), event.end_time, end))
+    return sorted(expiring, key=lambda event: event.expires_at)
 
 
 @judge_platform
@@ -642,7 +658,7 @@ async def get_schedule(type_: str = None, data: PCRDatabase = None):
     in_progress_list, coming_soon_list = fliter_event_list(
         calendar_event_list, is_fix_jp
     )
-    now = datetime.now()
+    now = datetime.now(SHANGHAI)
     birthday_list = await data.get_birthday_list(now.timestamp(), 7)
     for birthday in birthday_list:
         if birthday.day == now.day and birthday.month == now.month:
@@ -680,40 +696,3 @@ async def get_schedule(type_: str = None, data: PCRDatabase = None):
             direction="horizontal",
         )
     )
-
-
-async def send_calendar(group_id, config: dict):
-    if not config["server_list"]:
-        return
-    try:
-        bot = get_bot()
-    except Exception:
-        logger.warning("环奈笔记日程推送跳过：当前没有可用 Bot")
-        return
-    for server in config["server_list"]:
-        msg = await get_schedule(type_=server)
-        try:
-            await send_group(bot, group_id, msg)
-            logger.info(f"群{group_id}推送{server}日程成功")
-        except Exception:
-            logger.info(f"群{group_id}推送{server}日程失败")
-
-
-def update_group_schedule(group_data: dict):
-    for group_id, config in group_data.items():
-        if not config.get("server_list"):
-            with contextlib.suppress(Exception):
-                scheduler.remove_job(f"pcr_wiki_schedule_{group_id}")
-            continue
-        scheduler.add_job(
-            send_calendar,
-            "cron",
-            args=(group_id, config),
-            id=f"pcr_wiki_schedule_{group_id}",
-            replace_existing=True,
-            hour=config["hour"],
-            minute=config["minute"],
-            timezone=ZoneInfo("Asia/Shanghai"),
-            misfire_grace_time=60,
-            coalesce=True,
-        )

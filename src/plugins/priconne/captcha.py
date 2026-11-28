@@ -3,12 +3,18 @@ from __future__ import annotations
 import asyncio
 import secrets
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from uuid import uuid4
 
 import httpx
-from nonebot import get_driver, logger
+from nonebot import get_driver, logger, on_command
+from nonebot.adapters import Message
+from nonebot.params import CommandArg
+
+from src.plugin_adapters.context import BOT_ADMIN
+from src.plugin_routing import register_feature
 
 from .bsgamesdk import captch
-from .compat import Service
 from .config import config
 
 
@@ -17,7 +23,6 @@ captcha_header = {
     "User-Agent": "DreamRain-Bot/priconne",
 }
 
-sv = Service("priconne验证码", visible=False)
 _captcha_auto = config.priconne_captcha_auto
 _captcha_local = config.priconne_captcha_local
 _pending: dict[str, "ManualCaptchaRequest"] = {}
@@ -28,6 +33,9 @@ class CaptchaContext:
     bot: object | None = None
     user_id: int | str | None = None
     group_id: int | str | None = None
+    owner: str | None = None
+    scope: str | None = None
+    prompt: Callable[[str], Awaitable[None]] | None = None
 
 
 @dataclass
@@ -186,6 +194,24 @@ async def auto_captcha_verifier():
 async def manual_captcha_verifier(ctx: CaptchaContext | None = None):
     cap = await captch()
     gt, challenge, userid = cap["gt"], cap["challenge"], cap["gt_user_id"]
+    if ctx and ctx.owner and ctx.scope:
+        from . import monitor_accounts as accounts
+
+        attempt = str(uuid4())
+        ttl = max(config.priconne_captcha_timeout, 1)
+        url = _captcha_url(gt, challenge, userid)
+        token = await accounts.open_challenge(ctx.owner, ctx.scope, attempt, url, ttl=ttl)
+        try:
+            if ctx.prompt:
+                await ctx.prompt(f"请本人完成验证：{url}\n在原好友私聊发送 /priconne.validate {token} <人工验证结果>")
+            async with asyncio.timeout(ttl):
+                while True:
+                    answer = await accounts.challenge_answer(token, attempt)
+                    if answer:
+                        return {"challenge": challenge, "gt_user_id": userid, "validate": answer}
+                    await asyncio.sleep(1)
+        finally:
+            await accounts.close_challenge(token, attempt)
     token = _new_token()
     req = ManualCaptchaRequest(
         token=token,
@@ -229,40 +255,31 @@ async def captcha_verifier(ctx: CaptchaContext | None = None):
 
 def create_captcha_verifier(ctx: CaptchaContext | None = None):
     async def verifier():
+        if ctx and ctx.owner:
+            return await manual_captcha_verifier(ctx)
         return await captcha_verifier(ctx)
 
     return verifier
 
 
-@sv.on_command("priconne.validate", aliases=("/priconne.validate", "公主连结验证码", "自动报刀验证码"), only_to_me=False)
-async def handle_validate(session):
-    args = session.current_arg_text.strip().split()
-    try:
-        if len(args) == 1:
-            token = submit_manual_validate(args[0])
-        elif len(args) >= 2:
-            token = submit_manual_validate(args[1], args[0])
-        else:
-            await session.send("用法：/priconne.validate <validate> 或 /priconne.validate <编号> <validate>")
-            return
-    except Exception as e:
-        await session.send(str(e))
-        return
-    await session.send(f"priconne 验证码已提交：{token}")
+captcha_mode = on_command(
+    ("priconne", "captcha"), aliases={"自动报刀过码"}, permission=BOT_ADMIN, force_whitespace=True,
+)
+register_feature(captcha_mode, "management", stateless=True)
 
 
-@sv.on_command("priconne.captcha", aliases=("/priconne.captcha", "自动报刀过码"), only_to_me=False)
-async def handle_captcha_mode(session):
-    arg = session.current_arg_text.strip().lower()
+@captcha_mode.handle()
+async def handle_captcha_mode(args: Message = CommandArg()):
+    arg = args.extract_plain_text().strip().lower()
     if arg in ("auto", "自动", "on", "true", "1"):
         set_captcha_auto(True)
-        await session.send("priconne 过码已切换为自动优先")
-    elif arg in ("manual", "手动", "off", "false", "0"):
+        await captcha_mode.finish("priconne 过码已切换为自动优先")
+    if arg in ("manual", "手动", "off", "false", "0"):
         set_captcha_auto(False)
-        await session.send("priconne 过码已切换为手动")
-    else:
-        mode = "自动(本地+远程)" if is_captcha_auto_enabled() else "手动"
-        if is_captcha_auto_enabled() and not _captcha_local:
-            mode = "自动(仅远程)"
-        pending = ", ".join(sorted(_pending)) or "无"
-        await session.send(f"priconne 当前过码模式：{mode}；等待中：{pending}")
+        await captcha_mode.finish("priconne 过码已切换为手动")
+
+    mode = "自动(本地+远程)" if is_captcha_auto_enabled() else "手动"
+    if is_captcha_auto_enabled() and not _captcha_local:
+        mode = "自动(仅远程)"
+    pending = ", ".join(sorted(_pending)) or "无"
+    await captcha_mode.finish(f"priconne 当前过码模式：{mode}；等待中：{pending}")

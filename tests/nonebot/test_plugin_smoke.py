@@ -78,6 +78,21 @@ assert not missing_core_plugins, f"missing core plugins: {{sorted(missing_core_p
     _run_clean_nonebot_script(script)
 
 
+def test_should_register_orm_when_arena_loads_before_other_business_plugins():
+    _run_clean_nonebot_script("""
+import nonebot
+from nonebot.adapters.onebot.v11 import Adapter
+
+nonebot.init(driver="~fastapi", lxns_api_key="test", db_engine="sqlite")
+nonebot.get_driver().register_adapter(Adapter)
+nonebot.load_plugin("nonebot_plugin_saa")
+
+nonebot.require("src.plugins.nonebot_plugin_pcrjjc")
+
+assert {"nonebot_plugin_orm", "nonebot_plugin_pcrjjc"} <= {p.name for p in nonebot.get_loaded_plugins()}
+""")
+
+
 def test_orm_can_resolve_known_migration_revisions_in_clean_process():
     script = f"""
 import nonebot

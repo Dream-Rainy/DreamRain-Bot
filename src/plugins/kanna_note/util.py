@@ -257,13 +257,6 @@ def format_remaining(seconds: float) -> str:
 
 def load_data():
     if not DATA_PATH.exists():
-        DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-        DATA_PATH.write_text("{}", encoding="utf8")
-    with open(DATA_PATH, "r", encoding="utf8") as f:
-        return json.load(f)
-
-
-def save_data(data: dict):
-    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(DATA_PATH, "w", encoding="utf8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        return {}
+    with DATA_PATH.open(encoding="utf8") as source:
+        return json.load(source)

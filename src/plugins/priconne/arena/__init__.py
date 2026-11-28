@@ -2,16 +2,21 @@ import asyncio
 from typing import Optional
 
 from nonebot import get_driver, logger
+from nonebot.adapters import Event
 from nonebot.adapters.onebot.v11 import Message
+from nonebot.adapters.qq.event import QQMessageEvent
+
+from src.plugins.platform_adapter.identity import dispatch_subjects
 
 from .. import chara
 from .._pcr_data import CHARA_NAME  # noqa: F401 - used by other modules
 from ..compat import Service, priv
 from .qq_context_requests import (
     RegionEnum,
-    PopRequest,
-    gs_qqid2request,
-    QueryRequestContext,
+    SCREENSHOT_TIMEOUT,
+    has_requests,
+    pop_request,
+    remember_request,
 )
 
 sv_help = '''
@@ -53,7 +58,7 @@ async def QueryArenaInterface(bot, ev, msg: Message, region: RegionEnum):
         await QueryArenaTextAsync(msg.extract_plain_text().strip(), region, bot, ev)
 
 
-@sv.on_prefix(gs_prefix_all)
+@sv.on_prefix(gs_prefix_all, feature="arena", stateless=True)
 async def QueryAllInterface(bot, ev):
     if IsEmptyMessage(ev.message):
         await bot.send(ev, sv.help_)
@@ -62,45 +67,49 @@ async def QueryAllInterface(bot, ev):
         await bot.send(ev, '请使用 bjjc/rjjc/tjjc 以过滤查询的服务器。')
 
 
-@sv.on_prefix(gs_prefix_bilibili)
+async def _request_key(bot, ev):
+    provider = bot._bot
+    subjects = await dispatch_subjects(provider, ev._event)
+    return provider.adapter.get_name(), provider.self_id, subjects.group, subjects.user
+
+
+async def _regional_query(bot, ev, region, label):
+    if not IsEmptyMessage(ev.message):
+        return await QueryArenaInterface(bot, ev, ev.message, region)
+    remember_request(await _request_key(bot, ev), region)
+    await bot.send(ev, f'已收到查作业（{label}）请求，请在 {SCREENSHOT_TIMEOUT} 秒内发送防守队伍截图')
+
+
+@sv.on_prefix(gs_prefix_bilibili, feature="arena", stateless=True)
 async def QueryBilibiliInterface(bot, ev):
-    from .qq_context_requests import gs_seconds_to_wait
-    if IsEmptyMessage(ev.message):
-        await bot.send(ev, f'已收到查作业（B服）请求，请在 {gs_seconds_to_wait} 秒内发送防守队伍截图')
-        gs_qqid2request[ev.user_id] = QueryRequestContext(RegionEnum.Bilibili)
-    else:
-        await QueryArenaInterface(bot, ev, ev.message, RegionEnum.Bilibili)
+    await _regional_query(bot, ev, RegionEnum.Bilibili, "B服")
 
 
-@sv.on_prefix(gs_prefix_taiwan)
+@sv.on_prefix(gs_prefix_taiwan, feature="arena", stateless=True)
 async def QueryTaiwanInterface(bot, ev):
-    from .qq_context_requests import gs_seconds_to_wait
-    if IsEmptyMessage(ev.message):
-        await bot.send(ev, f'已收到查作业（台服）请求，请在 {gs_seconds_to_wait} 秒内发送防守队伍截图')
-        gs_qqid2request[ev.user_id] = QueryRequestContext(RegionEnum.Taiwan)
-    else:
-        await QueryArenaInterface(bot, ev, ev.message, RegionEnum.Taiwan)
+    await _regional_query(bot, ev, RegionEnum.Taiwan, "台服")
 
 
-@sv.on_prefix(gs_prefix_japan)
+@sv.on_prefix(gs_prefix_japan, feature="arena", stateless=True)
 async def QueryJapanInterface(bot, ev):
-    from .qq_context_requests import gs_seconds_to_wait
-    if IsEmptyMessage(ev.message):
-        await bot.send(ev, f'已收到查作业（日服）请求，请在 {gs_seconds_to_wait} 秒内发送防守队伍截图')
-        gs_qqid2request[ev.user_id] = QueryRequestContext(RegionEnum.Japan)
-    else:
-        await QueryArenaInterface(bot, ev, ev.message, RegionEnum.Japan)
+    await _regional_query(bot, ev, RegionEnum.Japan, "日服")
 
 
-@sv.on_message()
+def _has_pending_image(event: Event, state):
+    if not has_requests():
+        return False
+    if isinstance(event, QQMessageEvent):
+        return any(a.url and a.content_type.startswith("image/") for a in event.attachments or ())
+    return bool(event.get_message()["image"])
+
+
+@sv.on_message(_has_pending_image, feature="arena", passive=True, stateless=True)
 async def QueryArenaMessageContextInterface(bot, ev):
     image_url = GetImageUrlFromMessage(ev.message)
     if not image_url:
         return
-    req = PopRequest(ev.user_id)
-    if req is None:
-        return
-    await QueryArenaImageAsync(image_url, req.region, bot, ev)
+    if region := pop_request(await _request_key(bot, ev)):
+        await QueryArenaImageAsync(image_url, region, bot, ev)
 
 
 async def QueryArenaImageAsync(image_url: str, region: RegionEnum, bot, ev) -> None:
@@ -158,7 +167,7 @@ async def _arena_icon_warmup_startup() -> None:
     asyncio.create_task(_task())
 
 
-@sv.on_fullmatch("竞技场预热状态")
+@sv.on_fullmatch("竞技场预热状态", feature="arena", stateless=True)
 async def arena_warmup_status(bot, ev):
     state = chara.get_icon_warmup_state()
     if not state:
@@ -177,7 +186,7 @@ async def arena_warmup_status(bot, ev):
     )
 
 
-@sv.on_fullmatch("竞技场预热头像")
+@sv.on_fullmatch("竞技场预热头像", feature="arena", stateless=True)
 async def arena_warmup_manual(bot, ev):
     if not priv.check_priv(ev, priv.ADMIN):
         await bot.send(ev, "权限不足")

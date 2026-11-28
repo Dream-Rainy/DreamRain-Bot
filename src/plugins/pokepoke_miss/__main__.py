@@ -1,13 +1,21 @@
 from nonebot import on_notice, on_command
+from nonebot.adapters import Event
 from nonebot.adapters.onebot.v11 import PokeNotifyEvent, Bot
+
+from nonebot.adapters.qq.event import Event as QQEvent
 
 import random
 
+from src.plugin_routing import register_feature
+
 help = on_command("pokehelp")
+register_feature(help, "pokepoke", stateless=True)
 
 @help.handle()
-async def handle_help():
-    await help.send(f"pokepoke_miss\n戳一戳回复\n使用方法：戳一下bot就可以了喔~")
+async def handle_help(event: Event):
+    if isinstance(event, QQEvent):
+        await help.finish("戳一戳玩法使用 OneBot 的戳一戳通知。在支持的会话中戳一下 OneBot 即可。")
+    await help.send("pokepoke_miss\n戳一戳回复\n使用方法：戳一下bot就可以了喔~")
 
 # 戳一戳
 def _poke_check(event:PokeNotifyEvent):

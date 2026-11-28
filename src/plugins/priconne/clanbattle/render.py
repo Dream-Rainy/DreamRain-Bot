@@ -4,13 +4,18 @@ import re
 
 from PIL import Image, ImageDraw
 
+from src.request_timing import timed_stage
+
 from ..compat.convert2img import _load_font
 from ..compat.util import pic2b64
 
 
 def _wrapped(value, width, font):
+    value = str(value)
+    if "\n" not in value and font.getlength(value) <= width:
+        return [value]
     result, line = [], ""
-    for word in re.findall(r"[A-Za-z0-9]+(?:[.:/–-][A-Za-z0-9]+)*%?|[^A-Za-z0-9]", str(value)):
+    for word in re.findall(r"[A-Za-z0-9]+(?:[.:/–-][A-Za-z0-9]+)*%?|[^A-Za-z0-9]", value):
         if word == "\n" or (line and font.getlength(line + word) > width):
             result.append(line)
             line = ""
@@ -153,7 +158,10 @@ def _report_canvas(title, metadata, cards, sections, note):
 
 
 def _report_image(title, metadata, cards, sections, note):
-    return f"[CQ:image,file={pic2b64(_report_canvas(title, metadata, cards, sections, note))}]"
+    with timed_stage("render_canvas"):
+        canvas = _report_canvas(title, metadata, cards, sections, note)
+    with timed_stage("render_encode"):
+        return f"[CQ:image,file={pic2b64(canvas)}]"
 
 
 def _range_columns_image(title, metadata, caption, columns, note):

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from tests.fixtures.clanbattle import create_battle_tables, queue_owners
 import pytest
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -9,8 +10,8 @@ async def test_correction_uses_private_input_and_independent_before_after(editor
     from copy import deepcopy
     c = editors
     dao = c.sql.RecordDao(789, c.period)
-    async with c.sessions() as session:
-        raw, binding = await dao._correction_rows(session)
+    raw = await dao.get_settlement_records(c.period.start, c.period.end)
+    binding = c.period.id
     original = deepcopy(raw)
     result, _, _, _ = c.sql._prepare_correction(c.period, binding, raw, 2, .5, 1, '核对来源')
     expected_after = deepcopy(original)
@@ -56,6 +57,35 @@ async def test_concurrent_corrections_commit_only_once(editors, monkeypatch):
         assert row.damage == 300000000 and row.remain_time == row.battle_time == 90
 
 
+async def test_reports_keep_settlement_rows_without_resolving_the_same_room_twice(editors):
+    from sqlalchemy import event
+    from src.platform_identity import ProviderKey, resolve
+
+    # Arrange an already linked group with the original settlement rows and scope the SQL observer to its read.
+    c = editors
+    expected = await c.sql.RecordDao(789, c.period).get_settlement_records(c.period.start, c.period.end)
+    async with c.sessions.begin() as db:
+        owner = await resolve(db, ProviderKey.onebot("group", "789"))
+
+    owner_reads = []
+
+    def observe(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().startswith("SELECT") and "FROM bot_subject" in statement:
+            owner_reads.append(statement)
+
+    engine = c.sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        # Act using the normal DAO for an official group's UUID.
+        actual = await c.sql.RecordDao(owner, c.period).get_settlement_records(c.period.start, c.period.end)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+
+    # Assert both the data and the work against the identity store.
+    assert [row["battle_log_id"] for row in expected] == [101, 102, 103] and actual == expected
+    assert len(owner_reads) == 1
+
+
 async def test_report_queue_batch_preserves_distinct_groups_bosses_and_lap_limit(app, monkeypatch):
     from sqlalchemy import event
     from src.plugins.priconne.clanbattle import sql
@@ -69,15 +99,14 @@ async def test_report_queue_batch_preserves_distinct_groups_bosses_and_lap_limit
             selects.append(statement)
     try:
         async with engine.begin() as connection:
-            for model in (Apply, Tree, Subscribe):
-                await connection.run_sync(lambda db, model=model: model.__table__.create(db))
+            await connection.run_sync(create_battle_tables)
         async with sessions() as session:
             for group, boss, text in [(11,1,"先登记"), (11,1,"先登记"), (11,1,"另一留言"),
                                       (11,2,"先登记"), (22,1,"另一群"), (11,3,"未请求的王")]:
-                session.add(Apply(group_id=group, boss=boss, uid=123, time=100, text=text))
-            session.add(Tree(group_id=11, boss=2, uid=123, time=100, text="先登记"))
+                session.add(Apply(**(await queue_owners(session, group, 123)), boss=boss, time=100, text=text))
+            session.add(Tree(**(await queue_owners(session, 11, 123)), boss=2, time=100, text="先登记"))
             for lap in (0, 999, 1000):
-                session.add(Subscribe(group_id=11, boss=1, uid=123, lap=lap, text="预约"))
+                session.add(Subscribe(**(await queue_owners(session, 11, 123)), boss=1, lap=lap, text="预约"))
             await session.commit()
         event.listen(engine.sync_engine, "before_cursor_execute", count)
         queues = await sql._read_report_queues(11, [1,2,1], subscribers=True)
@@ -106,7 +135,7 @@ async def test_report_query_isolates_group_and_game_day_boundaries(app, monkeypa
     monkeypatch.setattr(sql, "get_session", sessions)
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(lambda conn: Record.__table__.create(conn))
+            await connection.run_sync(create_battle_tables)
         async with sessions() as session:
             for log_id, (group, moment) in enumerate(((11, start - 1), (11, start),
                                                     (11, end - 1), (11, end), (22, start)), 1):
@@ -137,7 +166,7 @@ async def test_period_queries_and_correction_exclude_other_events_but_keep_habit
     monkeypatch.setattr(sql, "get_session", sessions)
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(lambda conn: Record.__table__.create(conn))
+            await connection.run_sync(create_battle_tables)
         async with sessions() as session:
             for group, moment, damage in ((11, event.start - 86400 * 30, 900),
                                           (11, event.start + 86400 * 2, 100),
@@ -175,22 +204,24 @@ async def test_settlement_query_uses_earlier_tail_context_and_preserves_later_ma
     from src.plugins.priconne.orm.models import Record
 
     period = BattlePeriod(42, 1790197200, 1790611200)
-    async def coverage(path):
+    async def coverage(path, *, session=None):
         return {"record_coverage": dict(event_id=42, start=period.start, through=period.end - 1, complete=True)}
     monkeypatch.setattr(sql, "load_config", coverage)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     monkeypatch.setattr(sql, "get_session", async_sessionmaker(engine))
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(lambda conn: Record.__table__.create(conn))
+            await connection.run_sync(create_battle_tables)
         async with sql.get_session() as session:
-            for log, damage, actual, killed in [(1, 500, 100, True), (2, 400, 400, False)]:
+            for log, damage, actual, killed, start_seconds, used_seconds in [
+                (1, 100, 100, True, 90, 50),
+                (2, 400, 400, False, 60, 60),
+            ]:
                 fields = {column.name: 0 for column in Record.__table__.columns if column.name != "id"}
                 fields.update(group_id=11, pcrid=123, name="成员", lap=42, boss=str(log),
                               time=period.start + log * 120, damage=damage, battle_log_id=log,
-                              remain_time=90, battle_time=90, settlement=dict(
+                              remain_time=start_seconds, battle_time=used_seconds, settlement=dict(
                                   event_id=42, history_damage=actual, killed=killed, history_id=log,
-                                  unit_owners=[dict(unit_id=101, viewer_id=123)], owners_complete=True,
                                   report=dict(max_hp=actual, totals={"123": actual}, covered_logs=[["123", log]])
                                   if killed else None))
                 session.add(Record(**fields))
@@ -258,10 +289,10 @@ async def test_damage_declaration_update_and_cancel_preserve_other_groups(app, m
     monkeypatch.setattr(sql, "get_session", sessions)
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(lambda conn: Apply.__table__.create(conn))
+            await connection.run_sync(create_battle_tables)
         async with sessions() as session:
-            session.add_all([Apply(group_id=11, uid=123, boss=3, time=1, text="旧申报"),
-                             Apply(group_id=22, uid=123, boss=3, time=1, text="另一群")])
+            session.add_all([Apply(**(await queue_owners(session, 11, 123)), boss=3, time=1, text="旧申报"),
+                             Apply(**(await queue_owners(session, 22, 123)), boss=3, time=1, text="另一群")])
             await session.commit()
         dao = sql.ApplyDao(11)
         await dao.add_apply(123, 3, "新伤害申报")
@@ -284,7 +315,7 @@ async def test_collection_metadata_roundtrips_without_overwriting_manual_correct
     engine = create_async_engine('sqlite+aiosqlite:///:memory:')
     monkeypatch.setattr(sql, 'get_session', async_sessionmaker(engine))
 
-    async def config(path):
+    async def config(path, *, session=None):
         return dict(record_coverage=dict(event_id=42, start=start, through=start+100, complete=True))
 
     monkeypatch.setattr(sql, 'load_config', config)
@@ -293,7 +324,7 @@ async def test_collection_metadata_roundtrips_without_overwriting_manual_correct
     new = (123,'成员',start+2,30,'2',600,0,2,90,90,*([0]*30),owners)
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(lambda conn: Record.__table__.create(conn))
+            await connection.run_sync(create_battle_tables)
         dao = sql.RecordDao(11, period)
         await dao.add_record([old,new])
         rows = await dao.get_settlement_records(start, start+100)

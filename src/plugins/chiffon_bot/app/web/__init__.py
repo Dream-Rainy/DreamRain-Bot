@@ -7,6 +7,8 @@ from nonebot.adapters import Bot, Event, Message
 from nonebot.params import CommandArg
 
 from src.plugins.platform_adapter import PlatformContext
+from src.plugins.platform_adapter.identity import subjects_for_event
+from src.plugin_routing import register_feature
 from ...integrations.lxns.client import lxns_client
 from ...shared.bot_response import BotResponse
 from ..commands._response import finish_with
@@ -25,6 +27,7 @@ def register_alias_web(group, config):
         from .relay_bridge import EditorBridge
         portal.relay = EditorBridge(portal, config.alias_web_relay_url, config.alias_web_relay_token)
     editor = group.command("editor")
+    register_feature(editor, "aliases", native=True)
 
     @editor.handle()
     async def _arcade_editor(bot: Bot, event: Event, args: Message = CommandArg()):
@@ -43,7 +46,17 @@ def register_alias_web(group, config):
             platform_id = event.get_user_id()
             sender = getattr(event, "sender", None)
             label = getattr(sender, "nickname", "") or f"{adapter} · {platform_id}"
-            url = await portal.relay.open(user_id=actor, platform_id=platform_id, adapter=adapter, label=str(label)[:128])
+            subject = (await subjects_for_event(bot, event)).user
+            from src.plugins.management.portal import context_allowed
+            identity = dict(user_id=actor, platform_id=platform_id, adapter=adapter, label=str(label)[:128],
+                            bot_id=bot.self_id, subject=subject)
+            probe = sessions.issue(**identity)
+            try:
+                if not await context_allowed("chiffon_bot", probe):
+                    raise ValueError("别名工作台访问已被禁用")
+            finally:
+                sessions.revoke(probe.key)
+            url = await portal.relay.open(**identity)
             message = f"临时编辑链接（最长一小时）：\n{url}\n打开即可使用。链接相当于你的临时凭证，请勿转发。"
         except (ValueError, HTTPException) as exc:
             message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
@@ -71,7 +84,7 @@ def _register_management(alias):
         return alias_portal
 
     async def authorize(member):
-        return active_portal() is not None and member.adapter in {"onebot", "telegram", "discord", "kaiheila"}
+        return active_portal() is not None and member.adapter in {"onebot", "qq", "telegram", "discord", "kaiheila"}
 
     async def dispatch(member, method, path, query, body):
         nonlocal previous_portal
@@ -84,10 +97,13 @@ def _register_management(alias):
             raise HTTPException(404, "别名接口不存在")
         linked = members.get(member.key)
         if linked is None or not alias.sessions.live(linked):
-            platform = "qq" if member.adapter == "onebot" else member.adapter
-            user = await alias.client.data.users.from_platform(platform, member.platform_id)
-            linked = alias.sessions.issue(user_id=user.user_id, platform_id=member.platform_id,
-                adapter=member.adapter, label=member.label,
+            if member.subject:
+                user_id = await member.arcade_user()
+            else:
+                platform = "qq" if member.adapter in {"onebot", "qq"} else member.adapter
+                user_id = (await alias.client.data.users.from_platform(platform, member.business_id)).user_id
+            linked = alias.sessions.issue(user_id=user_id, platform_id=member.platform_id, subject=member.subject,
+                adapter=member.adapter, label=member.label, bot_id=member.bot_id, legacy_qq=member.legacy_qq,
                 ttl=max(1, member.expires - management.sessions.clock()))
             members[member.key] = linked
             def cleanup():

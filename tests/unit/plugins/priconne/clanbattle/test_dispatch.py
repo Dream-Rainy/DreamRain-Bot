@@ -47,6 +47,23 @@ def test_uncertain_knife_is_never_a_dispatch_capacity_or_complete_knife_sample(d
     assert not any(window["members"] for window in data["windows"])
 
 
+def test_should_finish_daily_planning_when_only_individual_types_are_uncertain(dispatch, period):
+    from src.plugins.priconne.clanbattle.settlement import analyse_records
+    from tests.unit.plugins.priconne.clanbattle.test_settlement import row
+
+    # Arrange
+    now = ts(28)
+    records = analyse_records([row(i, moment=now - 120 + i, killed=i == 1) for i in range(1, 5)])
+    bosses, queues = battle()
+
+    # Act
+    data = dispatch.build_dispatch(records, config(1), now, period, {"123": "1"}, bosses, queues, True)
+
+    # Assert the recent activity is kept without asking this member to finish another attack.
+    assert [(p["pcrid"], p["remaining"], p["blocked"]) for p in data["active_members"]] == [("1", 0, "")]
+    assert data["pending"] == data["pairs"] == []
+
+
 def declared(uid, now, damage=10000000, **changes):
     fields = dict(event=42, lap=30, hp=15000000, kind="full", seconds=90, damage=damage, note="")
     fields.update(changes)
@@ -153,3 +170,23 @@ def test_management_retains_invalid_links_while_dispatch_never_uses_them(app):
     assert [(row['pcrid'], row['state']) for row in rows] == [('1','conflict'),('2','unbound'),('9','invalid')]
     assert valid_member_links(links, roster) == {}
     assert links == {'11':'1', '12':'1', '13':'9'}
+
+
+def test_should_pair_uuid_members_once_and_exclude_conflicting_declarations(dispatch, period):
+    from src.plugins.priconne.clanbattle import reports
+    now = ts(26)
+    left, right = "743315f3-eef4-42a9-a592-d64e7dec3044", "8a639c48-579c-401d-b65b-a925f8c98e88"
+    links = {left: "1", right: "2"}
+    bosses, queues = battle()
+    # Two independent registrations describe the same expected knife, with different notes.
+    queues[1]["apply"] = [declared(left, now), declared(left, now, note="另一端"), declared(right, now)]
+    paired = dispatch.build_dispatch([], config(1, 2), now, period, links, bosses, queues, True)
+    queues[1]["apply"].append(declared(left, now, damage=4000000, note="第二种伤害"))
+    disputed = dispatch.build_dispatch([], config(1, 2), now, period, links, bosses, queues, True)
+    _, details = reports.control_report(bosses, [], queues, {left: "甲", right: "乙"}, now, True, 42)
+
+    assert [pair["damage"] for pair in paired["pairs"]] == [[10000000, 10000000]]
+    assert all(player["qq"] is None for player in paired["members"])
+    assert disputed["pairs"] == [] and "待核验" in next(p["blocked"] for p in disputed["members"] if p["pcrid"] == "1")
+    assert all(note in details for note in ("另一端", "第二种伤害", "待核验"))
+    assert details.count("：甲｜") == 3 and left not in details

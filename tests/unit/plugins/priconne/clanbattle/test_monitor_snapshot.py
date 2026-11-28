@@ -7,6 +7,9 @@ from copy import deepcopy
 
 import pytest
 
+from tests.nonebot.test_binding_only_groups import onebot_wire
+from tests.nonebot.test_official_maintenance import confirmation_code, maintenance_chat
+
 
 async def test_settlement_enrichment_matches_members_and_retries_optional_report_failure(clanbattle):
     from src.plugins.priconne.clanbattle.model import ClanBattle
@@ -168,7 +171,7 @@ async def test_roster_snapshot_preserves_same_name_game_ids(clanbattle, monkeypa
 
 
 @pytest.fixture()
-def clanbattle(app, monkeypatch, tmp_path):
+def clanbattle(app, uuid_storage, monkeypatch, tmp_path):
     from src.plugins.priconne import clanbattle as module
     monkeypatch.setattr(module.model, "clan_path", str(tmp_path))
     return module
@@ -208,8 +211,9 @@ def snapshot_period(clanbattle, monkeypatch):
     monkeypatch.setattr(clanbattle, "get_period", schedule)
 
 
-async def test_monitor_switch_clears_old_registrations_once_and_binds_record_queries(clanbattle, monkeypatch):
-    from src.plugins.priconne.clanbattle import model
+async def test_monitor_switch_clears_old_registrations_once_and_binds_record_queries(clanbattle, uuid_storage, monkeypatch, tmp_path):
+    from src.plugins.priconne import storage
+    from src.plugins.priconne.clanbattle import model, ownership, sql
     from src.plugins.priconne.clanbattle.period import BattlePeriod
 
     old = BattlePeriod(41, 100, 200)
@@ -218,38 +222,32 @@ async def test_monitor_switch_clears_old_registrations_once_and_binds_record_que
     clan.event = old
     clan.notice_dao = ["上一期提醒"]
     clan.boss[0].current_hp = 99
-    config, cleared, saved = {"clan_battle_id": 41, "kpi": {"1": 2}}, [], []
-
+    monkeypatch.setattr(storage, "CLANBATTLE_DATA_DIR", tmp_path)
     async def schedule(**kwargs):
         assert kwargs == {"event_id": 42}
         return current
-
-    async def load(path):
-        return dict(config)
-
-    async def clear(group):
-        cleared.append(group)
-
-    async def write(path, value):
-        config.update(value)
-        saved.append(dict(value))
-
     monkeypatch.setattr(model, "get_period", schedule)
-    monkeypatch.setattr(model, "load_config", load)
-    monkeypatch.setattr(model, "write_config", write)
-    monkeypatch.setattr(model, "clear_period_registrations", clear)
+    config_path = tmp_path / "11" / "clanbattle.json"
+    async with uuid_storage.begin() as db:
+        await ownership.write_file(db, config_path, {"clan_battle_id": 41, "kpi": {"1": 2}})
+    await sql.TreeDao(11).add_tree(123, 2, "上期")
+
     await clan.bind_period(42)
-    assert cleared == [11] and clan.notice_dao == [] and clan.boss[0].current_hp == 0
+
+    assert await sql.TreeDao(11).get_tree(2) == []
+    assert clan.notice_dao == [] and clan.boss[0].current_hp == 0
     assert clan.record.period == current and clan.clan_battle_id == 42 and clan.latest_time == 999
-    assert saved == [{"clan_battle_id": 42, "kpi": {"1": 2}, "battle_start": 1000, "battle_end": 1999}]
+    async with uuid_storage.begin() as db:
+        assert await ownership.read_file(db, config_path) == {
+            "clan_battle_id": 42, "kpi": {"1": 2}, "battle_start": 1000, "battle_end": 1999}
+    await sql.SubscribeDao(11).add_subscribe(123, 3, 30, "本期")
     await clan.bind_period(42)
     restarted = model.ClanBattle(11)
     await restarted.bind_period(42)
-    assert cleared == [11] and len(saved) == 1
+    assert await sql.SubscribeDao(11).get_subscriber(3) == [(123, 30, "本期")]
     clan.init_database()
     await clan.bind_period(42)
     assert clan.record.period == current
-
 
 def test_monitor_registration_preserves_snapshot(clanbattle, monkeypatch):
     snapshot = _snapshot()
@@ -325,7 +323,17 @@ def test_restore_keeps_active_and_snapshot_only_groups(clanbattle, monkeypatch):
     assert clanbattle.run_group[10002] == {"snapshot": snapshot}
 
 
-async def test_cancel_monitor_persists_snapshot_only_entry(clanbattle, monkeypatch):
+async def migrated_monitor(clanbattle, sessions, tmp_path, number):
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.priconne import monitor_accounts
+    await monitor_accounts.import_legacy(tmp_path, clanbattle.run_group, 42)
+    async with sessions.begin() as db:
+        return SimpleNamespace(group_id=await resolve(db, ProviderKey.onebot("group", "10001")),
+                               user_id=await resolve(db, ProviderKey.onebot("user", number)),
+                               sender=SimpleNamespace(role="member"))
+
+
+async def test_cancel_monitor_persists_snapshot_only_entry(clanbattle, monkeypatch, uuid_storage, tmp_path):
     snapshot = _snapshot()
     clan_info = SimpleNamespace(qq_id=20001, loop_num=7, loop_check=1_777_777_777)
     monkeypatch.setattr(clanbattle, "clanbattle_info", {10001: clan_info})
@@ -334,24 +342,23 @@ async def test_cancel_monitor_persists_snapshot_only_entry(clanbattle, monkeypat
         "run_group",
         {10001: {"self_id": 1, "qq_id": 20001, "snapshot": snapshot}},
     )
-    persisted = []
+    from src.plugins.priconne import monitor_accounts
+    replies = []
+    async def reply(event, text):
+        replies.append(text)
+    event = await migrated_monitor(clanbattle, uuid_storage, tmp_path, "20001")
 
-    async def fake_save_run_group():
-        persisted.append(clanbattle.run_group.copy())
-
-    monkeypatch.setattr(clanbattle, "_save_run_group", fake_save_run_group)
-    bot = SimpleNamespace(send=None)
-    event = SimpleNamespace(group_id=10001, user_id=20001)
-
-    await clanbattle.delete_monitor(bot, event)
+    await clanbattle.delete_monitor(SimpleNamespace(send=reply), event)
 
     assert clan_info.loop_num == 8
     assert clan_info.loop_check is False
     assert clanbattle.run_group == {10001: {"snapshot": snapshot}}
-    assert persisted == [{10001: {"snapshot": snapshot}}]
+    row = await monitor_accounts.monitor_for(event.group_id)
+    assert (row.wanted, row.snapshot) == (False, snapshot)
+    assert replies == ["本群出刀监控已取消。"]
 
 
-async def test_status_is_offline_immediately_after_cancel(clanbattle, monkeypatch, status_canvas):
+async def test_status_is_offline_immediately_after_cancel(clanbattle, monkeypatch, status_canvas, uuid_storage, tmp_path):
     snapshot = _snapshot()
     clan_info = SimpleNamespace(qq_id=20001, loop_num=7, loop_check=1_777_777_777)
     monkeypatch.setattr(clanbattle, "clanbattle_info", {10001: clan_info})
@@ -379,18 +386,17 @@ async def test_status_is_offline_immediately_after_cancel(clanbattle, monkeypatc
     monkeypatch.setattr(clanbattle, "load_config", fake_load_config)
     monkeypatch.setattr(clanbattle, "safe_send", fake_safe_send)
     bot = SimpleNamespace(send=lambda event, message: fake_safe_send(None, event, message))
-    event = SimpleNamespace(group_id=10001, user_id=20001)
+    event = await migrated_monitor(clanbattle, uuid_storage, tmp_path, "20001")
 
     await clanbattle.delete_monitor(bot, event)
     await clanbattle.daostate(bot, event)
 
-    assert len(sent) == 1
-    assert sent[0] == "[CQ:image,file=test-status.png]"
+    assert sent == ["本群出刀监控已取消。", "[CQ:image,file=test-status.png]"]
     assert status_canvas["cards"][1][0] == "42名"
     assert status_canvas["cards"][3][0] == "历史"
 
 
-async def test_unauthorized_cancel_keeps_monitor_running(clanbattle, monkeypatch):
+async def test_unauthorized_cancel_keeps_monitor_running(clanbattle, monkeypatch, uuid_storage, tmp_path):
     snapshot = _snapshot()
     clan_info = SimpleNamespace(qq_id=20001, loop_num=7, loop_check=1_777_777_777)
     original_entry = {"self_id": 1, "qq_id": 20001, "snapshot": snapshot}
@@ -403,11 +409,11 @@ async def test_unauthorized_cancel_keeps_monitor_running(clanbattle, monkeypatch
         sent.append(message)
 
     bot = SimpleNamespace(send=send)
-    event = SimpleNamespace(group_id=10001, user_id=20002)
+    event = await migrated_monitor(clanbattle, uuid_storage, tmp_path, "20002")
 
     await clanbattle.delete_monitor(bot, event)
 
-    assert sent == ["你不是监控人或者管理"]
+    assert sent == ["只有监控人或群管理员可以取消。"]
     assert clan_info.loop_num == 7
     assert clan_info.loop_check == 1_777_777_777
     assert clanbattle.run_group == {10001: original_entry}
@@ -463,144 +469,79 @@ async def test_offline_status_without_snapshot_keeps_existing_prompt(clanbattle,
     assert status_canvas["sections"][1][2] == [["暂无本期状态"]]
 
 
-async def test_offline_reminder_requires_superuser(clanbattle, monkeypatch):
+async def test_offline_reminder_requires_superuser(maintenance_chat, uuid_storage, monkeypatch):
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.priconne import monitor_accounts as accounts
+
+    # Arrange a real expired monitor the unauthorized caller must not stop.
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "test-key")
+    async with uuid_storage.begin() as db:
+        room = await resolve(db, ProviderKey.onebot("group", 10001))
+        owner = await resolve(db, ProviderKey.onebot("user", 123))
+    await accounts.bind(owner, {}, "901", "fixture")
+    await accounts.configure(room, owner, 42, "10000")
+    lease = await accounts.claim(room, 42, now=100)
     snapshot = _snapshot()
-    original = {10001: {"self_id": 1, "qq_id": 2, "snapshot": snapshot}}
-    monkeypatch.setattr(clanbattle, "run_group", original.copy())
+    await accounts.checkpoint(lease, snapshot, now=101)
 
-    async def deny_superuser(bot, event):
-        return False
+    # Act through the same friend-chat matcher with an ordinary member.
+    replies = await maintenance_chat("提醒掉线", protocol="onebot", user=20001)
 
-    async def unexpected_save():
-        raise AssertionError("unauthorized reminder must not save state")
-
-    sent = []
-
-    async def send(event, message):
-        sent.append(message)
-
-    monkeypatch.setattr(clanbattle, "_is_superuser", deny_superuser)
-    monkeypatch.setattr(clanbattle, "_save_run_group", unexpected_save)
-    bot = SimpleNamespace(send=send)
-    event = SimpleNamespace(user_id=20001)
-
-    await clanbattle.notify_offline_monitors(bot, event)
-
-    assert sent == ["权限不足"]
-    assert clanbattle.run_group == original
+    # Assert authorization prevents preview, writes and notification.
+    row = await accounts.monitor_for(room)
+    assert replies == [] and row.wanted is True and row.snapshot == snapshot
 
 
-async def test_offline_reminder_only_handles_unrestored_monitors(clanbattle, monkeypatch):
-    snapshot = _snapshot()
-    now = 1_777_777_777
-    monkeypatch.setattr(
-        clanbattle,
-        "run_group",
-        {
-            10001: {"snapshot": snapshot},
-            10002: {"self_id": 1, "qq_id": 2, "snapshot": snapshot},
-            10003: {"self_id": 1, "qq_id": 3, "snapshot": snapshot},
-            10004: {"self_id": 1, "qq_id": 4, "snapshot": snapshot},
-        },
-    )
-    monkeypatch.setattr(
-        clanbattle,
-        "clanbattle_info",
-        {
-            10002: SimpleNamespace(loop_check=now),
-            10003: SimpleNamespace(loop_check=False, loop_num=7),
-            10004: SimpleNamespace(loop_check=now - 121),
-        },
-    )
+@pytest.mark.parametrize("first_send_fails", [False, True])
+async def test_offline_reminder_only_handles_unrestored_monitors(
+    maintenance_chat, onebot_wire, uuid_storage, seeded_song_db, monkeypatch, first_send_fails,
+):
+    from nonebot.adapters.onebot.v11 import Adapter
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.platform_adapter import sender
+    from src.plugins.priconne import monitor_accounts as accounts
 
-    async def allow_superuser(bot, event):
-        return True
+    # Arrange. A second process holds the third group's lease. No real Bot is connected.
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "test-key")
+    bot = onebot_wire.bot
+    monkeypatch.setattr(sender, "get_bots", lambda: {bot.self_id: bot})
+    group_numbers = (10001, 10002, 10003)
+    for gid in group_numbers:
+        onebot_wire.members[gid] = [123]
+    async with uuid_storage.begin() as db:
+        owner = await resolve(db, ProviderKey.onebot("user", 123))
+        rooms = [await resolve(db, ProviderKey.onebot("group", gid)) for gid in group_numbers]
+    await accounts.bind(owner, {}, "901", "fixture")
+    for room in rooms:
+        await accounts.configure(room, owner, 42, bot.self_id)
+        lease = await accounts.claim(room, 42, now=100)
+        await accounts.checkpoint(lease, _snapshot(), now=101)
+    await accounts.claim(rooms[2], 42)
+    transport = Adapter._call_api
 
-    notified = []
+    async def send(adapter, caller, api, **data):
+        if api == "send_group_msg" and data.get("group_id") == 10001 and first_send_fails:
+            raise RuntimeError("test delivery failure")
+        return await transport(adapter, caller, api, **data)
 
-    class FakeCurrentBot:
-        async def send_group_msg(self, **kwargs):
-            notified.append(kwargs)
+    monkeypatch.setattr(Adapter, "_call_api", send)
 
-    saved = []
+    # Act. Process one approved scope, then replay the consumed confirmation.
+    preview = await maintenance_chat("提醒掉线", protocol="onebot")
+    command = "提醒掉线 确认 " + confirmation_code(preview)
+    replies = await maintenance_chat(command, protocol="onebot")
+    replay = await maintenance_chat(command, protocol="onebot")
 
-    async def fake_save_run_group():
-        saved.append({gid: info.copy() for gid, info in clanbattle.run_group.items()})
-        return True
-
-    replies = []
-
-    async def send(event, message):
-        replies.append(message)
-
-    monkeypatch.setattr(clanbattle, "_is_superuser", allow_superuser)
-    monkeypatch.setattr(clanbattle, "get_bot", lambda: FakeCurrentBot())
-    monkeypatch.setattr(clanbattle, "_save_run_group", fake_save_run_group)
-
-    await clanbattle.notify_offline_monitors(
-        SimpleNamespace(send=send), SimpleNamespace()
-    )
-
-    assert [item["group_id"] for item in notified] == [10003]
-    assert clanbattle.run_group[10001] == {"snapshot": snapshot}
-    assert clanbattle.run_group[10002]["qq_id"] == 2
-    assert clanbattle.run_group[10003] == {"snapshot": snapshot}
-    assert clanbattle.run_group[10004]["qq_id"] == 4
-    assert clanbattle.clanbattle_info[10003].loop_num == 8
-    assert saved == [clanbattle.run_group]
-    assert replies == ["处理完成"]
-
-
-async def test_offline_reminder_continues_after_send_failure(clanbattle, monkeypatch):
-    snapshot = _snapshot()
-    monkeypatch.setattr(
-        clanbattle,
-        "run_group",
-        {
-            10001: {"self_id": 1, "qq_id": 2, "snapshot": snapshot},
-            10002: {"self_id": 1, "qq_id": 3, "snapshot": snapshot},
-        },
-    )
-    monkeypatch.setattr(clanbattle, "clanbattle_info", {})
-
-    async def allow_superuser(bot, event):
-        return True
-
-    notified = []
-
-    class FakeCurrentBot:
-        async def send_group_msg(self, **kwargs):
-            if kwargs["group_id"] == 10001:
-                raise RuntimeError("send failed")
-            notified.append(kwargs["group_id"])
-
-    save_count = 0
-
-    async def fake_save_run_group():
-        nonlocal save_count
-        save_count += 1
-        return True
-
-    replies = []
-
-    async def send(event, message):
-        replies.append(message)
-
-    monkeypatch.setattr(clanbattle, "_is_superuser", allow_superuser)
-    monkeypatch.setattr(clanbattle, "get_bot", lambda: FakeCurrentBot())
-    monkeypatch.setattr(clanbattle, "_save_run_group", fake_save_run_group)
-
-    await clanbattle.notify_offline_monitors(
-        SimpleNamespace(send=send), SimpleNamespace()
-    )
-
-    assert notified == [10002]
-    assert clanbattle.run_group == {
-        10001: {"snapshot": snapshot},
-        10002: {"snapshot": snapshot},
-    }
-    assert save_count == 1
-    assert replies == ["处理完成"]
+    # Assert delivery survives a failed group, and only expired leases stop.
+    delivered = [body["group_id"] for api, body in onebot_wire.sent if api == "send_group_msg"]
+    expected = [10002] if first_send_fails else [10001, 10002]
+    assert sorted(delivered) == expected
+    assert replies == [f"已停止 2 个过期监控，已通知 {len(expected)} 个群。"]
+    assert replay == ["确认码无效或已过期，请重新预览。"]
+    for index, room in enumerate(rooms):
+        row = await accounts.monitor_for(room)
+        assert row.wanted is (index == 2)
+        assert row.snapshot == _snapshot()
 
 
 async def test_cache_run_groups_requires_superuser(clanbattle, monkeypatch):
@@ -643,35 +584,36 @@ async def test_cache_run_groups_reports_save_failure(clanbattle, monkeypatch):
     assert replies == ["保存失败，请检查日志"]
 
 
-async def test_save_run_group_replaces_file_atomically(clanbattle, monkeypatch, tmp_path):
+async def test_save_run_group_replaces_only_the_uuid_export_atomically(clanbattle, monkeypatch, tmp_path):
+    from src.plugins.priconne import monitor_accounts as accounts
+
     run_path = tmp_path / "rungroup.json"
-    run_path.write_text('{"old": true}', encoding="utf-8")
-    monkeypatch.setattr(clanbattle, "run_path", str(run_path))
-    monkeypatch.setattr(clanbattle, "run_group", {10001: {"qq_id": 2}})
-
-    assert await clanbattle._save_run_group() is True
-    assert json.loads(run_path.read_text(encoding="utf-8")) == {
-        "10001": {"qq_id": 2}
-    }
-    assert not (tmp_path / "rungroup.json.tmp").exists()
-
-
-async def test_save_run_group_keeps_original_when_replace_fails(
-    clanbattle, monkeypatch, tmp_path
-):
-    run_path = tmp_path / "rungroup.json"
-    original = '{"old": true}'
+    original = '{"11223":{"qq_id":2}}'
     run_path.write_text(original, encoding="utf-8")
     monkeypatch.setattr(clanbattle, "run_path", str(run_path))
-    monkeypatch.setattr(clanbattle, "run_group", {10001: {"qq_id": 2}})
-    monkeypatch.setattr(
-        clanbattle.os,
-        "replace",
-        lambda source, destination: (_ for _ in ()).throw(OSError("replace failed")),
-    )
+    await accounts.import_legacy(tmp_path, {"11223": {"snapshot": _snapshot()}}, 42)
+    room = (await accounts.monitor_for(11223)).room
+
+    assert await clanbattle._save_run_group() is True
+
+    export = json.loads((tmp_path / "rungroup-uuid.json").read_text(encoding="utf-8"))
+    assert set(export) == {room}
+    assert export[room]["snapshot"] == _snapshot() and export[room]["wanted"] is False
+    assert run_path.read_text(encoding="utf-8") == original
+
+
+async def test_save_run_group_keeps_original_when_replace_fails(clanbattle, monkeypatch, tmp_path):
+    monkeypatch.setattr(clanbattle, "run_path", str(tmp_path / "rungroup.json"))
+    export = tmp_path / "rungroup-uuid.json"
+    export.write_text('{"old": true}', encoding="utf-8")
+    def fail(source, destination):
+        raise OSError("replace failed")
+    monkeypatch.setattr(clanbattle.os, "replace", fail)
 
     assert await clanbattle._save_run_group() is False
-    assert run_path.read_text(encoding="utf-8") == original
+
+    assert export.read_text(encoding="utf-8") == '{"old": true}'
+    assert list(tmp_path.glob("*.tmp")) == []
 
 
 def test_restore_skips_invalid_entries_without_blocking_valid_ones(
@@ -762,7 +704,7 @@ async def test_transient_monitor_errors_backoff_silently_without_relogin(
     monkeypatch.setattr(clanbattle, '_loop_send', send)
     monkeypatch.setattr(clanbattle, '_reconnect_once', reconnect)
     monkeypatch.setattr(clanbattle.asyncio, 'sleep', sleep)
-    await clanbattle._monitor_loop(None, None, 10001, 2, 'account.json', 1, 7)
+    await clanbattle._monitor_loop(None, None, 10001, 2, 1, 7)
     assert delays == [8]
     assert sent == ['#编号HN0007监控已关闭']
     assert not clanbattle.run_group and clan.loop_check is False
@@ -836,7 +778,7 @@ async def test_cancel_during_network_backoff_cannot_restore_registration(
     monkeypatch.setattr(clanbattle, "_loop_send", fake_loop_send)
     monkeypatch.setattr(clanbattle.asyncio, "sleep", cancel_during_sleep)
 
-    await clanbattle._monitor_loop(None, None, 10001, 2, "account.json", 1, 7)
+    await clanbattle._monitor_loop(None, None, 10001, 2, 1, 7)
 
     assert states_before_cancel == [
         {"self_id": 1, "qq_id": 2, "snapshot": snapshot}
@@ -868,7 +810,7 @@ async def test_cancel_during_reconnect_cannot_restore_registration(
     async def fake_loop_send(bot, event, group_id, message):
         return None
 
-    async def cancel_during_reconnect(group_id, qq_id, account_file):
+    async def cancel_during_reconnect(group_id, lease, bot):
         clanbattle._invalidate_monitor_loop(group_id)
         clanbattle._set_monitor_stopped(group_id)
         return True
@@ -877,7 +819,7 @@ async def test_cancel_during_reconnect_cannot_restore_registration(
     monkeypatch.setattr(clanbattle, "_loop_send", fake_loop_send)
     monkeypatch.setattr(clanbattle, "_reconnect_once", cancel_during_reconnect)
 
-    await clanbattle._monitor_loop(None, None, 10001, 2, "account.json", 1, 7)
+    await clanbattle._monitor_loop(None, None, 10001, 2, 1, 7)
 
     assert clan_info.loop_check is False
     assert clanbattle.run_group == {10001: {"snapshot": snapshot}}
@@ -916,80 +858,56 @@ async def test_terminal_monitor_failures_remove_registration(
     monkeypatch.setattr(clanbattle, "_save_run_group", fake_save_run_group)
     monkeypatch.setattr(clanbattle, "_loop_send", fake_loop_send)
 
-    await clanbattle._monitor_loop(None, None, 10001, 2, "account.json", 1, 7)
+    await clanbattle._monitor_loop(None, None, 10001, 2, 1, 7)
 
     assert clan_info.loop_check is False
     assert clanbattle.run_group == {10001: {"snapshot": snapshot}}
 
 
-async def test_registered_retry_state_is_auto_resumed_after_restart(
-    clanbattle, monkeypatch
-):
+async def test_registered_retry_state_is_auto_resumed_after_restart(clanbattle, monkeypatch, tmp_path, qq_transport):
+    import asyncio
+    import json
+    import time
+    from src.plugins.priconne import login, monitor_accounts, storage
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+
     snapshot = _snapshot()
-    persisted = {
-        "10001": {"self_id": 1, "qq_id": 2, "snapshot": snapshot}
-    }
-    query_calls = []
+    period = BattlePeriod(42, 1, int(time.time()) + 3600)
+    async def schedule():
+        return period
+    entered = asyncio.Event()
+    calls = []
+    class Game:
+        def __init__(self, sdk):
+            self.account = sdk.acccountinfo
+        async def login(self):
+            calls.append(self.account["uid"])
+            entered.set()
+            await asyncio.Event().wait()
 
-    async def fake_load_config(path):
-        if path == clanbattle.run_path:
-            return persisted
-        return [{"account": "stored"}]
-
-    async def fake_query(accounts, captcha_context=None):
-        query_calls.append(accounts)
-        return SimpleNamespace()
-
-    async def fake_check_client(client):
-        return True
-
-    async def fake_store_user_name(account_file, accounts, user_name):
-        return None
-
-    async def fake_save_run_group():
-        return True
-
-    async def fake_loop_send(bot, event, group_id, message):
-        return None
-
-    class FakeClanBattle:
-        def __init__(self, group_id):
-            self.group_id = group_id
-            self.loop_num = 0
-            self.loop_check = False
-            self.user_name = ""
-
-        async def init(self, client, qq_id):
-            self.loop_num += 1
-            self.qq_id = qq_id
-
-    launched = []
-
-    def fake_create_task(coroutine):
-        launched.append(True)
-        coroutine.close()
-
-    monkeypatch.setattr(clanbattle, "_resumed", False)
+    registry = tmp_path / "rungroup.json"
+    registry.write_text(json.dumps({"10001": {"self_id": 1, "qq_id": 2, "snapshot": snapshot}}))
+    directory = tmp_path / "accounts"
+    directory.mkdir()
+    (directory / "2.json").write_text(json.dumps([{"uid": "43", "access_key": "test-token"}]))
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "fixture")
+    monkeypatch.setattr(login, "pcrclient", Game)
+    monkeypatch.setattr(storage, "ACCOUNT_DIR", directory)
+    monkeypatch.setattr(clanbattle, "run_path", str(registry))
     monkeypatch.setattr(clanbattle, "run_group", {})
     monkeypatch.setattr(clanbattle, "clanbattle_info", {})
-    monkeypatch.setattr(clanbattle, "load_config", fake_load_config)
-    monkeypatch.setattr(clanbattle, "query", fake_query)
-    monkeypatch.setattr(clanbattle, "check_client", fake_check_client)
-    monkeypatch.setattr(clanbattle, "_store_user_name", fake_store_user_name)
-    monkeypatch.setattr(clanbattle, "_save_run_group", fake_save_run_group)
-    monkeypatch.setattr(clanbattle, "_loop_send", fake_loop_send)
-    monkeypatch.setattr(clanbattle, "ClanBattle", FakeClanBattle)
-    monkeypatch.setattr(clanbattle.asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(clanbattle, "_imported_registry", False)
+    monkeypatch.setattr(clanbattle, "get_period", schedule)
+    bot, _ = qq_transport
+    try:
+        await asyncio.gather(clanbattle.resume_monitors(bot), clanbattle.resume_monitors(bot))
+        await asyncio.wait_for(entered.wait(), 3)
+        current = await monitor_accounts.monitor_for(10001)
+        assert calls == ["43"]
+        assert current.wanted and current.snapshot == snapshot and current.token
+    finally:
+        await clanbattle.stop_monitor_workers()
 
-    await clanbattle.resume_monitors(SimpleNamespace())
-
-    assert len(query_calls) == 1
-    assert launched == [True]
-    assert clanbattle.run_group[10001] == {
-        "self_id": 1,
-        "qq_id": 2,
-        "snapshot": snapshot,
-    }
 
 async def test_matched_kill_history_still_fetches_damage_report_and_reuses_verified_cache(clanbattle):
     from src.plugins.priconne.clanbattle.model import ClanBattle

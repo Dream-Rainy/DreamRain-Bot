@@ -23,9 +23,31 @@ class Module:
     authorize: object
 
 
-def context_allowed(plugin, member, group_id=None):
+async def context_allowed(plugin, member, group_id=None):
+    from src.platform_identity import ProviderAlias, active
+    from src.plugins.platform_adapter import identity
     from src.plugins.permission_admin.core import get_permission_manager
-    return get_permission_manager().is_context_allowed(plugin, int(member.platform_id), group_id)
+    from src.plugins.permission_admin.store import is_allowed
+    from sqlalchemy import select
+
+    group_id = member.group_id if group_id is None else group_id
+    manager = get_permission_manager()
+    if member.subject is None:
+        uid = member.business_id
+        return uid is not None and manager.is_context_allowed(plugin, int(uid) if uid.isdecimal() else uid, group_id)
+    async with identity.get_session() as db, db.begin():
+        user = await member.current_subject(db)
+        room = None
+        if group_id is not None:
+            room = (await identity.verified_group(db, number=str(group_id)) if isinstance(group_id, int)
+                    else await active(db, group_id, "group"))
+        if not await is_allowed(db, plugin, user=user, group=room):
+            return False
+        numbers = dict((await db.execute(select(ProviderAlias.kind, ProviderAlias.external).where(
+            ProviderAlias.subject.in_([v for v in (user, room) if v]), ProviderAlias.provider == "onebot",
+            ProviderAlias.scope == ""))).all())
+    return manager.is_context_allowed(plugin, int(numbers["user"]) if "user" in numbers else user,
+                                      int(numbers["group"]) if "group" in numbers else room)
 
 
 class Portal:
@@ -48,7 +70,7 @@ class Portal:
                 raise HTTPException(404, "接口不存在")
             scheme, _, key = request.headers.get("authorization", "").partition(" ")
             member = self.sessions.member(key if scheme == "Bearer" else None)
-            if not context_allowed("management", member):
+            if not await context_allowed("management", member):
                 raise HTTPException(403, "后台访问已被禁用")
             body = None
             if request.method == "POST":
@@ -69,7 +91,7 @@ class Portal:
                     raise HTTPException(405, "操作方式不正确")
                 modules = []
                 for module in self.modules.values():
-                    if context_allowed(module.plugin, member) and await module.authorize(member):
+                    if await context_allowed(module.plugin, member) and await module.authorize(member):
                         modules.append({"id": module.id, "title": module.title})
                 result = {"label": member.label, "admin": self.sessions.admin(member), "group_id": member.group_id,
                           "expires_in": max(0, int(member.expires - self.sessions.clock())), "modules": modules}
@@ -83,7 +105,7 @@ class Portal:
                 module = self.modules.get(module_id)
                 if not module:
                     raise HTTPException(404, "模块不存在")
-                if not context_allowed(module.plugin, member) or not await module.authorize(member):
+                if not await context_allowed(module.plugin, member) or not await module.authorize(member):
                     raise HTTPException(403, "没有该模块的访问权限")
                 result = await module.dispatch(member, request.method, subpath, request.query_params, body)
             serializing = perf_counter()

@@ -11,7 +11,7 @@ from ..util.tools import lap2stage
 from .base import float2int, format_bignum, format_time
 from .render import _report_image
 from .sql import pcr_date
-from .settlement import uncertain
+from .settlement import attack_counts, format_knife_count, uncertain
 from .carryover import analyse_day, coverage_complete, game_day_start
 
 GAME_TZ = timezone(timedelta(hours=8))
@@ -68,7 +68,18 @@ def declaration_text(text):
             + (f"｜{declared['note']}" if declared["note"] else ""))
 
 
+def _member_order(uid):
+    # Legacy report callers receive QQ numbers and, for unlinked members, UUID strings.
+    return isinstance(uid, str), uid
+
+
+def group_label(group):
+    return f"群{group}" if str(group).isdecimal() else "本群"
+
+
 def _applicant_name(uid, names):
+    if not str(uid).isdecimal():
+        return names.get(uid, "群成员")
     name = names.get(uid, f"QQ {uid}")
     return f"{name} (QQ {uid})" if name != f"QQ {uid}" else name
 
@@ -176,6 +187,7 @@ def boss_hp_cell(boss, typical, ready, fallback="待核验"):
 
 def status_data(snapshot, online, now, period, group_id, queues=None, names=None, details=False,
                   records=None, monitor_name=None):
+    reason = snapshot.get("monitor_reason", "")
     updated = snapshot.get("time", 0)
     if (type(updated) not in (int, float) or not period.start <= updated < period.end
             or snapshot.get("clan_battle_id") not in (None, period.id)):
@@ -196,7 +208,7 @@ def status_data(snapshot, online, now, period, group_id, queues=None, names=None
     activity = "未开始" if now < period.start else "已结束" if now >= period.end else f"第{period.days(now)}/5天"
     monitor_qq = snapshot.get("monitor_qq_id")
     if not monitor_name:
-        monitor_name = f"QQ {monitor_qq}" if type(monitor_qq) is int and monitor_qq > 0 else "未知"
+        monitor_name = snapshot.get("monitor_name") or (f"QQ {monitor_qq}" if type(monitor_qq) is int and monitor_qq > 0 else "未知")
     records = [row for row in records or [] if period.start <= row["time"] < min(period.end, now + 1)]
     sections = [("", ["监控人" if live else "上次监控人", "游戏状态刷新", "战绩成功同步"],
                  [[monitor_name, format_timestamp(updated), f"{format_timestamp(synced)} · {sync_issue}"]], [480, 440, 440])]
@@ -244,7 +256,7 @@ def status_data(snapshot, online, now, period, group_id, queues=None, names=None
         for boss in bosses:
             order = boss["order"]
             for row in applications[order]:
-                label = (row["issue"] or "有效伤害申报") if row["declaration"] else "留言申请"
+                label = (row["issue"] or ("有效伤害申报" if row["counted"] else "相同申报，合计一刀")) if row["declaration"] else "留言申请"
                 elapsed = format_time(max(0, int(now - row["time"]))) or "0秒"
                 rows.append([f"{order}王 · 申请", _applicant_name(row["uid"], names), f"已登记{elapsed}",
                              declaration_text(row["text"]) + "\n" + label])
@@ -286,10 +298,16 @@ def status_data(snapshot, online, now, period, group_id, queues=None, names=None
     rank = snapshot.get("rank")
     monitor = ("在线" if live else "待刷新" if not snapshot else "历史" if not period.active(now) else
                "已过期" if now - updated > 120 else "离线")
-    return dict(title="BOSS状态" if details else "会战状态", metadata=f"第{period.id}期｜{start:%m-%d}～{end:%m-%d}｜群{group_id}｜{format_timestamp(now)}", cards=[
+    day_start = game_day_start(now)
+    today = [row for row in records if row["time"] >= day_start] if period.active(now) else []
+    played = "—"
+    if today:
+        counts = attack_counts(today)
+        played = format_knife_count(counts["equivalent"] if counts else None)
+    return dict(title="BOSS状态" if details else "会战状态", metadata=f"第{period.id}期｜{start:%m-%d}～{end:%m-%d}｜{group_label(group_id)}｜{format_timestamp(now)}", cards=[
         (activity, "活动进度"), (f"{rank}名" if type(rank) is int and rank > 0 else "—", "保存排名"),
-        (min(b["lap_num"] for b in bosses) if bosses else "—", "最低周目"),
-        (monitor, "监控状态")], sections=sections, note="")
+        (played, "已出刀数"),
+        (monitor, "监控状态")], sections=sections, note=reason)
 
 
 def status_report(snapshot, online, now, period, group_id, queues=None, names=None, details=False, records=None, monitor_name=None):
@@ -311,7 +329,7 @@ def registration_report(kind, entries, names, now, period, group_id, snapshot=No
     registrations = [(order, uid, value, text) for order in range(1, 6)
                      for uid, value, text in entries.get(order, [])
                      if subscriptions or period.start <= value <= now and value < period.end]
-    registrations.sort(key=lambda row: (row[0], row[2], row[1]) if subscriptions else (row[2], row[0], row[1]))
+    registrations.sort(key=lambda row: ((row[0], row[2]) if subscriptions else (row[2], row[0]), _member_order(row[1])))
     rows, expired = [], set()
     for order, uid, value, text in registrations:
         if subscriptions:
@@ -338,7 +356,7 @@ def registration_report(kind, entries, names, now, period, group_id, snapshot=No
         actions.append("开战后让监控人发送【出刀监控】。")
     elif not bound:
         empty = "本期登记尚未就绪"
-        actions.append("让监控人发送【出刀监控】绑定本期后再登记。")
+        actions.append("请群主或管理员发送【开启本期登记】绑定本期，也可由出刀监控开启。")
     else:
         empty = "暂无预约登记" if subscriptions else "暂无挂树登记"
         if subscriptions:
@@ -363,7 +381,7 @@ def registration_report(kind, entries, names, now, period, group_id, snapshot=No
     last_value = (("最新" if bosses else "待核验") if active and bound else "—") if subscriptions else (
         (format_time(int(now - registrations[0][2])) or "0秒") if registrations else "—")
     return _report_image("预约表" if subscriptions else "挂树表",
-                         f"第{period.id}期｜群{group_id}｜{format_timestamp(now)}", [
+                         f"第{period.id}期｜{group_label(group_id)}｜{format_timestamp(now)}", [
         (activity, "活动进度"), (len({row[1] for row in registrations}), "登记成员"),
         (len(registrations), "登记条数"), (last_value, "周目核验" if subscriptions else "最长登记时长")],
         sections, "")
@@ -375,8 +393,10 @@ def daily_members(records, roster):
               "knife": 0, "latest": None, "notes": [], "pending": 0}
         for uid, name in roster.items()
     }
+    by_member = defaultdict(list)
     for record in records:
         uid = str(record["pcrid"])
+        by_member[uid].append(record)
         if uid not in players:
             players[uid] = {"pcrid": uid, "name": record["name"], "full": 0,
                             "tail": 0, "comp": 0, "knife": 0, "latest": None,
@@ -398,21 +418,20 @@ def daily_members(records, roster):
         else:
             player[kind] += 1
             player["knife"] += 1 if kind == "full" else 0.5
-    for player in players.values():
-        player["remaining"] = max(0, 3 - player["knife"])
+    for uid, player in players.items():
+        counts = attack_counts(by_member[uid])
+        bounds = counts["equivalent"] if counts else None
+        player["knife_bounds"] = bounds
+        player["normal_starts"] = counts["normal_starts"] if counts else None
+        player["knife_pending"] = bounds is None or bounds[0] != bounds[1]
+        if bounds is not None:
+            player["knife"] = bounds[0]
+        player["remaining"] = max(0, 3 - bounds[1]) if bounds is not None else 0
         if player["latest"] is None:
             player["notes"].append("今日无记录，需确认")
         if player["knife"] > 3:
             player["notes"].append("超过3等效，需核验")
     return sorted(players.values(), key=lambda p: (-p["remaining"], p["pcrid"]))
-
-
-def _recorded_knife_rows(records):
-    return [
-        dict(row, flag=row["raw_flag"], kind_issue=row.get("kind_issue") or "刀型待核验")
-        if row["flag"] not in (0, .5, 1) and row.get("raw_flag") in (0, .5, 1) else row
-        for row in records
-    ]
 
 
 def daily_data(records, config, now, period=None, status_hint=""):
@@ -422,29 +441,38 @@ def daily_data(records, config, now, period=None, status_hint=""):
     start = pcr_date(now)
     records = [row for row in records if max(int(start.timestamp()), period.start if period else 0)
                <= row["time"] < min(now + 1, period.end if period else now + 1)]
-    players = daily_members(_recorded_knife_rows(records), roster)
+    players = daily_members(records, roster)
     names = Counter(player["name"] for player in players)
     groups = defaultdict(list)
+    marked = False
     for player in players:
+        bounds = player["knife_bounds"]
         if player["pcrid"] not in roster:
             group = "名册外"
-        elif player["knife"] not in (0, .5, 1, 1.5, 2, 2.5, 3):
-            group = "异常"
+        elif player["latest"] is None:
+            group = "暂无记录"
+        elif bounds is None or bounds[1] > 3:
+            group = "待核验"
+        elif player["knife_pending"]:
+            group = bounds
         else:
             group = player["knife"]
         name = player["name"] or "未命名"
         if names[player["name"]] > 1:
             name += f" ({player['pcrid']})"
-        if player["pending"]:
+        if player["pending"] or player["knife_pending"] or group == "待核验":
             name += " *"
+            marked = True
         groups[group].append(name)
     rows = []
-    zero_label = "0刀" if any(p["knife"] == 0 and p["latest"] is not None for p in players) else "暂无记录"
+    ranges = sorted((group for group in groups if isinstance(group, tuple)), reverse=True)
     for value, label, color in [(3, "3刀", "#10A976"), (2.5, "2.5刀", "#0DACA5"),
                                 (2, "2刀", "#D88A04"), (1.5, "1.5刀", "#EA7428"),
                                 (1, "1刀", "#E74C6F"), (.5, "0.5刀", "#C75C86"),
-                                (0, zero_label, "#8291A8"),
-                                ("异常", "异常", "#CA4358"), ("名册外", "名册外", "#687C99")]:
+                                (0, "0刀", "#8291A8"),
+                                *((bounds, format_knife_count(bounds), "#A97800") for bounds in ranges),
+                                ("暂无记录", "暂无记录", "#8291A8"), ("待核验", "待核验", "#687C99"),
+                                ("名册外", "名册外", "#687C99")]:
         members = groups.get(value)
         if members:
             rows.append([dict(type="tags", items=[label], color=color, filled=True),
@@ -461,8 +489,8 @@ def daily_data(records, config, now, period=None, status_hint=""):
         note = "名册缺失，让监控人发送【出刀监控】刷新。"
     elif format_timestamp(updated) == "未知" or now - updated >= 86400:
         note += " 名册待刷新。"
-    if any(player["pending"] for player in players):
-        note = (note + " * 刀型待核验").strip()
+    if marked:
+        note = (note + " * 存在待核验信息，逐刀结果见个人战报。").strip()
     return dict(title="今日出刀分布", metadata=metadata, cards=[], sections=[
         ("", ["刀数", "成员", "人数"], rows or [["—", "暂无名册与战绩", 0]], [180, 1060, 120])], note=note)
 
@@ -622,7 +650,7 @@ def control_report(bosses, records, queues, names, now, online, event, dispatch=
         queue_known = order in queues
         applies = applications[order]
         trees = sorted(queue["tree"], key=lambda row: row[1])
-        subscriptions = sorted(queue["subscribe"], key=lambda row: (row[1], row[0]))
+        subscriptions = sorted(queue["subscribe"], key=lambda row: (row[1], _member_order(row[0])))
         current = sum(lap in (0, boss["lap_num"]) for _, lap, _ in subscriptions)
         other = len(subscriptions) - current
         hp, maximum = boss["current_hp"], boss["max_hp"]
@@ -646,7 +674,7 @@ def control_report(bosses, records, queues, names, now, online, event, dispatch=
             historic = f"中{format_bignum(int(typical))}/低{format_bignum(reference['lower'])}"
             if online and available:
                 knives = f"{math.ceil(hp / typical)}/{math.ceil(hp / reference['lower'])}"
-        valid = [row for row in applies if not row["issue"]]
+        valid = [row for row in applies if row["counted"]]
         total = sum(row["declaration"]["damage"] for row in valid)
         capacity = f"{len(valid)}人/{format_bignum(total)}" if online and queue_known else "待确认"
         gap = format_bignum(max(0, hp - total)) if online and available and queue_known else "—"
@@ -683,7 +711,7 @@ def control_report(bosses, records, queues, names, now, online, event, dispatch=
         for index, row in enumerate(applies, 1):
             elapsed = format_time(max(0, int(now - row["time"]))) or "0秒"
             details.append(f"申请{index}：{_applicant_name(row['uid'], names)}｜已登记{elapsed}"
-                           f"｜{declaration_text(row['text'])}｜{row['issue'] or '本次血量有效申报'}")
+                           f"｜{declaration_text(row['text'])}｜{row['issue'] or ('本次血量有效申报' if row['counted'] else '相同申报，合计一刀')}")
         for index, (uid, registered, text) in enumerate(trees, 1):
             elapsed = format_time(max(0, int(now - registered))) or "0秒"
             details.append(f"挂树{index}：{_applicant_name(uid, names)}｜已登记{elapsed}｜{declaration_text(text)}")
@@ -701,7 +729,7 @@ def control_report(bosses, records, queues, names, now, online, event, dispatch=
     if not online:
         heading = "历史状态；现场登记与申报有效性需确认。\n" + heading
     queues_known = all(boss["order"] in queues for boss in bosses)
-    valid_count = sum(not row["issue"] for entries in applications.values() for row in entries)
+    valid_count = sum(row["counted"] for entries in applications.values() for row in entries)
     image = _report_image("会战指挥台", f"{datetime.fromtimestamp(now, GAME_TZ):%Y-%m-%d %H:%M} · 第{event}期", [
         ("在线" if online else "历史", "现场状态"), (lowest or "—", "最低周目"),
         (valid_count if online and queues_known else "待核验", "有效申报"), (len(actions), "待处理事项")], [
@@ -720,12 +748,9 @@ def declared_applications(bosses, queues, now, online, event):
     result, targets = {}, defaultdict(list)
     for boss in bosses:
         order = boss["order"]
-        latest = {}
-        for uid, registered, text in queues.get(order, {}).get("apply", []):
-            if uid not in latest or registered >= latest[uid][0]:
-                latest[uid] = (registered, text)
+        entries = dict.fromkeys(queues.get(order, {}).get("apply", []))
         rows = []
-        for uid, (registered, text) in sorted(latest.items(), key=lambda item: (item[1][0], item[0])):
+        for uid, registered, text in sorted(entries, key=lambda row: (row[1], _member_order(row[0]), row[2])):
             declared = decode_declaration(text)
             issue = ""
             if declared is None:
@@ -747,15 +772,22 @@ def declared_applications(bosses, queues, now, online, event):
                 issue = "血量已变化，请重新申请"
             elif uid in hanging:
                 issue = "有挂树登记，需确认"
-            row = {"uid": uid, "time": registered, "text": text, "declaration": declared, "issue": issue}
+            row = {"uid": uid, "time": registered, "text": text, "declaration": declared, "issue": issue,
+                   "counted": False, "conflict": False}
             rows.append(row)
             if not issue:
-                targets[uid].append(row)
+                targets[uid].append((order, row))
         result[order] = rows
     for entries in targets.values():
-        if len(entries) > 1:
-            for row in entries:
-                row["issue"] = "多王申报，请取消申请后确定目标"
+        # 同一刀可有两端的时间和备注；只有目标、刀型、时长与伤害一致才计一次。
+        knives = {(order, row["declaration"]["kind"], row["declaration"]["seconds"], row["declaration"]["damage"])
+                  for order, row in entries}
+        if len(knives) == 1:
+            entries[-1][1]["counted"] = True
+        else:
+            reason = "多王申报待核验" if len({order for order, _ in entries}) > 1 else "同王多条伤害申报待核验"
+            for _, row in entries:
+                row.update(issue=reason, conflict=True)
     return result
 
 

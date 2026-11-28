@@ -893,16 +893,6 @@ def install_bot_bridge(server: HttpServer):
             return True
         return False
 
-    def visible_user_ids_from_context(context: dict) -> set[str]:
-        visible = context.get("visible_user_ids") or []
-        return {str(user_id) for user_id in visible if str(user_id).isdigit()}
-
-    def find_ghost_qids(context: dict) -> list[str] | None:
-        visible = visible_user_ids_from_context(context)
-        if not visible:
-            return None
-        return sorted(qid for qid in usermgr.qids() if qid.isdigit() and qid not in visible)
-
     def normalize_account(acc: str | None):
         if acc == "所有":
             return BATCHINFO, True
@@ -1204,9 +1194,24 @@ def install_bot_bridge(server: HttpServer):
             rows.append(["总计", str(sum(cnt.values())), str(sum(cnt_clanbattle.values()))])
             return table_msg(["时间", "定时任务数", "公会战任务数"], rows)
 
-        if command == "clan_forbid":
+        if command in {"clan_forbid", "visible_clan_forbid", "group_clan_forbid"}:
+            if not context.get("is_admin"):
+                return json_response({"message": "仅管理员可以调用"}, status=403)
+            if command == "clan_forbid":
+                if not context.get("is_super_admin") or context.get("group_id"):
+                    return json_response({"message": "全局查询需要私聊超管身份"}, status=403)
+                owners = usermgr.qids()
+            else:
+                group = str(context.get("group_id") or "")
+                if not group.isascii() or not group.isdecimal() or qid != "g" + group:
+                    return json_response({"message": "缺少已核验的群账号"}, status=403)
+                if command == "group_clan_forbid":
+                    owners = [qid] if qid in usermgr.qids() else []
+                else:
+                    visible = {str(value) for value in context.get("visible_user_ids", []) if str(value).isdecimal()}
+                    owners = sorted(visible.intersection(usermgr.qids()))
             lines = ["会战期间仅管理员调用"]
-            for user_qid in usermgr.qids():
+            for user_qid in owners:
                 async with usermgr.load(user_qid, readonly=True) as accmgr:
                     for alias in accmgr.accounts():
                         async with accmgr.load(alias, readonly=True) as acc:
@@ -1214,33 +1219,8 @@ def install_bot_bridge(server: HttpServer):
                                 lines.append(f"{acc.qq}  {acc.alias} ")
             return lines_msg(lines)
 
-        if command == "find_ghost":
-            ghosts = find_ghost_qids(context)
-            if ghosts is None:
-                return text_msg("缺少可见成员列表，无法判断内鬼")
-            return text_msg(" ".join(ghosts) if ghosts else "未找到内鬼")
-
-        if command == "clean_ghost":
-            ghosts = find_ghost_qids(context)
-            if ghosts is None:
-                return text_msg("缺少可见成员列表，无法判断内鬼")
-            if not ghosts:
-                return text_msg("未找到内鬼")
-            deleted = []
-            for ghost in ghosts:
-                if not ghost.isdigit():
-                    continue
-                try:
-                    usermgr.delete(ghost)
-                    deleted.append(ghost)
-                except Exception:
-                    traceback.print_exc()
-            if not deleted:
-                return text_msg("未找到可清除的内鬼")
-            return text_msg(" ".join([f"已清除{len(deleted)}个内鬼:"] + deleted))
-
-        if command == "group_clan_forbid":
-            return text_msg("远端 bridge v1 暂不支持查群禁用，请使用查禁用")
+        if command in {"find_ghost", "clean_ghost"}:
+            return text_msg("查内鬼和清内鬼已停用。")
 
         if command == "ocr_team":
             return text_msg("远端 bridge v1 不支持远端识图")

@@ -1,0 +1,258 @@
+"""Stage arena changes with their observations, then deliver once per verified destination."""
+from collections import defaultdict
+from datetime import datetime
+import time
+
+from nonebot import get_bots, logger
+from nonebot.exception import ActionFailed, ApiNotAvailable, NetworkError
+from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.qq import Bot as QQBot, Message as QQMessage, MessageSegment as QQSegment
+from sqlalchemy import select
+
+from src import qq_identity as proof
+from src.platform_identity import ProviderAlias, ProviderKey, active, serialize_sqlite
+from src.plugins.permission_admin.store import is_allowed
+from src.plugins.platform_adapter import delivery, identity
+from src.plugins.platform_adapter.sender import (
+    PrivateDestination, PushDisabled, PushUnavailable, check_push_protocol, connected_onebots,
+    group_address, group_destination,
+)
+from src.plugins.priconne.orm.arena import Entry, GroupRiseMute, PendingChange, Subscriber
+from .config import config
+from .subscriptions import SHANGHAI
+
+SOURCE = "arena.change"
+VALID_SECONDS = 300
+PLUGIN = "nonebot_plugin_pcrjjc"
+
+
+def eligible(notice, kind, old, new):
+    if kind == 3:
+        level = notice % 10
+        return level != 0 and (level != 1 or datetime.fromtimestamp(new, SHANGHAI).hour == 14)
+    place = 10000 if kind == 1 else 1000
+    return notice // place % 10 != 0 and (new > old or notice // 100 % 10 != 0)
+
+
+def _is_rise(kind, old, new):
+    return kind in (1, 2) and new < old
+
+
+async def stage(db, player, changes, now):
+    """Same transaction as the winning profile read. Capture only subscribers entitled at observation."""
+    rows = (await db.execute(select(Subscriber, Entry, GroupRiseMute.group_uuid)
+            .join(Entry, Entry.owner == Subscriber.user_uuid)
+            .outerjoin(GroupRiseMute, GroupRiseMute.group_uuid == Subscriber.group_uuid)
+            .where(Subscriber.enabled.is_(True), Entry.uid == player.uid).order_by(Entry.id)
+            .with_for_update(of=Entry))).all()
+    for change in changes:
+        audience = []
+        is_rise = _is_rise(change.kind, change.old, change.new)
+        for sub, item, muted_group in rows:
+            if is_rise and muted_group is not None and not sub.private:
+                continue
+            if item.paused or not eligible(item.notice, change.kind, change.old, change.new):
+                continue
+            if change.kind == 3:
+                baseline = item.login_baseline if item.login_baseline is not None else change.old
+                cooldown = 60 if item.notice % 10 == 3 else config.notice_cd_min * 60
+                if change.new - baseline < cooldown:
+                    item.login_baseline = baseline
+                    continue
+                item.login_baseline = change.new
+            audience.append(dict(owner=sub.user_uuid, group=None if sub.private else sub.group_uuid,
+                                 mention=bool(item.notice // 10 % 10)))
+        if audience:
+            data = dict(uid=player.uid, version=player.version, kind=change.kind, old=change.old,
+                        new=change.new, recipients=audience)
+            db.add(PendingChange(event_key=f"cn/{player.uid}/{player.version}/{change.kind}", observed_at=now, payload=data))
+
+
+async def prepare_pending():
+    async with identity.get_session() as db:
+        ids = list(await db.scalars(select(PendingChange.id).order_by(PendingChange.id).limit(100)))
+    for key in ids:
+        async with identity.get_session() as db, db.begin():
+            await serialize_sqlite(db)
+            change = await db.get(PendingChange, key, with_for_update=True)
+            if change is None:
+                continue
+            expires = change.observed_at + VALID_SECONDS
+            if expires > time.time():
+                groups = defaultdict(dict)
+                for member in change.payload["recipients"]:
+                    target = ("group", member["group"]) if member["group"] else ("user", member["owner"])
+                    groups[target][member["owner"]] = member["mention"]
+                targets = defaultdict(dict)
+                for (kind, original), audience in sorted(groups.items()):
+                    target = await active(db, original, kind)
+                    targets[kind, target].update(audience)
+                data = {k: v for k, v in change.payload.items() if k != "recipients"}
+                for (kind, target), audience in targets.items():
+                    await delivery.enqueue(db, target, SOURCE, change.event_key, dict(data, audience=audience),
+                                           change.observed_at, expires, kind=kind)
+            await db.delete(change)
+
+
+async def _alias(db, user, provider, scope):
+    return await db.scalar(select(ProviderAlias.external).filter_by(kind="user", subject=user, provider=provider, scope=scope))
+
+
+async def _private_address(db, user):
+    sub = await db.get(Subscriber, user)
+    if sub is None or not sub.private or not sub.enabled:
+        raise PushDisabled("本人已取消私聊推送。")
+    if sub.private_app:
+        check_push_protocol("arena", "qq")
+        address = await _alias(db, user, "qq", ProviderKey.official_user_scope(sub.private_app, None))
+        bot = get_bots().get(sub.private_app)
+        if not address or not isinstance(bot, QQBot):
+            raise PushUnavailable("所选应用缺少已核验的好友地址或 Bot 当前离线。")
+        return [PrivateDestination(bot, address)]
+    check_push_protocol("arena", "onebot.v11")
+    number = await _alias(db, user, "onebot", "")
+    choices = [PrivateDestination(bot, number) for bot in sorted(connected_onebots(), key=lambda b: b.self_id)] if number else []
+    if not choices:
+        raise PushUnavailable("缺少可用的 OneBot 好友投递端。")
+    return choices
+
+
+async def _destinations(db, target, kind):
+    if kind == "user":
+        return await _private_address(db, target)
+    return [await group_destination(await group_address(db, target), feature="arena")]
+
+
+async def _preflight(destinations):
+    unavailable = False
+    for dest in destinations:
+        if not isinstance(dest, PrivateDestination):
+            return dest, await dest.proactive_state()
+        if isinstance(dest.bot, QQBot):
+            return dest, "send"  # C2C reports the user's proactive permission in the POST result.
+        try:
+            friends = await dest.bot.get_friend_list()
+        except (ActionFailed, ApiNotAvailable, NetworkError, OSError):
+            unavailable = True
+            continue
+        if any(str(friend["user_id"]) == dest.address for friend in friends):
+            return dest, "send"
+    if unavailable:
+        raise PushUnavailable("暂时无法核实 OneBot 好友关系。")
+    raise PushUnavailable("所选 OneBot 与订阅人没有好友关系。")
+
+
+async def _message(db, row, dest):
+    data = row.payload
+    room = row.target_uuid if row.target_kind == "group" else None
+    if room and _is_rise(data["kind"], data["old"], data["new"]) and await db.get(GroupRiseMute, room):
+        return None
+    owners = {}
+    for original, mention in data["audience"].items():
+        owner = await active(db, original, "user", lock=False)
+        owners[owner] = owners.get(owner, False) or mention
+    query = (select(Subscriber, Entry).join(Entry, Entry.owner == Subscriber.user_uuid)
+             .where(Subscriber.user_uuid.in_(owners), Subscriber.enabled.is_(True), Entry.uid == data["uid"])
+             .order_by(Entry.id))
+    names, mentions = [], []
+    for sub, item in await db.execute(query):
+        if sub.private != (room is None) or (room and sub.group_uuid != room):
+            continue
+        if item.paused or item.since_version >= data["version"] or not eligible(item.notice, data["kind"], data["old"], data["new"]):
+            continue
+        if not await is_allowed(db, PLUGIN, user=sub.user_uuid, group=room):
+            continue
+        names.append(item.name)
+        if room and owners[sub.user_uuid] and item.notice // 10 % 10:
+            number = await _alias(db, sub.user_uuid, "onebot", "")
+            member = number
+            if isinstance(dest.bot, QQBot):
+                scope = ProviderKey.official_user_scope(dest.bot.self_id, dest.address)
+                member = await _alias(db, sub.user_uuid, "qq", scope)
+                if member is None and number:
+                    member = await proof.member_for_qq(number, dest.route)
+            if member:
+                mentions.append(member)
+    if not names:
+        return None
+    old, new = data["old"], data["new"]
+    if data["kind"] == 3:
+        line = f"上线了！[{datetime.fromtimestamp(new, SHANGHAI):%H:%M}]"
+    else:
+        label = "jjc" if data["kind"] == 1 else "pjjc"
+        line = f"{label}: {old}->{new} [{'▲' if new < old else '▽'}{abs(new-old)}]"
+    text = "、".join(dict.fromkeys(names)) + "\n" + line
+    if isinstance(dest.bot, QQBot):
+        return QQMessage([QQSegment.text(text), *(QQSegment.mention_user(m) for m in dict.fromkeys(mentions))])
+    return Message([MessageSegment.text(text), *(MessageSegment.at(m) for m in dict.fromkeys(mentions))])
+
+
+async def _deliver(key, target, kind):
+    try:
+        async with identity.get_session() as db:
+            options = await _destinations(db, target, kind)
+        dest, outcome = await _preflight(options)
+    except (PushUnavailable, PushDisabled):
+        return
+    async with identity.get_session() as db, db.begin():
+        if await active(db, target, kind) != target:
+            return
+        now = int(time.time())
+        row = await db.scalar(delivery.due(SOURCE, now, kind=kind).filter_by(id=key, target_uuid=target).with_for_update())
+        if row is None:
+            return
+        try:
+            choices = await _destinations(db, target, kind)
+        except PushUnavailable:
+            return
+        except PushDisabled:
+            row.ready_at = None
+            return
+        if not any(c.bot is dest.bot and c.address == dest.address for c in choices):
+            return
+        message = await _message(db, row, dest)
+        if message is None:
+            row.ready_at = None
+            return
+        attempts = await delivery.claim(db, [row], dest.sender, now, outcome)
+    if not attempts:
+        return
+    state, ack = await dest.send_with_receipt(message)
+    if state == "uncertain":
+        logger.warning(f"竞技场推送回执待核对 delivery={key} sender={dest.sender}")
+    else:
+        await delivery.settle(target, attempts, state, ack, int(time.time()), kind=kind)
+
+
+async def deliver_pending():
+    await prepare_pending()
+    async with identity.get_session() as db:
+        d = delivery.Delivery
+        rows = (await db.execute(delivery.due(SOURCE, int(time.time()), kind=None)
+                .with_only_columns(d.id, d.target_uuid, d.target_kind).order_by(d.id))).all()
+    for row in rows:
+        try:
+            await _deliver(*row)
+        except Exception:
+            logger.exception(f"处理竞技场投递失败 delivery={row.id}")
+
+
+async def private_status(user):
+    async with identity.get_session() as db:
+        try:
+            choices = await _private_address(db, user)
+        except (PushUnavailable, PushDisabled) as exc:
+            return str(exc)
+        d, attempt = delivery.Delivery, delivery.DeliveryAttempt
+        last = await db.scalar(select(attempt.state).join(d, d.id == attempt.delivery_id)
+                    .where(d.source == SOURCE, d.target_kind == "user", d.target_uuid == user,
+                           attempt.sender.in_([c.sender for c in choices])).order_by(attempt.id.desc()).limit(1))
+    try:
+        await _preflight(choices)
+    except PushUnavailable as exc:
+        return str(exc)
+    if last in ("blocked", "failed"):
+        return "最近一次私聊被平台拒绝，请核对好友关系和允许主动消息开关。"
+    if last == "uncertain":
+        return "最近一次私聊回执待核对。"
+    return None

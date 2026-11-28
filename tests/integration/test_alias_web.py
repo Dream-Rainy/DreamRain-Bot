@@ -249,7 +249,6 @@ async def test_editor_private_command_uses_real_actor_and_refuses_group_links(ap
     from types import SimpleNamespace
     from nonebot.adapters.onebot.v11 import Adapter,Bot,PrivateMessageEvent
     from src.plugins.chiffon_bot.app import web
-    from src.plugins.platform_adapter import PlatformContext
     from tests.nonebot.test_arcade_queries import _group_event,_find_matcher,_finish_capture
     p,_=portal
     calls=[];responses=[]
@@ -272,8 +271,7 @@ async def test_editor_private_command_uses_real_actor_and_refuses_group_links(ap
     await dispatch("/arcade.editor",False)
     assert not calls and "请私聊" in responses[-1].text
     bot,event=await dispatch("/arcade.editor",True)
-    platform=PlatformContext.from_event(event,bot).platform
-    actor=await p.client.data.users.from_platform("qq" if "onebot" in platform else platform,"123")
+    actor=await p.client.data.users.from_platform("qq", "123")
     assert calls[0][1]["user_id"]==actor.user_id
     assert calls[0][1]["platform_id"]=="123"
     assert "#temporary" in responses[-1].text
@@ -287,20 +285,25 @@ async def test_editor_private_command_uses_real_actor_and_refuses_group_links(ap
 
 @pytest.mark.parametrize("relay_url", ["", "http://127.0.0.1:8765"])
 async def test_editor_registration_never_exposes_alias_http_routes(portal, relay_url):
-    from types import SimpleNamespace
     from src.plugins.chiffon_bot.app import web
     from src.plugins.chiffon_bot.config import Config
     server = nonebot.get_app()
     before = list(server.routes)
-    commands = []
+    commands, registered = [], []
+
     class Group:
         def command(self, name):
             commands.append(name)
-            return SimpleNamespace(handle=lambda: lambda fn: fn)
+            matcher = nonebot.on_command(("arcade", name))
+            registered.append(matcher)
+            return matcher
+
     p = web.register_alias_web(Group(), Config(alias_web_relay_url=relay_url, alias_web_relay_token="t"*32))
     try:
         assert (p.relay is not None) == bool(relay_url)
         assert commands == ["editor"]
         assert server.routes == before
     finally:
+        for matcher in registered:
+            matcher.destroy()
         await p.close()

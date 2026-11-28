@@ -1,44 +1,38 @@
+"""Arena subscription commands, profile queries and scheduled notification delivery."""
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from secrets import token_urlsafe
 import time
-from asyncio import Lock, gather
-from copy import deepcopy
-from heapq import heappop, heappush
-from json import load, dump
-from os.path import join, exists
 
-from nonebot import (
-    get_bot,
-    get_driver,
-    on_fullmatch,
-    get_bots,
-    logger,
-    on_regex,
-    require,
-    on_notice,
-    on_command,
-)
-from nonebot.adapters.onebot.v11 import (
-    Bot,
-    MessageEvent,
-    MessageSegment,
-    GroupMessageEvent,
-    Message,
-    PrivateMessageEvent,
-    FriendAddNoticeEvent,
-    GroupDecreaseNoticeEvent,
-)
-from nonebot.exception import IgnoredException
-from nonebot.internal.matcher import Matcher
+from nonebot import get_driver, logger, on_command, on_fullmatch, on_notice, on_regex, require
+from nonebot.adapters import Bot as BaseBot, Event, Message as BaseMessage
+from nonebot.adapters.onebot.v11 import Bot, GroupDecreaseNoticeEvent, GroupMessageEvent, MessageEvent, MessageSegment, PrivateMessageEvent
+from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.adapters.qq.event import GroupMemberRemoveEvent
+from nonebot.matcher import Matcher
 from nonebot.message import event_preprocessor
-from nonebot.params import CommandArg, RegexGroup
-from nonebot.permission import SUPERUSER
+from nonebot.params import CommandArg, Depends, RegexGroup
+from nonebot.permission import Permission, SUPERUSER
 from nonebot.plugin import PluginMetadata
-from .config import config, Config
-from .query import queue, path
+from sqlalchemy import func, select
+
+from src import qq_identity as proof
+from src.command_syntax import command_names, command_pattern
+from src.plugin_adapters.context import BOT_ADMIN, PRIVATE_BOT_ADMIN, is_private_superuser
+from src.plugin_adapters.maintenance import CONFIRMATION_SUFFIX, consume_confirmation, preview_confirmation
+from src.onebot_routing import binding_only_event, is_official_number
+from src.plugin_routing import register_feature
+from src.qq_first_command import register_member_query
+from src.plugins.platform_adapter import delivery, identity
+from src.plugins.platform_adapter.sender import PushDisabled, check_push_protocol, connected_onebots, send_to_event
+from src.plugins.priconne.orm.arena import Entry, Player, Subscriber
+from . import jobs, notifications, query, subscriptions as store
+from .config import Config, config
 from .text2img import image_draw
 
 require("nonebot_plugin_apscheduler")
-
-from nonebot_plugin_apscheduler import scheduler  # noqa: E402
+from nonebot_plugin_apscheduler import scheduler
 
 __plugin_meta__ = PluginMetadata(
     name="pcrjjc",
@@ -47,29 +41,24 @@ __plugin_meta__ = PluginMetadata(
     usage="发送 竞技场帮助 获取详细使用说明",
     type="application",
     homepage="https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc",
-    supported_adapters={"~onebot.v11"},
+    supported_adapters={"~onebot.v11", "~qq"},
 )
 
 driver = get_driver()
-
-MAX_PRI = config.max_pri
-MAX_PCRID = config.max_pcrid
-MAX_HISTORY = config.max_history
-NOTICE_CD_MIN = config.notice_cd_min
-REFRESH_SECOND = config.refresh_second
-PCRJJC_ACCOUNT_COUNT = max(1, len(config.pcrjjc_accounts))
+ArenaGroup = GroupMessageEvent | GroupMessageCreateEvent
+ArenaMessage = MessageEvent | GroupMessageCreateEvent | C2CMessageCreateEvent
 sv_help = f"""\t\t\t\t【竞技场帮助】
 可以添加的订阅：[jjc][pjjc][排名上升][at][上线提醒]
 #排名上升提醒对jjc和pjjc同时生效
-#每个QQ号至多添加{MAX_PCRID}个uid的订阅
+#每个用户至多添加{config.max_pcrid}个uid的订阅
 #默认开启jjc、pjjc、at，关闭排名上升、上线提醒
 #手动查询时，返回昵称、jjc/pjjc排名、场次、
 jjc/pjjc当天排名上升次数、最后登录时间。
-#支持群聊使用。只允许群聊使用！！！
+#支持群聊使用。实时查询也可在好友私聊中使用。
 ------------------------------------------------
 命令格式：
 #只绑定1个uid时，绑定的序号可以不填。
-[绑定的序号]1~{MAX_PCRID}对应绑定的第1~{MAX_PCRID}个uid，序号0表示全部
+[绑定的序号]1~{config.max_pcrid}对应绑定的第1~{config.max_pcrid}个uid，序号0表示全部
 1）竞技场绑定[uid][昵称]（昵称可省略）
 2）删除竞技场绑定[绑定的序号]（这里序号不可省略）
 3）开启/关闭竞技场推送（不会删除绑定）
@@ -85,1236 +74,488 @@ jjc/pjjc当天排名上升次数、最后登录时间。
 #5个数字依次代表jjc、pjjc、排名上升、at、上线提醒
 #例如：“竞技场设置10111 2” “竞技场设置11110 0”
 #上线提醒：第5位表示上线提醒等级，可以写0~3
-0表示关闭，1表示{NOTICE_CD_MIN}分钟cd，仅在2点~3点报，
-2表示{NOTICE_CD_MIN}分钟cd，全天报；3表示1分钟cd全天报。
+0表示关闭，1表示{config.notice_cd_min}分钟cd，仅在14点~15点报，
+2表示{config.notice_cd_min}分钟cd，全天报；3表示1分钟cd全天报。
 每天5点会把上线提醒等级3改成2，有需要的可以再次手动开启。
-12）在本群推送（限群聊发送，无需好友）
+12）在本群推送（限群聊发送，无需好友）\n13）换私聊推送（在要接收提醒的 Bot 好友私聊发送）
+14）竞技场群设置 关闭排名上升 / 恢复排名上升（本群管理员）
 """
 sv_help_adm = """------------------------------------------------
 管理员帮助：
 1）pcrjjc负载查询
-2）pcrjjc删除绑定[qq号]
-3）pcrjjc关闭私聊推送
-4）pcrjjc关闭排名上升
+2）在超管好友私聊使用 pcrjjc删除绑定 <用户 UUID 或已关联旧 QQ>，按预览确认。
+""".strip()
+sv_help_private_admin = """
+超管好友私聊维护：
+pcrjjc关闭私聊推送
+pcrjjc关闭排名上升
+pcrjjc删除绑定 <用户 UUID 或已关联旧 QQ>
+发送命令预览，按提示确认。
 """
 
-# 数据库对象初始化
-# JJCH = JJCHistoryStorage()
-friend_list = []
-pcrid_list = []
-admin = int(config.superusers[0]) if len(config.superusers) > 0 else 0
-config = join(path, "binds.json")
-root = {"arena_bind": {}}
-if exists(config):
-    with open(config) as fp:
-        root = load(fp)
-lck = Lock()
-lck_friend_list = Lock()
-bind_cache = root["arena_bind"]
-cache = {}
-jjc_log = {}
-query_cache = {}
-pcrid_subscribers: dict[int, list[tuple[str, int]]] = {}
-pcrid_query_intervals: dict[int, float] = {}
-scheduled_pcrids_pending: set[int] = set()
-pcrid_schedule_heap: list[tuple[float, int, int]] = []
-pcrid_schedule_entries: dict[int, tuple[float, int]] = {}
-pcrid_schedule_seq = 0
-auto_query_duration_ewma = REFRESH_SECOND
-timeStamp = 0
-pri_user = 0
-today_notice = 0
-yesterday_notice = 0
 
 
-@on_fullmatch(msg="竞技场帮助").handle()
-async def _(event: MessageEvent, matcher: Matcher):
-    if event.user_id != admin:
-        pic = image_draw(sv_help)
-    else:
-        pic = image_draw(sv_help + sv_help_adm)
-    await matcher.finish(message=MessageSegment.image(pic))
+def arena(matcher, *, member_target=False):
+    register_feature(matcher, "arena", native=True, member_target=member_target)
+    return matcher
 
 
-# ========================================Query========================================
+def exact(text):
+    return arena(on_fullmatch(command_names(text)))
 
 
-@on_fullmatch(msg="查询群数").handle()
-async def _(bot: Bot, event: GroupMessageEvent):
-    global bind_cache, lck
-    gid = event.group_id
-    sid = bot.self_id
-    async with lck:
-        gl = await bot.get_group_list()
-        gl = [g["group_id"] for g in gl]
-        try:
-            await bot.send_group_msg(
-                group_id=gid, message=f"本Bot目前正在为【{len(gl)}】个群服务"
-            )
-        except Exception:
-            logger.info("bot账号{}不在群{}中，将忽略该消息", sid, gid)
+def pattern(regex):
+    return arena(on_regex(command_pattern(regex)))
 
 
-@on_fullmatch(msg="查询竞技场订阅数").handle()
-async def _(matcher: Matcher):
-    global bind_cache, lck
-    async with lck:
-        await matcher.finish(f"当前竞技场已订阅的账号数量为【{len(bind_cache)}】个")
+async def identify(bot: BaseBot, event: Event):
+    if isinstance(event, GroupMessageCreateEvent) and proof.store_ready():
+        await proof.native_group(proof.OfficialIdentity.from_event(bot, event))
+    return await identity.subjects_for_event(bot, event)
 
 
-@on_command(cmd="竞技场查询").handle()
-async def arena_query_handle(
-    bot: Bot,
-    event: MessageEvent,
-    matcher: Matcher,
-    args: Message = CommandArg(),
-):
-    global bind_cache, lck
-
-    qid = str(event.user_id)
-    manual_query_list = []
-    manual_query_list_name = []
-
-    # 解析参数
-    text_arg = None
-    at_users = []
-
-    for seg in args:
-        if seg.type == "at" and seg.data["qq"] != bot.self_id:
-            at_users.append(seg.data["qq"])
-
-        if seg.type == "text":
-            text = seg.data["text"].strip()
-            if text:
-                text_arg = text
-
-    # 检查冲突
-    if at_users and text_arg and text_arg.isdigit():
-        await matcher.finish("@用户 和 UID 不能同时使用")
-
-    # 如果存在 @
-    if at_users:
-        qid = at_users[0]
-
-    # ---------- #序号模式 ----------
-    if text_arg and text_arg.startswith("#"):
-        try:
-            lid = int(text_arg[1:])
-        except ValueError:
-            await matcher.finish("序号格式错误")
-
-        if qid in bind_cache:
-            qid_pcrid_list = bind_cache[qid]["pcrid"]
-
-            if 0 < lid <= len(qid_pcrid_list):
-                manual_query_list = [bind_cache[qid]["pcrid"][lid - 1]]
-                manual_query_list_name = [bind_cache[qid]["pcrName"][lid - 1]]
-                only_index = lid - 1
-            else:
-                await matcher.finish("序号超出范围，请检查您绑定的竞技场列表")
-        else:
-            await matcher.finish("木有找到绑定信息，查询时不能省略13位uid！")
-
-    # ---------- UID模式 ----------
-    elif text_arg and text_arg.isdigit():
-        if len(text_arg) != 13:
-            await matcher.finish("位数不对，uid是13位的！")
-
-        pcrid = int(text_arg)
-        manual_query_list = [pcrid]
-        manual_query_list_name = [None]
-        only_index = None
-
-    # ---------- 默认查询绑定 ----------
-    else:
-        if qid in bind_cache:
-            manual_query_list = bind_cache[qid]["pcrid"]
-            manual_query_list_name = bind_cache[qid]["pcrName"]
-            only_index = None
-        else:
-            await matcher.finish("木有找到绑定信息，查询时不能省略13位uid！")
-
-    logger.debug("manual_query_list: {}", manual_query_list)
-
-    for i in range(len(manual_query_list)):
-        query_cache[event.user_id] = []
-        pcrid = manual_query_list[i]
-
-        await queue.put(
-            (
-                3,
-                (
-                    jjc_query,
-                    pcrid,
-                    {
-                        "bot": bot,
-                        "event": event,
-                        "list": manual_query_list_name,
-                        "index": i,
-                        "uid": pcrid,
-                        "only": only_index,
-                    },
-                ),
-            )
-        )
-""" async def _(
-    bot: Bot, event: MessageEvent, matcher: Matcher, group: tuple = RegexGroup()
-):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    for seg in event.get_message():
-        if seg.type == "at" and seg.data["qq"] != bot.self_id:
-            qid = seg.data["qq"] # at的情况下优先获取at的数据，但不是bot自己的id
+async def execute(matcher, action, success=None):
     try:
-        pcrid = int(group[0])
-        if (len(group[0])) != 13:
-            await matcher.finish("位数不对，uid是13位的！")
-        else:
-            manual_query_list = [pcrid]  # 手动查询的列表
-            manual_query_list_name = [None]
-    except TypeError:  # 只捕获强转异常
-        if qid in bind_cache:
-            manual_query_list = bind_cache[qid]["pcrid"]
-            manual_query_list_name = bind_cache[qid]["pcrName"]
-        else:
-            await matcher.finish("木有找到绑定信息，查询时不能省略13位uid！")
-    logger.debug("manual_query_list: {}", manual_query_list)
-    for i in range(len(manual_query_list)):
-        query_cache[event.user_id] = []
-        pcrid = manual_query_list[i]
-        await queue.put(
-            (
-                3,
-                (
-                    jjc_query,
-                    pcrid,
-                    {
-                        "bot": bot,
-                        "event": event,
-                        "list": manual_query_list_name,
-                        "index": i,
-                        "uid": pcrid,
-                    },
-                ),
-            )
-        )
+        result = await action
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    await matcher.finish(success or result)
 
 
-@on_regex(pattern=r"^竞技场查询\# ?(\d+)$").handle()
-async def _(
-    bot: Bot, event: MessageEvent, matcher: Matcher, group: tuple = RegexGroup()
-):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    lid = int(group[0])
-    if qid in bind_cache:
-        qid_pcrid_list = bind_cache[qid]["pcrid"]
-        if 0 < lid <= len(qid_pcrid_list):
-            manual_query_list = [bind_cache[qid]["pcrid"][lid - 1]]
-            manual_query_list_name = [bind_cache[qid]["pcrName"][lid - 1]]
-        else:
-            await matcher.finish("序号超出范围，请检查您绑定的竞技场列表")
-    else:
-        await matcher.finish("木有找到绑定信息，查询时不能省略13位uid！")
-    logger.debug("manual_query_list: {}", manual_query_list)
-    for i in range(len(manual_query_list)):
-        query_cache[event.user_id] = []
-        pcrid = manual_query_list[i]
-        await queue.put(
-            (
-                3,
-                (
-                    jjc_query,
-                    pcrid,
-                    {
-                        "bot": bot,
-                        "event": event,
-                        "list": manual_query_list_name,
-                        "index": i,
-                        "uid": pcrid,
-                        "only": lid - 1,
-                    },
-                ),
-            )
-        ) """
-
-
-@on_fullmatch(msg="竞技场订阅状态").handle()
-async def _(bot: Bot, event: GroupMessageEvent, matcher: Matcher):
-    global bind_cache
-    qid = str(event.user_id)
-    gid = event.group_id
-    member_info = await bot.get_group_member_info(group_id=gid, user_id=int(qid))
-    name = member_info["card"] or member_info["nickname"]
-    if qid in bind_cache:
-        private = "私聊推送" if bind_cache[qid]["private"] else "群聊推送"
-        notice_on = "推送已开启" if bind_cache[qid]["notice_on"] else "推送未开启"
-        reply = f"{name}（{qid}）的竞技场订阅列表：\n\n"
-        reply += f'群号：{bind_cache[qid]["gid"]}\n'
-        reply += f"""推送方式：{private}\n状态：{notice_on}\n"""
-        for pcrid_id in range(len(bind_cache[qid]["pcrid"])):
-            reply += f'\n【{pcrid_id + 1:02}】{bind_cache[qid]["pcrName"][pcrid_id]}（{bind_cache[qid]["pcrid"][pcrid_id]}）\n'
-            tmp = bind_cache[qid]["noticeType"][pcrid_id]
-            atNotice, jjcNotice, pjjcNotice, riseNotice = await get_notice_type(tmp)
-            onlineNotice = tmp % 10
-            noticeType = "推送内容："
-            if jjcNotice:
-                noticeType += "jjc、"
-            if pjjcNotice:
-                noticeType += "pjjc、"
-            if riseNotice:
-                noticeType += "排名上升、"
-            if atNotice:
-                noticeType += "开启at、"
-            if onlineNotice:
-                noticeType += "上线提醒LV" + str(onlineNotice) + "、"
-            if noticeType == "推送内容：":
-                noticeType += "无"
-            else:
-                noticeType = noticeType.strip("、")
-            reply += noticeType
-            reply += "\n"
-        reply += "\n###上线提醒LV越高，提醒越频繁。详情见竞技场帮助\n"
-        pic = image_draw(reply)
-        await matcher.finish(MessageSegment.image(pic))
-    else:
-        await matcher.finish("您还没有绑定竞技场！")
-
-
-async def get_notice_type(tmp):
-    jjcNotice = True if tmp // 10000 else False
-    pjjcNotice = True if (tmp % 10000) // 1000 else False
-    riseNotice = True if (tmp % 1000) // 100 else False
-    atNotice = True if (tmp % 100) // 10 else False
-    return atNotice, jjcNotice, pjjcNotice, riseNotice
-
-
-def get_auto_query_interval(notice_type: int) -> float | None:
-    """返回自动刷新需要的最小查询间隔；None 表示无需自动查询。"""
-    jjc_notice = bool(notice_type // 10000)
-    pjjc_notice = bool((notice_type % 10000) // 1000)
-    if jjc_notice or pjjc_notice:
-        return REFRESH_SECOND
-
-    online_notice = notice_type % 10
-    if online_notice == 3:
-        return 60
-    if online_notice:
-        return max(60, NOTICE_CD_MIN * 60)
-    return None
-
-
-def push_auto_query_schedule(uid: int, due_at: float) -> None:
-    global pcrid_schedule_seq
-    pcrid_schedule_seq += 1
-    entry = (due_at, pcrid_schedule_seq, uid)
-    pcrid_schedule_entries[uid] = (due_at, pcrid_schedule_seq)
-    heappush(pcrid_schedule_heap, entry)
-
-
-def sync_auto_query_schedule(now: float) -> None:
-    active_pcrids = set(pcrid_list)
-    for uid in list(pcrid_schedule_entries):
-        if uid not in active_pcrids:
-            del pcrid_schedule_entries[uid]
-    for uid in list(scheduled_pcrids_pending):
-        if uid not in active_pcrids:
-            scheduled_pcrids_pending.discard(uid)
-    for uid in active_pcrids:
-        if uid not in pcrid_schedule_entries and uid not in scheduled_pcrids_pending:
-            push_auto_query_schedule(uid, now)
-
-
-def get_auto_query_queue_target() -> int:
-    duration = max(auto_query_duration_ewma, 0.1)
-    per_tick_capacity = int((REFRESH_SECOND / duration) * PCRJJC_ACCOUNT_COUNT * 0.8)
-    return max(
-        PCRJJC_ACCOUNT_COUNT,
-        min(PCRJJC_ACCOUNT_COUNT * 3, per_tick_capacity + PCRJJC_ACCOUNT_COUNT),
-    )
-
-
-def complete_auto_query(uid: int, duration: float) -> None:
-    global auto_query_duration_ewma
-    scheduled_pcrids_pending.discard(uid)
-    if uid not in pcrid_query_intervals:
-        return
-
-    auto_query_duration_ewma = auto_query_duration_ewma * 0.8 + max(duration, 0.1) * 0.2
-    push_auto_query_schedule(uid, time.monotonic() + pcrid_query_intervals[uid])
-
-
-@on_regex(r"^(?:击剑|竞技场)记录 ?(\d+)?$").handle()
-async def _(
-    bot: Bot, event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()
-):
-    global jjc_log, bind_cache, MAX_HISTORY
-    qid = str(event.user_id)
-    member_info = await bot.get_group_member_info(
-        group_id=event.group_id, user_id=int(qid)
-    )
-    name = member_info["card"] or member_info["nickname"]
-    print_all = False
-    too_long = False
-    if qid not in bind_cache:
-        await matcher.finish("您还没有绑定竞技场！")
-    pcrid_num = len(bind_cache[qid]["pcrid"])
+async def picture(bot, event, text):
     try:
-        pcrid_id_input = int(group[0])
-    except TypeError:
-        if pcrid_num == 1:
-            pcrid_id_input = 1
-        else:
-            print_all = True
-    if not print_all:
-        if pcrid_id_input == 0 or pcrid_id_input > pcrid_num:
-            await matcher.finish("序号超出范围，请检查您绑定的竞技场列表")
-    if print_all:
-        msg = f"""\t\t\t\t【{name}的击剑记录】\n"""
-        jjc_log_cache = []
-        len_pcrName = []
-        for pcrid_id in range(pcrid_num):  # 复制相关的log，并排序
-            pcrid = bind_cache[qid]["pcrid"][pcrid_id]
-            pcrName = bind_cache[qid]["pcrName"][pcrid_id]
-            if pcrid in jjc_log:  # 计算名字长度
-                width = 0
-                for c in pcrName:
-                    if len(c.encode("utf8")) == 3:  # 中文
-                        width += 2
+        message = MessageSegment.image(image_draw(text))
+    except OSError:
+        message = text
+    await send_to_event(bot, event, message)
+
+
+def sender_name(event):
+    if isinstance(event, (GroupMessageCreateEvent, C2CMessageCreateEvent)):
+        return getattr(event.author, "username", None) or "你"
+    return event.sender.card or event.sender.nickname or "你"
+
+
+@exact("竞技场帮助").handle()
+async def help_command(bot: BaseBot, event: ArenaMessage):
+    help_text = sv_help
+    if isinstance(bot, Bot) and await SUPERUSER(bot, event):
+        help_text += "\n" + sv_help_adm
+    if await is_private_superuser(bot, event):
+        help_text += sv_help_private_admin
+    if await query.admin(bot, event):
+        help_text += "\n/validatex 查看查询账号的人工验证任务"
+    await picture(bot, event, help_text)
+
+
+group_count_cmd = on_fullmatch(command_names("查询群数"))
+register_feature(group_count_cmd, "arena", stateless=True)
+
+
+@group_count_cmd.handle()
+async def group_count(bot: BaseBot, event: ArenaGroup):
+    if isinstance(bot, QQBot):
+        count = await proof.GroupBinding.filter(app_id=bot.self_id).count()
+        return await send_to_event(bot, event, f"本 Bot 已记录【{count}】个官方群")
+    groups = await bot.get_group_list()
+    await send_to_event(bot, event, f"本Bot目前正在为【{len(groups)}】个群服务")
+
+
+subscriber_count_cmd = on_fullmatch(command_names("查询竞技场订阅数"))
+register_feature(subscriber_count_cmd, "arena", stateless=True)
+
+
+@subscriber_count_cmd.handle()
+async def subscribers(matcher: Matcher):
+    async with identity.get_session() as db:
+        count = await db.scalar(select(func.count()).select_from(Subscriber))
+    await matcher.finish(f"当前竞技场已订阅的账号数量为【{count}】个")
+
+
+ARENA_QUERY = "竞技场查询"
+register_member_query(ARENA_QUERY)
+
+
+@arena(on_command(ARENA_QUERY), member_target=True).handle()
+async def arena_query_handle(bot: BaseBot, event: ArenaMessage, matcher: Matcher,
+                             args: BaseMessage = CommandArg(), subjects=Depends(identify)):
+    owner = subjects.user
+    text = args.extract_plain_text().strip()
+    try:
+        if isinstance(event, (GroupMessageCreateEvent, GroupMessageEvent)):
+            mention = identity.group_member_mention(bot, event)
+            if mention and text.isdecimal():
+                raise ValueError("@用户 和 UID 不能同时使用")
+            if mention:
+                async with identity.get_session() as db, db.begin():
+                    if isinstance(event, GroupMessageCreateEvent):
+                        who = proof.OfficialIdentity(bot.self_id, mention, event.group_openid)
+                        owner = await identity.verified_user(db, who=who)
                     else:
-                        width += 1
-                len_pcrName.append(width)
-                for log in jjc_log[pcrid]:
-                    log_tmp = list(log)
-                    log_tmp.append(pcrid_id)
-                    jjc_log_cache.append(log_tmp)
-            else:
-                len_pcrName.append(0)  # 没有击剑记录的uid名字长度写0
-        longest_pcrName = max(len_pcrName)
-        for i in range(len(len_pcrName)):
-            len_pcrName[i] = longest_pcrName - len_pcrName[i]  # 改成补空格的数量
-        jjc_log_cache_num = len(jjc_log_cache)
-        if jjc_log_cache_num:
-            jjc_log_cache.sort(key=lambda x: x[0], reverse=True)
-            if jjc_log_cache_num > MAX_HISTORY:
-                too_long = True
-                jjc_log_cache_num = MAX_HISTORY
-            for i in range(jjc_log_cache_num):
-                timeStamp = jjc_log_cache[i][0]
-                timeArray = time.localtime(timeStamp)
-                otherStyleTime = time.strftime("%Y-%m-%d %H:%M:%S", timeArray)
-                pcrid_id = jjc_log_cache[i][4]
-                pcrName = bind_cache[qid]["pcrName"][pcrid_id]
-                space = " " * len_pcrName[pcrid_id]
-                jjc_pjjc = "jjc " if jjc_log_cache[i][1] == 1 else "pjjc"
-                new = jjc_log_cache[i][2]
-                old = jjc_log_cache[i][3]
-                if new < old:
-                    change = f"""{old}->{new} [▲{old - new}]"""
-                else:
-                    change = f"""{old}->{new} [▽{new - old}]"""
-                msg += f"""{otherStyleTime} {pcrName}{space} {jjc_pjjc}：{change}\n"""
-            if too_long:
-                msg += "###由于您订阅了太多账号，记录显示不下嘞~\n###如有需要，可以在查询时加上序号。"
+                        owner = await identity.verified_user(db, number=mention)
+        if text.isascii() and text.isdecimal():
+            if len(text) != 13:
+                raise ValueError("位数不对，uid是13位的！")
+            targets = [(1, int(text), None)]
         else:
-            msg += "没有击剑记录！"
-    else:
-        msg = f"""\t\t\t【{name}的击剑记录】\n"""
-        pcrid_id = pcrid_id_input - 1
-        pcrid = bind_cache[qid]["pcrid"][pcrid_id]
-        pcrName = bind_cache[qid]["pcrName"][pcrid_id]
-        msg += f"""{pcrName}（{pcrid}）\n"""
-        if pcrid in jjc_log:
-            jjc_log_num = len(jjc_log[pcrid])
-            for i in range(jjc_log_num):
-                n = jjc_log_num - 1 - i  # 倒序输出，是最近的log在上面
-                timeStamp = jjc_log[pcrid][n][0]
-                timeArray = time.localtime(timeStamp)
-                otherStyleTime = time.strftime("%Y-%m-%d %H:%M:%S", timeArray)
-                jjc_pjjc = "jjc" if jjc_log[pcrid][n][1] == 1 else "pjjc"
-                new = jjc_log[pcrid][n][2]
-                old = jjc_log[pcrid][n][3]
-                if new < old:
-                    change = f"""{old}->{new} [▲{old - new}]"""
-                else:
-                    change = f"""{old}->{new} [▽{new - old}]"""
-                msg += f"""{otherStyleTime} {jjc_pjjc}：{change}\n"""
-        else:
-            msg += "没有击剑记录！"
-    pic = image_draw(msg)
-    await matcher.finish(MessageSegment.image(pic))
+            settings = await store.view(owner)
+            if not settings or not settings.entries:
+                raise ValueError("木有找到绑定信息，查询时不能省略13位uid！")
+            targets = [(i, entry.uid, entry.name) for i, entry in enumerate(settings.entries, 1)]
+            if text.startswith("#"):
+                if not text[1:].isdecimal():
+                    raise ValueError("序号格式错误")
+                targets = store.selected(targets, int(text[1:]))
+            elif text:
+                raise ValueError("请输入13位uid或#序号。")
+        profiles = await asyncio.gather(*(query.service.lookup(uid, 3) for _, uid, _ in targets))
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    lines = []
+    async with identity.get_session() as db:
+        for (i, uid, nickname), info in zip(targets, profiles):
+            record = await db.get(Player, uid)
+            rises = record.rises if record and record.game_day == store.game_day(time.time()) else [0, 0]
+            login = datetime.fromtimestamp(info["last_login_time"], store.SHANGHAI).strftime("%H:%M")
+            lines.append(f"【{i:02}】{nickname or info['user_name']}\n{info['arena_rank']}({info['arena_group']}场) / "
+                         f"{info['grand_arena_rank']}({info['grand_arena_group']}场)\n上升: {rises[0]}次 / {rises[1]}次\n最近上号{login}")
+    await picture(bot, event, "\n\n".join(lines))
 
 
-# ========================================Bind========================================
-
-
-@on_regex(r"^竞技场绑定 ?(\d+) ?(\S+)?$").handle()
-async def _(
-    bot: Bot, event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()
-):
-    global friend_list
-    pcrid = int(group[0])
-    if len(group[0]) != 13:
+@pattern(r"竞技场绑定 ?(\d+) ?(\S+)?").handle()
+async def bind(bot: BaseBot, event: ArenaGroup, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    raw, name = group
+    if not raw.isascii() or len(raw) != 13:
         await matcher.finish("位数不对，uid是13位的！")
-    else:
-        try:  # 是否指定昵称
-            if len(group[1]) <= 12:
-                nickname = group[1]
-            else:
-                await matcher.finish("昵称不能超过12个字，换个短一点的昵称吧~")
-        except TypeError:
-            nickname = ""
-    await queue.put(
-        (
-            4,
-            (
-                member_add_sub,
-                pcrid,
-                {
-                    "bot": bot,
-                    "event": event,
-                    "nickname": nickname,
-                    "uid": pcrid,
-                    "friend_list": friend_list,
-                },
-            ),
-        )
-    )
-
-
-@on_regex(pattern=r"^删除竞技场绑定 ?(\d+)?$").handle()
-async def _(event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    if group[0]:
-        pcrid_id = int(group[0])
-    else:
-        await matcher.finish("输入格式不对！“删除竞技场绑定+【序号】”（序号不可省略）")
-    async with lck:
-        if qid in bind_cache:
-            pcrid_num = len(bind_cache[qid]["pcrid"])
-            if pcrid_num == 1:
-                await matcher.finish("您只有一个绑定的uid，请使用“清空竞技场绑定”删除")
-            if 0 < pcrid_id <= pcrid_num:
-                pcrid_id -= 1
-                result = f'您已成功删除：【{pcrid_id + 1:02}】{bind_cache[qid]["pcrName"][pcrid_id]}（{bind_cache[qid]["pcrid"][pcrid_id]}）'
-                del bind_cache[qid]["pcrid"][pcrid_id]
-                del bind_cache[qid]["noticeType"][pcrid_id]
-                del bind_cache[qid]["pcrName"][pcrid_id]
-                save_binds()
-                await matcher.finish(result)
-            else:
-                await matcher.finish("输入的序号超出范围！")
-
-
-@on_fullmatch(msg="清空竞技场绑定").handle()
-async def _(event: GroupMessageEvent, matcher: Matcher):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    async with lck:
-        if qid in bind_cache:
-            reply = "删除成功！\n"
-            for pcrid_id in range(len(bind_cache[qid]["pcrid"])):
-                reply += f"""【{pcrid_id + 1:02}】{bind_cache[qid]["pcrName"][pcrid_id]}\n（{bind_cache[qid]["pcrid"][pcrid_id]}）\n"""
-            del bind_cache[qid]
-        else:
-            reply = "您还没有绑定竞技场！"
-            await matcher.finish(reply)
-        save_binds()
-    await matcher.finish(reply)
-
-
-# ========================================Setting========================================
-@on_regex(pattern=r"^竞技场修改昵称 ?(\d+)? ?(\S+)$").handle()
-async def _(event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    if qid not in bind_cache:
-        reply = "您还没有绑定竞技场！"
-        await matcher.finish(reply)
-    try:
-        pcrid_id = int(group[0])
-    except TypeError:
-        pcrid_id = None
-    if len(group[1]) <= 12:
-        name = group[1]
-    else:
+    if name and len(name) > 12:
         await matcher.finish("昵称不能超过12个字，换个短一点的昵称吧~")
-    pcrid_num = len(bind_cache[qid]["pcrid"])
-    if pcrid_id is None:
-        if pcrid_num == 1:
-            pcrid_id = 1
-        else:
-            await matcher.finish("您绑定了多个uid，更改昵称时需要加上序号。")
-    if pcrid_id == 0 or pcrid_id > pcrid_num:
-        await matcher.finish("序号超出范围，请检查您绑定的竞技场列表")
-    async with lck:
-        pcrid_id -= 1
-        bind_cache[qid]["pcrName"][pcrid_id] = name
-        save_binds()
-    await matcher.finish("更改成功！")
-
-
-@on_fullmatch(msg="在本群推送").handle()
-async def _(event: GroupMessageEvent, matcher: Matcher):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    gid = event.group_id
-    if qid in bind_cache:
-        async with lck:
-            bind_cache[qid]["gid"] = gid
-            bind_cache[qid]["private"] = False
-            bind_cache[qid]["notice_on"] = True
-            reply = "设置成功！已为您开启推送。"
-            save_binds()
-    else:
-        reply = "您还没有绑定竞技场！"
-    await matcher.finish(reply)
-
-
-@on_fullmatch(msg="换私聊推送").handle()
-async def _(bot: Bot, event: PrivateMessageEvent, matcher: Matcher):
-    global bind_cache, lck, friend_list, pri_user, admin
-    qid = str(event.user_id)
-    for i in bind_cache:
-        if bind_cache[i]["notice_on"] and bind_cache[i]["private"]:
-            pri_user += 1
-    if pri_user >= MAX_PRI:
-        await matcher.finish("私聊推送用户已达上限！")
-    if len(friend_list):
-        await renew_friend_list()
-    if qid not in friend_list:
-        return
-    async with lck:
-        bind_cache[qid]["private"] = True
-        bind_cache[qid]["notice_on"] = True
-        save_binds()
-    reply = "设置成功！已为您开启推送。已通知管理员！"
-    reply_adm = f"""{qid}开启了私聊jjc推送！"""
-    await bot.send_private_msg(user_id=admin, message=reply_adm)
-    await matcher.finish(reply)
-
-
-@on_regex(
-    pattern=r"^竞技场设置 ?(开启|关闭) ?(jjc|pjjc|排名上升|at|上线提醒) ?(\d+)?$"
-).handle()
-async def _(event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    turn_on = True if str(group[0]) == "开启" else False
-    change = group[1]
-    pcrid_id = int(group[2]) if group[2] else None
-
-    async with lck:
-        if qid in bind_cache:
-            pcrid_num = len(bind_cache[qid]["pcrid"])  # 这个qq号绑定的pcrid个数
-            if pcrid_id is None:  # 只绑定1个uid时，绑定的序号可以不填。
-                if pcrid_num == 1:
-                    pcrid_id = 1
-                else:
-                    reply = "您绑定了多个uid，更改设置时需要加上序号。"
-                    await matcher.finish(reply)
-            if 0 <= pcrid_id <= pcrid_num:  # 设置成功！
-                if pcrid_id == 0:
-                    for i in range(pcrid_num):
-                        await set_notice_type_do(change, i, qid, turn_on)
-                else:
-                    pcrid_id -= 1  # 从0开始计数，-1
-                    await set_notice_type_do(change, pcrid_id, qid, turn_on)
-                reply = "设置成功！"
-                save_binds()
-            else:
-                reply = "序号超出范围，请检查您绑定的竞技场列表"
-        else:
-            reply = "您还没有绑定jjc，绑定方式：\n[竞技场绑定 uid] uid为pcr(b服)个人简介内13位数字"
-    await matcher.finish(reply)
-
-
-async def set_notice_type_do(change, pcrid_id, qid, turn_on):
-    global bind_cache
-    tmp = int(bind_cache[qid]["noticeType"][pcrid_id])
-    atNotice, jjcNotice, pjjcNotice, riseNotice = await get_notice_type(tmp)
-    onlineNotice = True if tmp % 10 else False
-    if change == "jjc":
-        jjcNotice = turn_on
-    elif change == "pjjc":
-        pjjcNotice = turn_on
-    elif change == "排名上升":
-        riseNotice = turn_on
-    elif change == "at":
-        atNotice = turn_on
-    elif change == "上线提醒":
-        onlineNotice = turn_on
-    tmp = (
-        jjcNotice * 10000
-        + pjjcNotice * 1000
-        + riseNotice * 100
-        + atNotice * 10
-        + onlineNotice
-    )
-    bind_cache[qid]["noticeType"][pcrid_id] = tmp
-
-
-@on_regex(pattern=r"^竞技场设置 ?([01]{4}[0123]) ?(\d+)?$").handle()
-async def _(event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()):
-    global bind_cache, lck
-    qid = str(event.user_id)
-    change = group[0]  # change: str
-    pcrid_id = int(group[1]) if group[1] else None
-    async with lck:
-        if qid in bind_cache:
-            pcrid_num = len(bind_cache[qid]["pcrid"])  # 这个qq号绑定的pcrid个数
-            if pcrid_id is None:  # 只绑定1个uid时，绑定的序号可以不填。
-                if pcrid_num == 1:
-                    pcrid_id = 1
-                else:
-                    reply = "您绑定了多个uid，更改设置时需要加上序号。"
-                    await matcher.finish(reply)
-            if 0 <= pcrid_id <= pcrid_num:  # 设置成功！
-                change_quick_set = int(change)
-                if pcrid_id == 0:
-                    for i in range(pcrid_num):
-                        bind_cache[qid]["noticeType"][i] = change_quick_set
-                else:
-                    pcrid_id -= 1  # 从0开始计数，-1
-                    bind_cache[qid]["noticeType"][pcrid_id] = change_quick_set
-                reply = "设置成功！"
-                save_binds()
-            else:
-                reply = "序号超出范围，请检查您绑定的竞技场列表"
-        else:
-            reply = "您还没有绑定jjc，绑定方式：\n[竞技场绑定 uid] uid为pcr(b服)个人简介内13位数字"
-    await matcher.finish(reply)
-
-
-@on_regex(pattern=r"^(开启|关闭)竞技场推送$").handle()
-async def _(
-    bot: Bot, event: GroupMessageEvent, matcher: Matcher, group: tuple = RegexGroup()
-):
-    global bind_cache, lck, friend_list, pri_user, admin
-    qid = str(event.user_id)
-    turn_on = True if group[0] == "开启" else False
-    async with lck:
-        if qid in bind_cache:
-            if bind_cache[qid]["notice_on"] == turn_on:
-                await matcher.finish(
-                    f"您的竞技场推送，已经是{group[0]}状态，不要重复{group[0]}！"
-                )
-            else:
-                if turn_on:
-                    if len(friend_list):
-                        await renew_friend_list()
-                    if bind_cache[qid]["private"]:
-                        if qid not in friend_list:
-                            await matcher.finish(
-                                "开启私聊推送需要先加好友！你也可以发送“在本群推送”，改为群聊推送。"
-                            )
-                        else:
-                            for i in bind_cache:
-                                if (
-                                    bind_cache[i]["notice_on"]
-                                    and bind_cache[i]["private"]
-                                ):
-                                    pri_user += 1
-                            if pri_user >= MAX_PRI:
-                                await matcher.finish("私聊推送用户已达上限！")
-                            reply_adm = f"""{qid}开启了私聊jjc推送！"""
-                            await bot.send_private_msg(user_id=admin, message=reply_adm)
-                            await matcher.finish("已通知管理员")
-                bind_cache[qid]["notice_on"] = turn_on
-        else:
-            await matcher.finish("您还没有绑定竞技场！")
-        save_binds()
-    await matcher.finish(f"竞技场推送{group[0]}成功！")
-
-
-# ========================================Admin========================================
-
-
-@on_fullmatch(msg="pcrjjc负载查询", permission=SUPERUSER).handle()
-async def _(matcher: Matcher):
-    global bind_cache, today_notice, yesterday_notice
-    qid_notice_on_private = 0
-    qid_notice_on_group = 0
-    pcrid_num_private = 0
-    pcrid_num_group = 0
-    for qid in bind_cache:
-        if bind_cache[qid]["notice_on"]:
-            if bind_cache[qid]["private"]:
-                qid_notice_on_private += 1
-                pcrid_num_private += len(bind_cache[qid]["pcrid"])
-            else:
-                qid_notice_on_group += 1
-                pcrid_num_group += len(bind_cache[qid]["pcrid"])
-    msg = f"""pcrjjc负载：\n群聊用户数量：{qid_notice_on_group} 群聊绑定的uid：{pcrid_num_group}个\n私聊用户数量：{qid_notice_on_private} 私聊绑定的uid：{pcrid_num_private}个\n昨天推送次数：{yesterday_notice} 今天推送次数：{today_notice}"""
-    pic = image_draw(msg)
-    await matcher.finish(MessageSegment.image(pic))
-
-
-@on_fullmatch(msg="pcrjjc关闭私聊推送", permission=SUPERUSER).handle()
-async def _(matcher: Matcher):
-    global bind_cache, lck
-    async with lck:
-        for qid in bind_cache:
-            if bind_cache[qid]["private"] and bind_cache[qid]["notice_on"]:
-                bind_cache[qid]["notice_on"] = False
-        save_binds()
-    await matcher.finish("所有设置为私聊推送的用户的推送已关闭！")
-
-
-@on_regex(pattern=r"^pcrjjc删除绑定 ?(\d{6,10})", permission=SUPERUSER).handle()
-async def _(matcher: Matcher, group: tuple = RegexGroup()):
-    global bind_cache, lck
-    qid = str(group[0])
-    if qid in bind_cache:
-        async with lck:
-            del bind_cache[qid]
-            save_binds()
-        reply = "删除成功！"
-    else:
-        reply = "绑定列表中找不到这个qq号！"
-    await matcher.finish(reply)
-
-
-@on_fullmatch(msg="pcrjjc关闭排名上升", permission=SUPERUSER).handle()
-async def _(matcher: Matcher):
-    global bind_cache, lck
-    async with lck:
-        for qid in bind_cache:
-            for index, tmp in enumerate(bind_cache[qid]["noticeType"]):
-                jjcNotice = True if tmp // 10000 else False
-                pjjcNotice = True if (tmp % 10000) // 1000 else False
-                riseNotice = 0
-                atNotice = True if (tmp % 100) // 10 else False
-                onlineNotice = tmp % 10
-                tmp = (
-                    jjcNotice * 10000
-                    + pjjcNotice * 1000
-                    + riseNotice * 100
-                    + atNotice * 10
-                    + onlineNotice
-                )
-                bind_cache[qid]["noticeType"][index] = tmp
-        save_binds()
-    await matcher.finish("所有上升提醒推送已关闭！")
-
-
-# ========================================Function========================================
-def save_binds():
-    with open(config, "w") as fp:
-        dump(root, fp, indent=4)
-
-
-def delete_arena(uid):
-    """
-    订阅删除方法
-    """
     try:
-        bind_cache.pop(uid)
-        save_binds()
-    except KeyError:
-        logger.info("该用户可能已经不在订阅中")
+        info = await query.service.lookup(int(raw), 4)
+    except query.QueryError as exc:
+        await matcher.finish(str(exc))
+    await execute(matcher, store.add(subjects.user, subjects.group, int(raw), name or info["user_name"], limit=config.max_pcrid))
 
 
-async def renew_pcrid_list():
-    global bind_cache, pcrid_list, pcrid_subscribers, pcrid_query_intervals
-    global lck, lck_friend_list, friend_list
-    next_pcrid_list = []
-    next_subscribers: dict[int, list[tuple[str, int]]] = {}
-    next_intervals: dict[int, float] = {}
-    async with lck_friend_list:
-        copy_friendList = friend_list
-    if len(copy_friendList) == 0:
-        await renew_friend_list()
-        async with lck_friend_list:
-            copy_friendList = friend_list
-    async with lck:
-        for qid in bind_cache:
-            if not bind_cache[qid]["notice_on"]:
-                continue
-            else:
-                if qid not in copy_friendList and bind_cache[qid]["private"]:
-                    bind_cache[qid]["notice_on"] = False
-                    continue
-                for index, pcrid in enumerate(bind_cache[qid]["pcrid"]):
-                    notice_type = bind_cache[qid]["noticeType"][index]
-                    interval = get_auto_query_interval(notice_type)
-                    if interval is None:
-                        continue
-
-                    pcrid_int = int(pcrid)
-                    next_pcrid_list.append(pcrid_int)
-                    next_subscribers.setdefault(pcrid_int, []).append((qid, index))
-                    old_interval = next_intervals.get(pcrid_int)
-                    next_intervals[pcrid_int] = (
-                        interval if old_interval is None else min(old_interval, interval)
-                    )
-    pcrid_list = list(dict.fromkeys(next_pcrid_list))
-    pcrid_subscribers = next_subscribers
-    pcrid_query_intervals = next_intervals
-
-
-async def query_schedule(data):
-    global cache, timeStamp
-    timeStamp = int(time.time())
-    try:
-        info = data["res"]["user_info"]
-    except KeyError:
-        return
-    pcrid = data["uid"]
-    # logger.info(f'渠query for {pcrid}') #debug
-    res = [
-        int(info["arena_rank"]),
-        int(info["grand_arena_rank"]),
-        int(info["last_login_time"]),
-        0,
-        0,
-    ]
-    if pcrid not in cache:
-        cache[pcrid] = res
+@exact("竞技场订阅状态").handle()
+async def status(bot: BaseBot, event: ArenaMessage, matcher: Matcher, subjects=Depends(identify)):
+    setting = await store.view(subjects.user)
+    if setting is None:
+        await matcher.finish(store.NO_BINDING)
+    mode = "私聊推送" if setting.private else "群聊推送"
+    lines = [f"{sender_name(event)}的竞技场订阅列表", f"推送方式：{mode}", "推送已开启" if setting.enabled else "推送未开启"]
+    if setting.private:
+        lines.append("私聊渠道：" + (f"官方 Bot {setting.private_app}" if setting.private_app else "OneBot 好友"))
+        if setting.enabled and (reason := await notifications.private_status(subjects.user)):
+            lines.append(reason)
     else:
-        last = deepcopy(cache[pcrid])
-        cache[pcrid][0] = res[0]
-        cache[pcrid][1] = res[1]
-        cache[pcrid][2] = res[2]
-        if res[0] != last[0]:
-            if res[0] < last[0]:
-                cache[pcrid][3] += 1  # 今日jjc排名上升次数+1
-            await send_notice(res[0], last[0], pcrid, 1)
-        if res[1] != last[1]:
-            if res[1] < last[1]:
-                cache[pcrid][4] += 1  # 今日pjjc排名上升次数+1
-            await send_notice(res[1], last[1], pcrid, 2)
-        if res[2] != last[2]:
-            await send_notice(res[2], last[2], pcrid, 3)
+        lines.append("目标群：" + ("本群" if setting.group_uuid == subjects.group else str(setting.group_uuid)))
+    if setting.choices:
+        for choice in setting.choices:
+            target = f"私聊 {choice.get('private_app') or 'OneBot'}" if choice["private"] else f"群 {choice['group_uuid']}"
+            lines.append(f"合并前设置：{target} · {'开启' if choice['enabled'] else '关闭'}")
+        lines.append("请选择“在本群推送”或在目标 Bot 好友私聊选择“换私聊推送”。")
+    for i, entry in enumerate(setting.entries, 1):
+        bits = f"{entry.notice:05d}"
+        options = [name for name, flag in zip(("jjc", "pjjc", "排名上升", "开启at"), bits) if flag == "1"]
+        if entry.notice % 10:
+            options.append(f"上线提醒LV{entry.notice % 10}")
+        lines.append(f"【{i:02}】{entry.name}（{entry.uid}）\n推送内容：{'、'.join(options) or '无'}")
+        if entry.choices:
+            others = "、".join(f"{v['name']} {v['notice']:05d}" for v in entry.choices)
+            lines.append(f"另有设置：{others}。可修改昵称或用“竞技场设置 五位选项 序号”确认。")
+    await picture(bot, event, "\n".join(lines))
 
 
-async def jjc_query(data):
-    global bind_cache, cache, lck
-    bot = data["bot"]
-    ev = data["event"]
-    i = data["index"]
-    pcrid = data["uid"]
-    manual_query_list_name = data["list"]
+@pattern(r"(?:击剑|竞技场)记录 ?(\d+)?").handle()
+async def records(bot: BaseBot, event: ArenaMessage, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    settings = await store.view(subjects.user)
+    if not settings or not settings.entries:
+        await matcher.finish(store.NO_BINDING)
     try:
-        res = data["res"]["user_info"]
-        query_list = query_cache[ev.user_id]
-        last_login_hour = (int(res["last_login_time"]) % 86400 // 3600 + 8) % 24
-        last_login_min = int(res["last_login_time"]) % 3600 // 60
-        last_login_min = "%02d" % last_login_min  # 分钟补零，变成2位
-        if manual_query_list_name[i]:
-            res["user_name"] = manual_query_list_name[i]
-        extra = ""
-        if pcrid in cache:
-            extra = f"""上升: {cache[pcrid][3]}次 / {cache[pcrid][4]}次\n"""
-        i = (
-            i if data.get("only") is None else data.get("only")
-        )  # 如果是查询单个，修改其序号
-        query = f'【{i + 1:02}】{res["user_name"]}\n{res["arena_rank"]}({res["arena_group"]}场) / {res["grand_arena_rank"]}({res["grand_arena_group"]}场)\n{extra}最近上号{last_login_hour}：{last_login_min}\n\n'
-        async with lck:
-            query_list.append(query)
-            if len(query_list) == len(manual_query_list_name):
-                query_list.sort()
-                pic = image_draw("".join(query_list))
-                for sid in get_bots():
-                    try:
-                        await bot.send_group_msg(
-                            self_id=sid,
-                            group_id=int(ev.group_id),
-                            message=MessageSegment.image(pic),
-                        )
-                        break
-                    except Exception as e:
-                        logger.debug(e)
-    except KeyError:
-        await bot.send_group_msg(
-            group_id=int(ev.group_id), message="找不到这个uid，大概率是你输错了！"
-        )
+        items = store.selected(settings.entries, int(group[0])) if group[0] is not None else settings.entries
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    names = {item.uid: item.name for item in items}
+    rows = await store.history(list(names), limit=config.max_history)
+    lines = [f"【{sender_name(event)}的击剑记录】"]
+    if len(items) == 1:
+        lines.append(f"{items[0].name}（{items[0].uid}）")
+    for change in rows:
+        stamp = datetime.fromtimestamp(change.observed_at, store.SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+        label = "jjc" if change.kind == 1 else "pjjc"
+        delta = change.old-change.new
+        lines.append(f"{stamp} {names[change.uid]} {label}：{change.old}->{change.new} [{'▲' if delta>0 else '▽'}{abs(delta)}]")
+    if not rows:
+        lines.append("没有击剑记录！")
+    await picture(bot, event, "\n".join(lines))
 
 
-async def member_add_sub(data):
-    global bind_cache, lck, friend_list, MAX_PCRID
-    bot = data["bot"]
-    ev = data["event"]
-    nickname = data["nickname"]
-    pcrid = data["uid"]
-    friend_list = data["friend_list"]
-    try:
-        res = data["res"]["user_info"]
-        qid = str(ev.user_id)
-        gid = ev.group_id
-        async with lck:
-            if qid in bind_cache:
-                bind_num = len(bind_cache[qid]["pcrid"])
-                if bind_num >= MAX_PCRID:
-                    reply = "您订阅了太多账号啦！"
-                elif pcrid in bind_cache[qid]["pcrid"]:
-                    reply = "这个uid您已经订阅过了，不要重复订阅！"
-                else:
-                    bind_cache[qid]["pcrid"].append(pcrid)
-                    bind_cache[qid]["pcrName"].append(
-                        nickname if nickname else res["user_name"]
-                    )
-                    bind_cache[qid]["noticeType"].append(11010)
-                    reply = "添加成功！"
-            else:
-                bind_cache[qid] = {
-                    "pcrid": [pcrid],
-                    "noticeType": [11010],
-                    "pcrName": [nickname if nickname else res["user_name"]],
-                    "gid": gid,
-                    "bot_id": 0,
-                    "private": False,
-                    "notice_on": False,
-                }
-                reply = "添加成功！"
-                if gid == 0:
-                    bind_cache[qid]["private"] = True
-                    if len(friend_list):
-                        await renew_friend_list()
-                    if qid in friend_list:
-                        pri_user = 0
-                        for i in bind_cache:
-                            if bind_cache[i]["notice_on"] and bind_cache[i]["private"]:
-                                pri_user += 1
-                        if pri_user >= MAX_PRI:
-                            reply += "私聊推送用户已达上限！无法开启私聊推送。你可以发送“在本群推送”，改为群聊推送。"
-                        else:
-                            bind_cache[qid]["notice_on"] = True
-                            reply_adm = f"""{qid}添加了私聊pcrjjc推送"""
-                            await bot.send_private_msg(user_id=admin, message=reply_adm)
-                            reply += "已为您开启推送。由于是私聊推送，已通知管理员！"
-                    else:
-                        reply += "开启私聊推送需要先加好友！你也可以发送“在本群推送”，改为群聊推送。"
-                else:
-                    bind_cache[qid]["notice_on"] = True
-                    reply += "已为您开启群聊推送！"
-            save_binds()
-    except KeyError:
-        reply = "找不到这个uid，大概率是你输错了！"
-    for sid in get_bots():
-        try:
-            await bot.send_group_msg(
-                self_id=sid, group_id=int(ev.group_id), message=reply
-            )
-            break
-        except Exception as e:
-            logger.debug(e)
+@pattern(r"删除竞技场绑定 ?(\d+)?").handle()
+async def delete_one(event: ArenaGroup, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    if not group[0]:
+        await matcher.finish("输入格式不对！“删除竞技场绑定+【序号】”（序号不可省略）")
+    await execute(matcher, store.remove(subjects.user, int(group[0])))
 
 
-async def send_notice(
-    new: int, old: int, pcrid: int, notice_type: int
-):  # noticeType：1:jjc排名变动   2:pjjc排名变动  3:登录时间刷新
-    global bind_cache, timeStamp, jjc_log, today_notice, NOTICE_CD_MIN
-    if not get_bots():
-        return
-    bot = get_bot()
-    change: str = ""
-    if notice_type == 3:
-        change = f"""上线了！[{time.strftime("%H:%M", time.localtime(new))}]"""
-    else:
-        jjc_log_new = (timeStamp, notice_type, new, old)
-        if pcrid in jjc_log:
-            if len(jjc_log[pcrid]) >= 20:
-                del jjc_log[pcrid][0]
-            jjc_log[pcrid].append(jjc_log_new)
-        else:
-            jjc_log_new_tmp = [jjc_log_new]
-            jjc_log[pcrid] = jjc_log_new_tmp
-        if notice_type == 1:
-            change = "\njjc: "
-        elif notice_type == 2:
-            change = "\npjjc: "
-        if new < old:
-            change += f"""{old}->{new} [▲{old - new}]"""
-        else:
-            change += f"""{old}->{new} [▽{new - old}]"""
-    # -----------------------------------------------------------------
-    for qid, i in list(pcrid_subscribers.get(pcrid, ())):
-        if qid not in bind_cache or not bind_cache[qid]["notice_on"]:
-            continue
-        if i >= len(bind_cache[qid]["pcrid"]) or bind_cache[qid]["pcrid"][i] != pcrid:
-            continue
-
-        tmp = bind_cache[qid]["noticeType"][i]
-        name = bind_cache[qid]["pcrName"][i]
-        atNotice, jjcNotice, pjjcNotice, riseNotice = await get_notice_type(tmp)
-        onlineNotice = False
-        if (OnlineType := tmp % 10) and notice_type == 3:
-            if (new - old) < (60 if OnlineType == 3 else 60 * NOTICE_CD_MIN):
-                cache[pcrid][2] = old  # 间隔太短，不更新缓存
-            elif OnlineType != 1 or (
-                # (new % 86400 // 3600 + 8) % 24 == 14 and new % 3600 // 60 >= 30 # 14:30~14:59
-                (new % 86400 // 3600 + 8) % 24 == 14  # 14:00~14:59
-            ):  # 类型1，只在特定时间播报
-                onlineNotice = True
-        if (
-            ((notice_type == 1 and jjcNotice) or (notice_type == 2 and pjjcNotice))
-            and (riseNotice or (new > old))
-        ) or (notice_type == 3 and onlineNotice):
-            logger.info("sendNotice   sendNotice    sendNotice")
-            msg = Message()
-            msg.append(name + change)
-            today_notice += 1
-            if bind_cache[qid]["private"]:
-                for sid in get_bots():
-                    try:
-                        await bot.send_private_msg(
-                            self_id=sid, user_id=int(qid), message=msg
-                        )
-                        return
-                    except Exception:
-                        pass
-                bind_cache[qid]["notice_on"] = False
-            else:
-                if atNotice:
-                    msg.append(MessageSegment.at(qid))
-                for sid in get_bots():
-                    try:
-                        await bot.send_group_msg(
-                            self_id=sid,
-                            group_id=int(bind_cache[qid]["gid"]),
-                            message=msg,
-                        )
-                        break
-                    except Exception as e:
-                        logger.debug(e)
+@exact("清空竞技场绑定").handle()
+async def clear(event: ArenaGroup, matcher: Matcher, subjects=Depends(identify)):
+    await execute(matcher, store.remove(subjects.user))
 
 
-# ========================================Auto========================================
+@pattern(r"竞技场修改昵称 ?(\d+)? ?(\S+)").handle()
+async def rename(event: ArenaGroup, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    index, name = group
+    if len(name) > 12:
+        await matcher.finish("昵称不能超过12个字，换个短一点的昵称吧~")
+    await execute(matcher, store.rename(subjects.user, int(index) if index else None, name), "更改成功！")
 
 
-@driver.on_bot_connect
-async def _():
-    scheduler.add_job(
-        renew_friend_list,
-        "interval",
-        hours=5,
-        id="pcrjjc_renew_friend_list",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-    )
-    scheduler.add_job(
-        on_arena_schedule,
-        "interval",
-        seconds=REFRESH_SECOND,
-        id="pcrjjc_arena_schedule",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-    )
-    scheduler.add_job(
-        clear_ranking_rise_time,
-        "cron",
-        hour="5",
-        id="pcrjjc_clear_ranking_rise_time",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-    )
+@exact("在本群推送").handle()
+async def in_this_group(event: ArenaGroup, matcher: Matcher, subjects=Depends(identify)):
+    await execute(matcher, store.move_group(subjects.user, subjects.group), "设置成功！已为您开启推送。")
 
 
 async def renew_friend_list():
-    global friend_list, lck_friend_list
-    bots = get_bots()
-    if not bots:
-        return
-    bot = get_bot()
-    old_friendList = friend_list
-    for sid in bots:
-        flist = await bot.get_friend_list(self_id=int(sid))
-        async with lck_friend_list:
-            friend_list = []
-            for i in flist:
-                friend_list.append(str(i["user_id"]))
-            old_friendList = list(set(old_friendList))
-            friend_list = list(set(friend_list))
+    friends = set()
+    for bot in connected_onebots():
+        friends.update(str(friend["user_id"]) for friend in await bot.get_friend_list())
+    return friends
 
 
-async def on_arena_schedule():
-    if not get_bots():
-        return
-    await renew_pcrid_list()
+@exact("换私聊推送").handle()
+async def private_delivery(bot: BaseBot, event: PrivateMessageEvent | C2CMessageCreateEvent, matcher: Matcher, subjects=Depends(identify)):
+    app = bot.self_id if isinstance(event, C2CMessageCreateEvent) else None
+    friend = app is not None or str(event.user_id) in {str(f["user_id"]) for f in await bot.get_friend_list()}
+    try:
+        await store.set_private(subjects.user, friend=friend, limit=config.max_pri, app=app)
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    if isinstance(bot, Bot) and config.onebot_admin:
+        await bot.send_private_msg(user_id=config.onebot_admin, message=f"{event.user_id}开启了私聊jjc推送！")
+    await matcher.finish("设置成功！已为您开启推送。")
+
+
+@pattern(r"竞技场设置 ?(开启|关闭) ?(jjc|pjjc|排名上升|at|上线提醒) ?(\d+)?").handle()
+async def set_one(event: ArenaGroup, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    toggle, option, index = group
+    await execute(matcher, store.set_options(subjects.user, int(index) if index else None,
+                                            option=option, enabled=toggle=="开启"), "设置成功！")
+
+
+@pattern(r"竞技场设置 ?([01]{4}[0123]) ?(\d+)?").handle()
+async def set_all(event: ArenaGroup, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    bits, index = group
+    await execute(matcher, store.set_options(subjects.user, int(index) if index else None, notice=int(bits)), "设置成功！")
+
+
+@pattern(r"(开启|关闭)竞技场推送").handle()
+async def toggle(bot: BaseBot, event: ArenaGroup, matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    enabled = group[0] == "开启"
+    friend = False
+    if enabled and (settings := await store.view(subjects.user)) and settings.private:
+        if settings.private_app or isinstance(bot, QQBot):
+            await matcher.finish("请在要接收提醒的 Bot 好友私聊发送 /换私聊推送。")
+        friend = str(event.user_id) in await renew_friend_list()
+    try:
+        private = await store.toggle(subjects.user, enabled, friend=friend, limit=config.max_pri)
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    if enabled and private and config.onebot_admin:
+        await bot.send_private_msg(user_id=config.onebot_admin, message=f"{event.user_id}开启了私聊jjc推送！")
+    await matcher.finish(f"竞技场推送{group[0]}成功！")
+
+
+load_status_cmd = on_fullmatch(command_names("pcrjjc负载查询"), permission=BOT_ADMIN)
+register_feature(load_status_cmd, "arena", stateless=True)
+
+
+@load_status_cmd.handle()
+async def load_status(bot: BaseBot, event: ArenaMessage):
+    async with identity.get_session() as db:
+        totals = (await db.execute(select(Subscriber.private, func.count(func.distinct(Subscriber.user_uuid)), func.count(Entry.id))
+                       .outerjoin(Entry, Entry.owner == Subscriber.user_uuid).where(Subscriber.enabled.is_(True))
+                       .group_by(Subscriber.private))).all()
+        local = datetime.now(store.SHANGHAI)
+        start = local.replace(hour=5, minute=0, second=0, microsecond=0)
+        if start > local:
+            start -= timedelta(days=1)
+        d, attempt = delivery.Delivery, delivery.DeliveryAttempt
+        today = attempt.attempted_at >= int(start.timestamp())
+        counts = dict((await db.execute(select(today, func.count()).join(d, d.id == attempt.delivery_id)
+                      .where(d.source == notifications.SOURCE, attempt.state == "sent",
+                             attempt.attempted_at >= int((start - timedelta(days=1)).timestamp()))
+                      .group_by(today))).all())
+        yesterday_notice, today_notice = counts.get(False, 0), counts.get(True, 0)
+    lines = [f"{'私聊' if private else '群聊'}用户数量：{users} 绑定的uid：{uids}个" for private, users, uids in totals]
+    await picture(bot, event, "\n".join(["pcrjjc负载：", *lines, f"昨天推送次数：{yesterday_notice} 今天推送次数：{today_notice}"]))
+
+
+_bulk_commands = {
+    "pcrjjc关闭私聊推送": "private",
+    "pcrjjc关闭排名上升": "rises",
+}
+
+
+@dataclass(frozen=True)
+class BulkConfirmation:
+    code: str
+    expires: float
+    preview: store.BulkPreview
+
+
+_bulk_confirmations: dict[tuple[str, str, str, str], BulkConfirmation] = {}
+bulk_cmd = on_regex(
+    command_pattern(r"(pcrjjc关闭(?:私聊推送|排名上升))(?:\s+确认\s+([A-Za-z0-9_-]+))?"),
+    permission=PRIVATE_BOT_ADMIN,
+)
+register_feature(bulk_cmd, "arena", stateless=True)
+
+
+@bulk_cmd.handle()
+async def arena_bulk_settings(bot: BaseBot, event: Event, matcher: Matcher, group: tuple = RegexGroup()):
+    command, code = group
+    action = _bulk_commands[command]
     now = time.monotonic()
-    sync_auto_query_schedule(now)
-    available_slots = get_auto_query_queue_target() - queue.qsize()
-    if available_slots <= 0:
+    expired = [key for key, pending in _bulk_confirmations.items() if pending.expires <= now]
+    for key in expired:
+        del _bulk_confirmations[key]
+    actor = (bot.adapter.get_name(), bot.self_id, event.get_user_id(), command)
+
+    if code:
+        pending = _bulk_confirmations.get(actor)
+        if pending is None or pending.code != code:
+            await matcher.finish("确认码无效或已过期，请重新预览。")
+        del _bulk_confirmations[actor]
+        try:
+            applied = await store.bulk_settings(action, expected=pending.preview)
+        except ValueError as exc:
+            await matcher.finish(str(exc))
+        await matcher.finish(f"已应用 {applied.subscribers} 位订阅人、{applied.entries} 条订阅。")
+
+    preview = await store.bulk_settings(action)
+    if not preview.subscribers:
+        await matcher.finish("当前没有符合条件的竞技场订阅。")
+    code = token_urlsafe(8)
+    _bulk_confirmations[actor] = BulkConfirmation(code, time.monotonic() + 120, preview)
+    await matcher.finish(
+        f"此操作作用于全实例，影响 {preview.subscribers} 位订阅人、{preview.entries} 条订阅。"
+        f"\n请在两分钟内发送 {command} 确认 {code}"
+    )
+
+
+async def local_group_admin(event: ArenaGroup):
+    role = event.author.member_role if isinstance(event, GroupMessageCreateEvent) else event.sender.role
+    return role in {"admin", "owner"}
+
+
+group_settings = arena(on_regex(
+    command_pattern(r"竞技场群设置(?:\s+(关闭|恢复)排名上升)?"),
+    permission=Permission(local_group_admin),
+))
+
+
+@group_settings.handle()
+async def arena_group_settings(matcher: Matcher, group: tuple = RegexGroup(), subjects=Depends(identify)):
+    action = group[0]
+    if action is None:
+        muted = await store.group_rises_muted(subjects.group)
+        await matcher.finish(f"本群排名上升提醒{'已关闭' if muted else '按成员订阅设置投递'}。")
+    muted = await store.group_rises_muted(subjects.group, muted=action == "关闭")
+    await matcher.finish(f"本群排名上升提醒已{'关闭' if muted else '恢复'}。")
+
+
+delete_subscriptions = on_regex(
+    command_pattern(rf"pcrjjc删除绑定\s*([0-9]{{6,19}}|[a-fA-F0-9-]{{36}}){CONFIRMATION_SUFFIX}"),
+    permission=PRIVATE_BOT_ADMIN,
+)
+register_feature(delete_subscriptions, "arena", stateless=True)
+
+
+@delete_subscriptions.handle()
+async def delete_legacy(bot: BaseBot, event: Event, matcher: Matcher, group: tuple = RegexGroup()):
+    target, code = group
+    command = f"pcrjjc删除绑定 {target}"
+    try:
+        expected = consume_confirmation(bot, event, command, code) if code else None
+        result = await store.remove_by_admin(target, expected=expected)
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    if code:
+        await matcher.finish(f"删除成功！已删除 {result.entries} 条竞技场订阅。")
+    await matcher.finish(preview_confirmation(
+        bot, event, command, result, f"将删除用户 {result.owner} 的 {result.entries} 条竞技场订阅。",
+    ))
+
+
+def member_left(event: GroupDecreaseNoticeEvent) -> bool:
+    return (event.sub_type in {"leave", "kick"} and event.user_id != event.self_id
+            and not is_official_number(event.user_id))
+
+
+async def _remove_onebot_departure(bot, event):
+    subjects = await identity.subjects_for_event(bot, event)
+    return await store.remove(subjects.user, only_group=subjects.group)
+
+
+@on_notice(rule=member_left).handle()
+async def leave_notice(bot: Bot, event: GroupDecreaseNoticeEvent, matcher: Matcher):
+    if await _remove_onebot_departure(bot, event):
+        await matcher.finish(f"{event.user_id}退群了，已自动删除其绑定在本群的竞技场订阅推送")
+
+
+@event_preprocessor
+async def observe_onebot_leave(bot: Bot, event: GroupDecreaseNoticeEvent):
+    if not member_left(event) or not await binding_only_event(bot, event):
         return
-
-    put_tasks = []
-    while available_slots > 0 and pcrid_schedule_heap:
-        due_at, seq, uid = heappop(pcrid_schedule_heap)
-        if pcrid_schedule_entries.get(uid) != (due_at, seq):
-            continue
-        if due_at > now:
-            heappush(pcrid_schedule_heap, (due_at, seq, uid))
-            break
-
-        del pcrid_schedule_entries[uid]
-        if uid not in pcrid_query_intervals or uid in scheduled_pcrids_pending:
-            continue
-
-        scheduled_pcrids_pending.add(uid)
-        put_tasks.append(
-            queue.put(
-                (
-                    10,
-                    (
-                        query_schedule,
-                        uid,
-                        {
-                            "uid": uid,
-                            "_auto_query_done": complete_auto_query,
-                        },
-                    ),
-                )
-            )
-        )
-        available_slots -= 1
-    if put_tasks:
-        await gather(*put_tasks)
+    route = await proof.group_for_event(bot, event)
+    if route and route.legacy_bot and route.legacy_bot != bot.self_id:
+        return
+    try:
+        check_push_protocol("arena", "qq")
+    except PushDisabled:
+        return
+    await _remove_onebot_departure(bot, event)
 
 
+@event_preprocessor
+async def official_leave(bot: QQBot, event: GroupMemberRemoveEvent):
+    who = proof.OfficialIdentity(bot.self_id, event.member_openid, event.group_openid)
+    if not proof.store_ready() or not await proof.group_for(who):
+        return
+    try:
+        check_push_protocol("arena", "qq")
+    except PushDisabled:
+        return
+    async with identity.get_session() as db, db.begin():
+        room = await identity.verified_group(db, who=who)
+        owner = await identity.verified_user(db, who=who)
+    await store.remove(owner, only_group=room)
+
+
+@driver.on_startup
+async def start_arena():
+    rejected = await store.import_legacy(query.path / "binds.json")
+    if rejected:
+        logger.warning(f"竞技场旧订阅未导入，原配置留存 accounts={rejected}")
+    await query.service.start()
+
+
+@driver.on_shutdown
+async def stop_arena():
+    await query.service.stop()
+
+
+@scheduler.scheduled_job("interval", seconds=config.refresh_second, id="pcrjjc_arena_schedule", coalesce=True)
+async def on_arena_schedule():
+    if query.service.running and (query.service.accounts or await jobs.availability() == "ready"):
+        await jobs.schedule(config.refresh_second, config.notice_cd_min, max(1, len(query.service.accounts)))
+
+
+@scheduler.scheduled_job("interval", seconds=config.refresh_second, id="pcrjjc_deliver_notifications", coalesce=True)
+async def deliver_arena_notifications():
+    await notifications.deliver_pending()
+
+
+@scheduler.scheduled_job("cron", hour=5, timezone=store.SHANGHAI, id="pcrjjc_clear_ranking_rise_time", coalesce=True)
 async def clear_ranking_rise_time():
-    global cache, today_notice, yesterday_notice
-    yesterday_notice = today_notice
-    today_notice = 0
-    for pcrid in list(cache.keys()):
-        if pcrid in pcrid_list:
-            cache[pcrid][3] = 0
-            cache[pcrid][4] = 0
-        else:
-            del cache[pcrid]
-    async with lck:  # 上线提醒LV3改成2
-        for qid in bind_cache:
-            for i in range(len(bind_cache[qid]["noticeType"])):
-                if bind_cache[qid]["noticeType"][i] % 10 == 3:
-                    bind_cache[qid]["noticeType"][i] -= 1
-        save_binds()
-
-
-@on_notice(
-    rule=lambda event: event.notice_type == "friend_add"
-).handle()  # 新增好友时，不全部刷新好友列表
-async def friend_add(event: FriendAddNoticeEvent):
-    global friend_list
-    new_friend = str(event.user_id)
-    async with lck_friend_list:
-        friend_list.append(new_friend)
-
-
-@on_notice(
-    rule=lambda event: event.notice_type == "group_decrease"
-    and event.sub_type == "leave"
-).handle()
-async def leave_notice(event: GroupDecreaseNoticeEvent, matcher: Matcher):
-    global lck, bind_cache
-    uid = str(event.user_id)
-    gid = str(event.group_id)
-    async with lck:
-        binds = deepcopy(bind_cache)
-        info = binds[uid]
-        if uid in bind_cache and info["gid"] == gid:
-            delete_arena(uid)
-            await matcher.finish(f"{uid}退群了，已自动删除其绑定在本群的竞技场订阅推送")
+    await store.reset_options()

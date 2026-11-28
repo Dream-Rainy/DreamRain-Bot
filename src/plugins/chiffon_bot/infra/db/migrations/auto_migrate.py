@@ -4,6 +4,7 @@
 """
 
 from tortoise import Tortoise
+from tortoise.transactions import in_transaction
 from nonebot import logger
 from typing import List, Tuple, Callable
 
@@ -14,6 +15,7 @@ from .version_manager import (
     create_version_table,
     get_db_type,
     check_column_exists,
+    check_table_exists,
 )
 
 
@@ -69,6 +71,63 @@ async def migrate_v3(conn):
         logger.info("  -> image_name 字段已存在，跳过")
 
 
+@register_migration(4, "增加 QQ 官方身份核验与群映射")
+async def migrate_v4(conn):
+    await Tortoise.generate_schemas(safe=True)
+
+
+@register_migration(5, "官方原生群与已核验的号码映射")
+async def migrate_v5(conn):
+    from arcade_helper.storage.tortoise.models import UserAccount
+    from src.qq_identity import BindingError, GroupBinding, OfficialIdentity, number, record_number_binding
+
+    await Tortoise.generate_schemas(safe=True)
+    await _ensure_group_presence_columns(conn)
+    old_groups = await check_table_exists(conn, "qq_group_bindings")
+    async with in_transaction() as db:
+        if old_groups:
+            rows = await db.execute_query_dict(
+                "SELECT legacy_group, app_id, group_openid, legacy_bot, legacy_member, delivery FROM qq_group_bindings"
+            )
+            for row in rows:
+                group, _ = await GroupBinding.get_or_create(legacy_group=row["legacy_group"], using_db=db,
+                                                           defaults={k: v for k, v in row.items() if k != "legacy_group"})
+                if (group.app_id, group.group_openid) != (row["app_id"], row["group_openid"]):
+                    raise BindingError(f"旧群映射冲突，需核验 {row['legacy_group']}")
+        for alias in await UserAccount.filter(platform="qq_official").using_db(db):
+            if alias.account_json.get("source") == "native" and not alias.account_json.get("legacy_qq"):
+                continue
+            accounts = UserAccount.filter(user_id=alias.user_id, platform="qq")
+            if pin := alias.account_json.get("legacy_qq"):
+                accounts = accounts.filter(account_key=pin)
+            numbers = await accounts.using_db(db).limit(2).values_list("account_key", flat=True)
+            if len(numbers) != 1:
+                raise BindingError(f"旧官方身份记录 {alias.id} 的 QQ 归属不唯一，请核对。")
+            await record_number_binding(number(numbers[0]), OfficialIdentity.parse(alias.account_key), db, source="v4")
+
+
+@register_migration(6, "增加旧 QQ 邮箱验证与发送配额")
+async def migrate_v6(conn):
+    await Tortoise.generate_schemas(safe=True)
+
+
+@register_migration(7, "记录 LXNS 账号合并后需要本人选择的默认账号")
+async def migrate_v7(conn):
+    await Tortoise.generate_schemas(safe=True)
+
+
+async def _ensure_group_presence_columns(conn):
+    if not await check_column_exists(conn, "qq_groups", "official_present"):
+        await conn.execute_query("ALTER TABLE qq_groups ADD COLUMN official_present BOOLEAN NOT NULL DEFAULT TRUE")
+    if not await check_column_exists(conn, "qq_groups", "official_presence_at"):
+        await conn.execute_query("ALTER TABLE qq_groups ADD COLUMN official_presence_at BIGINT NOT NULL DEFAULT 0")
+
+
+@register_migration(8, "记录官方 Bot 的群内在场状态")
+async def migrate_v8(conn):
+    await _ensure_group_presence_columns(conn)
+
+
 async def auto_migrate(silent: bool = False) -> bool:
     """自动执行数据库迁移
     
@@ -94,6 +153,8 @@ async def auto_migrate(silent: bool = False) -> bool:
         
         # 获取当前数据库版本
         current_version = await get_db_version(conn)
+        if current_version == 0 and not await check_table_exists(conn, "mai_songs"):
+            await Tortoise.generate_schemas(safe=True)
         
         if not silent:
             logger.info(f"当前数据库版本: v{current_version}")
@@ -145,9 +206,7 @@ async def auto_migrate(silent: bool = False) -> bool:
         
     except Exception as e:
         logger.error(f"自动迁移失败: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
+        raise
 
 
 async def get_migration_status() -> dict:

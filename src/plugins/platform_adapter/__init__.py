@@ -3,7 +3,7 @@
 from .capability import AdapterCapability, UnsupportedCapabilityError, get_capabilities
 from .context import PlatformContext, get_group_id, get_user_id, is_group_event
 from .message import Message, MessageSegment, at, coerce_message, image, prepend_at, text
-from .sender import send_group, send_private, send_to_event
+from .sender import send_bound_group, send_group, send_private, send_to_event
 
 __all__ = [
     "AdapterCapability",
@@ -20,6 +20,7 @@ __all__ = [
     "is_group_event",
     "prepend_at",
     "send_group",
+    "send_bound_group",
     "send_private",
     "send_to_event",
     "text",

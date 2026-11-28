@@ -1,12 +1,10 @@
 """实际扣血与每日刀型保守推断；推断结果不覆盖原始战绩。"""
 
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta
 from functools import lru_cache
 
-from .period import GAME_TZ
 from .pcr_calculator import solve_equation
-from .carryover import analyse_day
+from .carryover import analyse_day, game_day_start
 
 
 @lru_cache(maxsize=4096)
@@ -17,6 +15,11 @@ def _extension(hp, damage, used):
 def facts(record):
     value = record.get("settlement")
     return value if isinstance(value, dict) else {}
+
+
+def _member_day(record):
+    event = facts(record).get("event_id") or record.get("event_id")
+    return event, str(record["pcrid"]), game_day_start(record["time"])
 
 
 def _order(record):
@@ -86,8 +89,7 @@ def analyse_records(records):
         result.append(record)
         event = facts(record).get("event_id") or record.get("event_id")
         bosses[event, record["lap"], str(record["boss"])].append(record)
-        day = (datetime.fromtimestamp(record["time"], GAME_TZ) - timedelta(hours=5)).date()
-        days[event, str(record["pcrid"]), day].append(record)
+        days[_member_day(record)].append(record)
     for rows in bosses.values():
         _effective_damage(rows)
     for rows in days.values():
@@ -100,12 +102,44 @@ def analyse_records(records):
             )
         day = analyse_day(rows, complete=all(row.get("day_complete") is True for row in rows), ordered=_ordered(rows))
         for record, verdict in zip(rows, day["records"]):
-            record.update(verdict, carry_inventory=day["inventory"])
+            record.update(verdict, carry_inventory=day["inventory"], day_count=day["count"])
     return result
 
 
 def knife_weight(record):
     return 1 if record.get("flag") == 0 else .5 if record.get("flag") in (.5, 1) else 0
+
+
+def attack_counts(records):
+    """Combine member-day bounds for the records included in a report."""
+    groups = defaultdict(list)
+    for record in records:
+        groups[_member_day(record) if "day_count" in record else None].append(record)
+    normal_min = normal_max = equivalent_min = equivalent_max = 0
+    for key, rows in groups.items():
+        count = rows[0].get("day_count")
+        if key is not None and count is None:
+            return None
+        if count is not None and count["records"] == len(rows):
+            normal, equivalent = count["normal_starts"], count["equivalent"]
+        else:
+            if any(row.get("flag") not in (0, .5, 1) for row in rows):
+                return None
+            starts = sum(row["flag"] in (0, 1) for row in rows)
+            weight = sum(knife_weight(row) for row in rows)
+            normal, equivalent = (starts, starts), (weight, weight)
+        normal_min += normal[0]
+        normal_max += normal[1]
+        equivalent_min += equivalent[0]
+        equivalent_max += equivalent[1]
+    return dict(normal_starts=(normal_min, normal_max), equivalent=(equivalent_min, equivalent_max))
+
+
+def format_knife_count(bounds, suffix="刀"):
+    if bounds is None:
+        return "待核验"
+    low, high = bounds
+    return f"{low:g}{suffix}" if low == high else f"{low:g}～{high:g}{suffix}"
 
 
 def uncertain(record):

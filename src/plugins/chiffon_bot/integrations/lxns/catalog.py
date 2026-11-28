@@ -130,8 +130,18 @@ class BotCatalogClient:
         game_code: str,
         query: str | int,
     ) -> list[SongQueryResult]:
+        namespace, _, number = str(query).lower().partition(":")
+        qualified_id = number.isascii() and number.isdecimal() and namespace in {"catalog", "id"}
+        if qualified_id and namespace == "id" and game_code in _DB_GAME_CODES:
+            # Native song IDs are SQL INTs. A numeric title or alias can share their value.
+            digits = number.lstrip("0") or "0"
+            if len(digits) > 10 or int(digits) > 2_147_483_647:
+                return []
+            hit = await self.search.query_song_by_id(int(digits), game_code=game_code)
+            return [hit] if hit is not None else []
         if self.aliases_enabled:
-            resolution = await self.search_all(str(query), game_code=game_code, allow_semantic=not isinstance(query, int))
+            resolution = await self.search_all(str(query), game_code=game_code,
+                                               allow_semantic=not qualified_id and not isinstance(query, int))
             candidates = resolution.candidates
             if not candidates:
                 return []
@@ -565,10 +575,12 @@ class BotCatalogClient:
             if current:
                 self._last_refresh_result = result
         except asyncio.CancelledError:
+            if current:
+                self._last_refresh_result = "曲库同步已取消。"
             self.logger.warning("乐曲数据后台同步任务已取消")
         except Exception as e:
             if current:
-                self._last_refresh_result = f"后台同步异常：{e}"
+                self._last_refresh_result = "曲库同步异常，请查看日志。"
             self.logger.error(f"乐曲数据后台同步任务异常结束: {e}")
         finally:
             if current:
@@ -587,6 +599,11 @@ class BotCatalogClient:
         if self._refresh_task is not None:
             return await self._refresh_task
         return self._last_refresh_result
+
+    def refresh_status(self) -> str:
+        if self._refresh_task is not None:
+            return "曲库同步进行中。"
+        return self._last_refresh_result or "还没有曲库同步结果。"
 
     async def load_song_data_from_db(self) -> tuple[bool, str]:
         adapters = self._domain_adapters()

@@ -1,4 +1,7 @@
+import asyncio
+
 import pytest
+import pytest_asyncio
 
 
 def _patch_report_reader(monkeypatch, clanbattle, source):
@@ -9,8 +12,15 @@ def _patch_report_reader(monkeypatch, clanbattle, source):
     monkeypatch.setattr(clanbattle, "_read_report_queues", read)
 
 
+@pytest_asyncio.fixture
+async def report_group_uuid(uuid_storage):
+    from src.platform_identity import ProviderKey, resolve
+    async with uuid_storage.begin() as session:
+        return await resolve(session, ProviderKey.onebot("group", "456"))
+
+
 @pytest.fixture(autouse=True)
-def battle_schedule(app, monkeypatch):
+def battle_schedule(app, uuid_storage, monkeypatch):
     from src.plugins.priconne import clanbattle
     from src.plugins.priconne.clanbattle.period import BattlePeriod
 
@@ -26,7 +36,7 @@ def battle_schedule(app, monkeypatch):
     monkeypatch.setattr(clanbattle, "get_period", schedule)
     monkeypatch.setattr(clanbattle, "load_config", config)
     # 报表测试使用显式快照，不让启动恢复任务覆盖这些状态。
-    monkeypatch.setattr(clanbattle, "_resumed", True)
+    monkeypatch.setattr(clanbattle, "_imported_registry", True)
     return period
 
 
@@ -81,7 +91,7 @@ def _legacy_matcher(func):
     return candidates[0]
 
 
-async def test_current_battle_report_sends_verified_damage_and_marks_missing_part(app, monkeypatch):
+async def test_current_battle_report_sends_verified_damage_and_marks_missing_part(report_group_uuid, app, monkeypatch):
     from src.plugins.priconne import clanbattle, compat
 
     records = [dict(pcrid=1, name="成员", lap=42, boss="1", flag=1, damage=500, effective_damage=100),
@@ -91,7 +101,7 @@ async def test_current_battle_report_sends_verified_damage_and_marks_missing_par
 
     class Records:
         def __init__(self, group_id, period):
-            assert group_id == 456 and period.id == 42
+            assert group_id == report_group_uuid and period.id == 42
 
         async def get_all_records(self):
             return records
@@ -119,7 +129,7 @@ async def test_current_battle_report_sends_verified_damage_and_marks_missing_par
 
 @pytest.mark.parametrize(("command", "handler"), [("预约表", "formsubscribe"), ("查树", "tree_list")])
 async def test_registration_queries_send_images_and_keep_member_lookup_failure_safe(
-    current_battle, battle_schedule, app, monkeypatch, command, handler,
+    current_battle, battle_schedule, report_group_uuid, app, monkeypatch, command, handler,
 ):
     import base64
     import io
@@ -136,7 +146,7 @@ async def test_registration_queries_send_images_and_keep_member_lookup_failure_s
 
     class Queues:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_subscriber(self, order):
             return [(123, 29, "[CQ:at,qq=all]")] if order == 3 else []
@@ -246,7 +256,7 @@ async def test_reservation_query_rechecks_period_binding_after_member_lookup(cur
     ("会战总结", ["overview", "members", "bosses", "distribution", "ranges"]),
     ("刀伤分布", ["distribution"]), ("刀伤分档", ["ranges"]),
 ])
-async def test_review_commands_load_and_send_scoped_pages(app, battle_schedule, monkeypatch, command, pages):
+async def test_review_commands_load_and_send_scoped_pages(report_group_uuid, app, battle_schedule, monkeypatch, command, pages):
     from src.plugins.priconne import clanbattle, compat
 
     sent, rendered, ranges = [], [], []
@@ -256,14 +266,14 @@ async def test_review_commands_load_and_send_scoped_pages(app, battle_schedule, 
 
     class Records:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_report_records(self, start, end):
             ranges.append((start, end))
             return []
 
     def render(data, page):
-        assert data["period"].id == 42 and data["group_id"] == 456
+        assert data["period"].id == 42 and data["group_id"] == report_group_uuid
         rendered.append(page)
         return "图片:" + page
 
@@ -286,7 +296,7 @@ async def test_review_commands_load_and_send_scoped_pages(app, battle_schedule, 
     ("今日出刀", "today_state", "今日出刀分布"),
     ("出刀时段", "time_preference", "成员出刀时段偏好"),
 ])
-async def test_report_commands_render_roster_even_without_records(app, monkeypatch, command, handler, expected):
+async def test_report_commands_render_roster_even_without_records(report_group_uuid, app, monkeypatch, command, handler, expected):
     from src.plugins.priconne import clanbattle
     from src.plugins.priconne import compat
     from src.plugins.priconne.clanbattle import reports
@@ -309,7 +319,7 @@ async def test_report_commands_render_roster_even_without_records(app, monkeypat
 
     class Records:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_report_records(self, start, end):
             ranges.append((start, end))
@@ -333,7 +343,7 @@ async def test_report_commands_render_roster_even_without_records(app, monkeypat
     assert ranges[0][0] < ranges[0][1]
 
 
-async def test_command_center_excludes_old_event_snapshot(app, monkeypatch):
+async def test_command_center_excludes_old_event_snapshot(report_group_uuid, app, monkeypatch):
     from src.plugins.priconne import clanbattle, compat
 
     sent = []
@@ -346,7 +356,7 @@ async def test_command_center_excludes_old_event_snapshot(app, monkeypatch):
 
     class Records:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_report_records(self, start, end):
             assert start == (await clanbattle.get_period()).start
@@ -364,7 +374,7 @@ async def test_command_center_excludes_old_event_snapshot(app, monkeypatch):
     assert "旧周目进度" not in str(sent[0]) and "缺少结构化状态" in str(sent[0])
 
 
-async def test_command_center_renders_current_queues_and_keeps_cq_comments_as_text(app, monkeypatch):
+async def test_command_center_renders_current_queues_and_keeps_cq_comments_as_text(report_group_uuid, app, monkeypatch):
     from src.plugins.priconne import clanbattle, compat
     from src.plugins.priconne.clanbattle import reports
 
@@ -382,7 +392,7 @@ async def test_command_center_renders_current_queues_and_keeps_cq_comments_as_te
 
     class Queues:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_apply(self, order):
             return [(789, now - 300, "[CQ:at,qq=all]")] if order == 1 else []
@@ -401,7 +411,7 @@ async def test_command_center_renders_current_queues_and_keeps_cq_comments_as_te
     monkeypatch.setattr(compat.LegacyBot, "get_group_member_info", member)
     class Records:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_report_records(self, start, end):
             return []
@@ -450,7 +460,7 @@ async def test_private_report_does_not_read_group_data(app, monkeypatch, command
 
 
 @pytest.fixture()
-def current_battle(app, monkeypatch):
+def current_battle(app, monkeypatch, uuid_storage):
     from src.plugins.priconne import clanbattle, compat
 
     now = int(clanbattle.time.time())
@@ -465,7 +475,7 @@ def current_battle(app, monkeypatch):
 
 @pytest.mark.parametrize("command", ["状态", "boss状态"])
 async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fallback(
-    current_battle, battle_schedule, app, monkeypatch, command,
+    current_battle, battle_schedule, report_group_uuid, app, monkeypatch, command,
 ):
     import base64
     import io
@@ -477,6 +487,7 @@ async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fall
     clanbattle.clanbattle_info[456].qq_id = 777
     clanbattle.run_group[456]["snapshot"]["bosses"][1]["fighter_num"] = 2
     sent, rendered = [], []
+    records_waiting, member_requested, release_records = (asyncio.Event() for _ in range(3))
     original_render = reports._report_image
 
     def render(title, metadata, cards, sections, note):
@@ -485,7 +496,7 @@ async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fall
 
     class Queues:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_apply(self, order):
             return [(uid, now - 10, "[CQ:at,qq=all]") for uid in (123, 456, 789)] if order == 1 else []
@@ -494,15 +505,19 @@ async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fall
             return [(789, now - 20, "等待")] if order == 3 else []
 
     class Records:
-        def __init__(self, group_id):
-            assert group_id == 456
+        def __init__(self, group_id, period=None):
+            assert group_id == report_group_uuid
 
         async def get_report_records(self, start, end):
             assert start == battle_schedule.start and end <= battle_schedule.end
+            records_waiting.set()
+            await release_records.wait()
             return [dict(pcrid=index % 2, name="成员", time=now - 60, lap=30, boss="1",
                          flag=0, damage=20000000, battle_log_id=index + 1) for index in range(5)]
 
     async def member(self, **kwargs):
+        if kwargs["user_id"] == 777:
+            member_requested.set()
         raise RuntimeError("member lookup failed")
 
     async def send(self, event, message, **kwargs):
@@ -517,9 +532,26 @@ async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fall
     monkeypatch.setattr(compat.LegacyBot, "get_group_member_info", member)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     handler = clanbattle.daostate if command == "状态" else clanbattle.bosstate
-    async with app.test_matcher(_legacy_matcher(handler)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
-        ctx.receive_event(bot, _group_event(command, 410))
+
+    async def query():
+        async with app.test_matcher(_legacy_matcher(handler)) as ctx:
+            bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+            ctx.receive_event(bot, _group_event(command, 410))
+
+    # Act. Hold the battle-record provider until the member provider is reached.
+    response = asyncio.create_task(query())
+    try:
+        await asyncio.wait_for(records_waiting.wait(), timeout=4)
+        await asyncio.wait_for(member_requested.wait(), timeout=2)
+        lookup_overlapped = True
+    except TimeoutError:
+        lookup_overlapped = False
+    finally:
+        release_records.set()
+        await response
+
+    # Assert the live nickname request may proceed while the records are pending.
+    assert lookup_overlapped
     assert len(sent) == 1 and sent[0].startswith("[CQ:image,file=base64://")
     image = Image.open(io.BytesIO(base64.b64decode(sent[0].split("base64://")[1].split("]")[0])))
     assert image.width == 1440 and image.getpixel((0, 0)) == (23, 43, 77)
@@ -528,6 +560,57 @@ async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fall
     assert rendered[0][0][2][0][0] == "QQ 777" and rows[0][1]["zone"] == "烂尾"
     if command == "boss状态":
         assert "QQ 123" in str(rendered) and "[CQ:at,qq=all]" in str(rendered)
+
+
+async def test_status_can_request_the_monitor_name_while_the_queue_read_is_pending(
+    current_battle, battle_schedule, report_group_uuid, app, monkeypatch,
+):
+    # Arrange a normal status query with a delayed queue read from the database boundary.
+    clanbattle, compat, now = current_battle
+    clanbattle.clanbattle_info[456].event = battle_schedule
+    clanbattle.clanbattle_info[456].qq_id = 777
+    queue_waiting, member_requested, release_queue = (asyncio.Event() for _ in range(3))
+    sent = []
+
+    async def read_queues(group_id, orders, *, subscribers=False):
+        assert group_id == report_group_uuid
+        queue_waiting.set()
+        await release_queue.wait()
+        return {order: dict(apply=[], tree=[], subscribe=[]) for order in orders}
+
+    async def member(self, *, group_id, user_id):
+        assert (group_id, user_id) == (456, 777)
+        member_requested.set()
+        return {"nickname": "当前监控人"}
+
+    async def send(self, event, message, **kwargs):
+        sent.append(message)
+
+    monkeypatch.setattr(clanbattle, "_read_report_queues", read_queues)
+    monkeypatch.setattr(compat.LegacyBot, "get_group_member_info", member)
+    monkeypatch.setattr(compat.LegacyBot, "send", send)
+    monkeypatch.setattr(clanbattle.time, "time", lambda: now)
+
+    async def run_status():
+        async with app.test_matcher(_legacy_matcher(clanbattle.daostate)) as ctx:
+            bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+            ctx.receive_event(bot, _group_event("状态", 411))
+
+    # Act. The ordinary status report only needs the queue later, when the image is built.
+    response = asyncio.create_task(run_status())
+    try:
+        await asyncio.wait_for(queue_waiting.wait(), timeout=4)
+        await asyncio.wait_for(member_requested.wait(), timeout=2)
+        lookup_overlapped = True
+    except TimeoutError:
+        lookup_overlapped = False
+    finally:
+        release_queue.set()
+        await response
+
+    # Assert a valid response and independent progress at the two external boundaries.
+    assert lookup_overlapped
+    assert len(sent) == 1 and sent[0].startswith("[CQ:image,file=base64://")
 
 
 @pytest.mark.parametrize("foreign", [False, True])
@@ -601,17 +684,21 @@ async def test_status_query_never_reads_unavailable_period_queues(
         assert "会战复盘" in str(captured) and "出刀监控" not in str(captured)
 
 
-async def test_application_saves_target_binding_and_keeps_comment_as_plain_text(current_battle, app, monkeypatch):
+async def test_application_saves_target_binding_and_keeps_comment_as_plain_text(current_battle, report_group_uuid, uuid_storage, app, monkeypatch):
+    from src.platform_identity import ProviderKey, resolve
     clanbattle, compat, _ = current_battle
+    async with uuid_storage.begin() as db:
+        sender = await resolve(db, ProviderKey.onebot("user", 123))
     from src.plugins.priconne.clanbattle import reports
 
     saved, sent = [], []
 
     class Applications:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
-        async def add_apply(self, uid, boss, text):
+        async def add_apply(self, uid, boss, text, *, period):
+            assert period.id == 42
             saved.append((uid, boss, text))
             return 1
 
@@ -626,7 +713,7 @@ async def test_application_saves_target_binding_and_keeps_comment_as_plain_text(
         event = _group_event(text, 201)
         event.message = Message(MessageSegment.text(text))
         ctx.receive_event(bot, event)
-    assert saved[0][:2] == (123, 3)
+    assert saved[0][:2] == (sender, 3)
     declaration = reports.decode_declaration(saved[0][2])
     assert declaration == {"kind": "comp", "seconds": 60, "damage": 4500000, "note": "[CQ:at,qq=all]",
                            "event": 42, "lap": 30, "hp": 15000000}
@@ -649,7 +736,8 @@ async def test_offline_legacy_application_works_but_damage_declaration_requires_
         def __init__(self, group_id):
             pass
 
-        async def add_apply(self, uid, boss, text):
+        async def add_apply(self, uid, boss, text, *, period):
+            assert period.id == 42
             saved.append(text)
             return 1
 
@@ -676,7 +764,7 @@ async def test_offline_legacy_application_works_but_damage_declaration_requires_
     ("会战指挥台", True),
 ])
 async def test_unified_command_center_uses_declarations_and_rechecks_snapshot(
-    current_battle, app, monkeypatch, command, state_changed,
+    current_battle, report_group_uuid, app, monkeypatch, command, state_changed,
 ):
     clanbattle, compat, now = current_battle
     from src.plugins.priconne.clanbattle import reports
@@ -696,7 +784,7 @@ async def test_unified_command_center_uses_declarations_and_rechecks_snapshot(
 
     class Queues:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_apply(self, order):
             if order != 3:
@@ -714,7 +802,7 @@ async def test_unified_command_center_uses_declarations_and_rechecks_snapshot(
 
     class Records:
         def __init__(self, group_id):
-            assert group_id == 456
+            assert group_id == report_group_uuid
 
         async def get_report_records(self, start, end):
             ranges.append((start, end))
@@ -757,9 +845,10 @@ async def test_unified_command_center_uses_declarations_and_rechecks_snapshot(
     ('登记会战成员 1', [], 'member', None, None, '无法读取'),
 ])
 async def test_member_registration_permissions_and_identity_uniqueness(
-    app, monkeypatch, command, initial, role, mention, expected, reason,
+    tmp_path, app, monkeypatch, command, initial, role, mention, expected, reason,
 ):
     from src.plugins.priconne import clanbattle, compat
+    monkeypatch.setattr(clanbattle, 'clan_path', str(tmp_path))
 
     sent, saved, renamed = [], [], []
     roster = {'member_by_id': {'1': '同名', '2': '同名'}, 'clan_battle_id': 42}
@@ -783,7 +872,7 @@ async def test_member_registration_permissions_and_identity_uniqueness(
     monkeypatch.setattr(clanbattle.os, 'replace', lambda source, target: renamed.append((source, target)))
     original_isfile = clanbattle.os.path.isfile
     monkeypatch.setattr(clanbattle.os.path, 'isfile', lambda path:
-                        True if path.endswith('member_links.json') and initial == [] else original_isfile(path))
+                        True if str(path).endswith('member_links.json') and initial == [] else original_isfile(path))
     monkeypatch.setattr(compat.LegacyBot, 'send', send)
     event = _group_event(command, 301)
     event.sender.role = role
@@ -863,8 +952,9 @@ async def test_dispatch_command_joins_game_ids_and_requires_fresh_record_sync(cu
         assert {p['pcrid'] for p in captured[0]['pairs'][0]['members']} == {'1', '2'}
 
 
-async def test_member_registration_write_failure_preserves_existing_links(app, monkeypatch):
+async def test_member_registration_write_failure_preserves_existing_links(tmp_path, app, monkeypatch):
     from src.plugins.priconne import clanbattle, compat
+    monkeypatch.setattr(clanbattle, 'clan_path', str(tmp_path))
 
     original, sent, replacements = {'789': '2'}, [], []
 
@@ -897,6 +987,7 @@ async def test_carry_queries_send_real_images_or_scoped_personal_text(
 ):
     clanbattle, compat, now = current_battle
     from src.plugins.priconne.clanbattle import reports
+    monkeypatch.setattr(clanbattle.time, "time", lambda: now)
     period = battle_schedule
     config = dict(clan_battle_id=42, member_by_id={'1': '自己', '2': '另一人'},
                   record_coverage=dict(event_id=42, start=period.start, through=now, complete=True))

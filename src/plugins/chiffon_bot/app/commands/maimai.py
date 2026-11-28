@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from nonebot import on_fullmatch, require
 from nonebot.adapters import Bot, Event, Message
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.adapters.onebot.v11 import MessageEvent as OneBotMessageEvent
 from nonebot.exception import MatcherException
 from nonebot.log import logger
 from nonebot.matcher import current_bot, current_matcher
@@ -21,8 +23,11 @@ from ...domains.maimai.handlers.network import get_page_screenshot
 from ...domains.maimai.maimai_adapter import get_maimai_adapter
 from ...integrations.lxns.client import lxns_client
 from ...integrations.lxns.plugin_data import plugin_data
-from arcade_helper.core.errors import AccountNotBoundError, DefaultAccountNotFoundError
+from arcade_helper.core.errors import AccountConflictError, AccountNotBoundError, DefaultAccountNotFoundError
 from arcade_helper.users import PlatformIdentity
+from src.plugin_routing import register_feature
+from src.qq_identity import account_identity, resolve_event
+from src.plugins.platform_adapter.context import get_message_id, get_reply_message
 from ...shared.bot_response import BotResponse
 from ...shared.handlers.generic_song_info import generic_song_info
 from ...shared.search.jacket_recognition import recognize_maimai_jacket
@@ -32,14 +37,6 @@ from ._response import finish_with
 from .game_command_factory import register_game_commands
 
 import traceback
-
-
-def _get_reply_message(event: Event) -> Message | None:
-    """Return OneBot V11 reply message when the adapter has resolved it."""
-
-    reply = getattr(event, "reply", None)
-    message = getattr(reply, "message", None)
-    return message if isinstance(message, Message) else None
 
 
 async def _select_image_message(
@@ -54,8 +51,8 @@ async def _select_image_message(
     if Image in msg:
         return msg
 
-    reply_message = _get_reply_message(event)
-    if reply_message is None:
+    reply_message = get_reply_message(event)
+    if not isinstance(reply_message, Message):
         return None
 
     reply_msg = await UniMessage.generate(message=reply_message, bot=bot, adapter=adapter)
@@ -103,7 +100,9 @@ def register_maimai_commands(maimai_group):
 
     @bind_command.handle()
     async def handle_bind(event: Event, args: Message = CommandArg()):
-        user_id = event.get_user_id()
+        if isinstance(event, GroupMessageCreateEvent):
+            await bind_command.finish("请在官方私聊中完成 LXNS 绑定。")
+        identity = await account_identity(current_bot.get(), event)
         friend_code = args.extract_plain_text().strip()
         if not friend_code:
             await bind_command.finish(
@@ -113,35 +112,41 @@ def register_maimai_commands(maimai_group):
 
         try:
             result = await lxns_client.data.users.bind_lxns_by_friend_code(
-                identity=PlatformIdentity.qq(user_id),
+                identity=identity,
                 friend_code=friend_code,
             )
-        except MatcherException:
-            raise
+        except AccountConflictError as exc:
+            await bind_command.finish(str(exc))
 
         await finish_with(BotResponse(
             text=result.message
             + "\n\n（提示：账号相关指令已迁移到 /acc，例如：/acc bind、/acc unbind、/acc default、/acc list）",
-            reply_to=event.message_id,
+            reply_to=get_message_id(event),
         ))
 
     async def _ensure_default_maimai_player(event: Event, matcher):
-        user_id = event.get_user_id()
-        identity = PlatformIdentity.qq(user_id)
-        bind_result = await lxns_client.data.users.ensure_lxns_bound_by_qq_lookup(
-            identity=identity,
-            headers=plugin_data.headers,
-        )
-        if bind_result.status not in ["bound", "already_bound"]:
-            await matcher.finish(f"自动绑定失败：{bind_result.message}")
+        bot = current_bot.get()
+        identity = await account_identity(bot, event)
+        qq = None
+        if isinstance(event, (OneBotMessageEvent, C2CMessageCreateEvent, GroupMessageCreateEvent)):
+            qq = (await resolve_event(bot, event)).qq
+        if qq:
+            bind_result = await lxns_client.data.users.ensure_lxns_bound_by_qq_lookup(
+                identity=PlatformIdentity.qq(qq), headers=plugin_data.headers,
+            )
+            if bind_result.status not in {"bound", "already_bound"}:
+                await matcher.finish(f"自动绑定失败：{bind_result.message}")
 
         try:
             return await lxns_client.data.players.maimai.default_player(identity)
+        except AccountConflictError as exc:
+            await matcher.finish(str(exc))
         except (AccountNotBoundError, DefaultAccountNotFoundError):
-            await matcher.finish("未绑定或未设置 maimai 好友码，请先绑定后再试")
+            await matcher.finish("未绑定或未设置 maimai 好友码，请先私聊使用 /acc.bind 绑定。如需关联群身份，使用 /openid link。")
 
     # ── pic ────────────────────────────────────────────────────────────
     pic_command = maimai_group.command("pic", force_whitespace=False)
+    register_feature(pic_command, "mai.song", stateless=True)
 
     @pic_command.handle()
     async def handle_pic(bot: Bot, event: Event, msg: UniMsg):
@@ -157,26 +162,26 @@ def register_maimai_commands(maimai_group):
             raise
         except Exception as e:
             logger.exception("maimai 曲绘识别失败")
-            await finish_with(BotResponse(text=f"识别图片失败: {e!s}", reply_to=event.message_id))
+            await finish_with(BotResponse(text=f"识别图片失败: {e!s}", reply_to=get_message_id(event)))
 
         if result.reference_count == 0:
             await finish_with(BotResponse(
                 text="曲绘识别库为空，请先确认 maimai 曲库已加载，且 data/chiffon_bot/template/maimai/jacket 或远端曲绘可访问。",
-                reply_to=event.message_id,
+                reply_to=get_message_id(event),
             ))
 
         best = result.best
         if best is None:
-            await finish_with(BotResponse(text="没有识别到可匹配的 maimai 曲绘", reply_to=event.message_id))
+            await finish_with(BotResponse(text="没有识别到可匹配的 maimai 曲绘", reply_to=get_message_id(event)))
 
         if not result.is_confident:
             lines = ["识别结果不够确定，可能是："]
             for match in result.matches[:3]:
                 lines.append(f"[{match.song_id}] {match.title}（距离 {match.distance}）")
             lines.append("\n可以用 /mai.song <ID> 查询其中一首。")
-            await finish_with(BotResponse(text="\n".join(lines), reply_to=event.message_id))
+            await finish_with(BotResponse(text="\n".join(lines), reply_to=get_message_id(event)))
 
-        response = await generic_song_info(best.song_id, event.get_user_id(), event.message_id, get_maimai_adapter())
+        response = await generic_song_info(best.song_id, event.get_user_id(), get_message_id(event), get_maimai_adapter())
         await finish_with(response)
 
     # ── unbind ─────────────────────────────────────────────────────────
@@ -184,8 +189,8 @@ def register_maimai_commands(maimai_group):
 
     @unbind_command.handle()
     async def handle_unbind(event: Event):
-        user_id = event.get_user_id()
-        result = await lxns_client.data.users.unbind_lxns(PlatformIdentity.qq(user_id))
+        identity = await account_identity(current_bot.get(), event)
+        result = await lxns_client.data.users.unbind_lxns(identity)
         await unbind_command.finish(
             result.message
             + "\n\n（提示：账号相关指令已迁移到 /acc，例如：/acc bind、/acc unbind、/acc default、/acc list）"
@@ -200,7 +205,7 @@ def register_maimai_commands(maimai_group):
         await ack_message(event, bot)
 
         player = await _ensure_default_maimai_player(event, b50_command)
-        response = await b50(player, plugin_data.headers, user_id, event.message_id)
+        response = await b50(player, plugin_data.headers, user_id, get_message_id(event))
         await finish_with(response)
 
     # ── r50 ────────────────────────────────────────────────────────────
@@ -212,7 +217,7 @@ def register_maimai_commands(maimai_group):
         await ack_message(event, bot)
 
         player = await _ensure_default_maimai_player(event, r50_command)
-        response = await r50(player, plugin_data.headers, user_id, event.message_id)
+        response = await r50(player, plugin_data.headers, user_id, get_message_id(event))
         await finish_with(response)
 
     # ── profile ────────────────────────────────────────────────────────
@@ -224,7 +229,7 @@ def register_maimai_commands(maimai_group):
         await ack_message(event, bot)
 
         player = await _ensure_default_maimai_player(event, profile_command)
-        response = await profile(player, plugin_data.headers, user_id, event.message_id)
+        response = await profile(player, plugin_data.headers, user_id, get_message_id(event))
         await finish_with(response)
 
     # ── trend ──────────────────────────────────────────────────────────
@@ -232,7 +237,6 @@ def register_maimai_commands(maimai_group):
 
     @trend_command.handle()
     async def handle_trend(bot: Bot, event: Event):
-        user_id = event.get_user_id()
         await ack_message(event, bot)
 
         player = await _ensure_default_maimai_player(event, trend_command)
@@ -241,9 +245,13 @@ def register_maimai_commands(maimai_group):
 
     # ── network ────────────────────────────────────────────────────────
     network_command = on_fullmatch(("断网", "网炸了？", "网炸了?", "网怎么样"), ignorecase=False)
+    register_feature(network_command, "mai.song", stateless=True)
 
     @network_command.handle()
     async def handle_network_check(bot: Bot, event: Event):
         await ack_message(event, bot)
         screenshot_bytes = await get_page_screenshot()
         await finish_with(BotResponse(image=screenshot_bytes))
+
+    for matcher in (bind_command, unbind_command, b50_command, r50_command, profile_command, trend_command):
+        register_feature(matcher, "accounts")

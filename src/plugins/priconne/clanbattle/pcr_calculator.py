@@ -1,5 +1,6 @@
 # https://github.com/watermellye/pcr_calculator_plus/blob/master/pcr_calculator.py
 import math
+import re
 
 from sympy import symbols, Eq, solve, parse_expr
 
@@ -213,9 +214,15 @@ def B_DT_E(raw_packs: List[Pack]) -> Output:
     packs = try_prase(raw_packs, pack_types)
     return Output() if packs is None else _(*packs)
 
+_arithmetic_pack = re.compile(r"[0-9.()+*/wW万-]{1,64}[sS秒]?")
+
+
 def calculator(s: str) -> Outputs:
     packs:list[Pack] = []
     for raw_pack in s.split():
+        # The legacy pack parser evaluates arithmetic. Admit only its numeric grammar.
+        if not _arithmetic_pack.fullmatch(raw_pack) or "**" in raw_pack:
+            return Outputs.FromStr(OutputFlag.Error, "合刀参数只接受数字、单位、括号和四则运算。")
         try:
             packs.append(from_string(raw_pack))
         except PackInvaildException as e:

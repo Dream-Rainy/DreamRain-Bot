@@ -49,7 +49,9 @@ def _chart_to_template_data(chart: Any) -> dict[str, Any]:
 async def render_chuni_song_info_img(song_data) -> bytes:
     """渲染 CHUNITHM 乐曲信息图（与 ``chuni_song_info.html`` 模板配套）。"""
     song_id = int(song_data.id if hasattr(song_data, "id") else song_data["id"])
-    cache_key = f"chuni_song_v3_{song_id}"
+    catalog_only = getattr(song_data, "catalog_only", False) if not isinstance(song_data, dict) else song_data.get("catalog_only", False)
+    namespace = "catalog" if catalog_only else "native"
+    cache_key = f"chuni_song_v4_{namespace}_{song_id}"
     cached_img = _chuni_song_info_img_cache.get(cache_key, default=None)
     if cached_img is not None and isinstance(cached_img, bytes):
         return cached_img
@@ -109,7 +111,9 @@ async def render_chuni_song_info_img(song_data) -> bytes:
             "base_url": _template_base_uri,
         },
     )
-    _chuni_song_info_img_cache.set(cache_key, img_bytes, expire=None)
+    # A temporary upstream cover failure must not permanently cache a blank jacket.
+    if not catalog_only or song_info.get("image_name"):
+        _chuni_song_info_img_cache.set(cache_key, img_bytes, expire=None)
     return img_bytes
 
 

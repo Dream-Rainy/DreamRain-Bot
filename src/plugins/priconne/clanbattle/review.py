@@ -16,8 +16,8 @@ from ..compat.convert2img import _load_font
 from ..util.tools import lap2stage
 from .period import GAME_TZ
 from .render import _report_image, _chart_report_image, _range_columns_image
-from .reports import member_roster, daily_members, _recorded_knife_rows, _mix_color
-from .settlement import uncertain
+from .reports import member_roster, daily_members, _mix_color
+from .settlement import format_knife_count, uncertain
 
 REVIEW_PAGES = ("overview", "members", "bosses", "distribution", "ranges")
 _PLOT_FONT = FontProperties(fname=str(_load_font(23).path), size=17)
@@ -111,22 +111,22 @@ def _overview(data):
 def _member_knife_cell(player, quota):
     if player["latest"] is None:
         return dict(type="knife", text="—", detail="", color="#667386", background=None)
-    pending, amount = player["pending"], player["knife"]
-    if amount == 0:
+    bounds, amount = player["knife_bounds"], player["knife"]
+    if bounds is None or amount == 0:
         color = "#667386"
     else:
         level = max(.5, min(3, amount * 3 / quota))
         color = (_mix_color("#c94354", "#a97800", (level - .5) / 1.25) if level <= 1.75 else
                  _mix_color("#a97800", "#118763", (level - 1.75) / 1.25))
-    return dict(type="knife", text=f"{amount:g}刀" + ("*" if pending or amount > quota else ""),
+    return dict(type="knife", text=format_knife_count(bounds) + ("*" if amount > quota else ""),
                 detail=f"整{player['full']} 尾{player['tail']} 补{player['comp']}",
                 color=color, background=_mix_color("#ffffff", color, .1))
 
 
 def member_data(data):
-    days = [{player["pcrid"]: player for player in daily_members(_recorded_knife_rows(daily), data["names"])}
+    days = [{player["pcrid"]: player for player in daily_members(daily, data["names"])}
             for daily in data["daily"]]
-    totals = {player["pcrid"]: player for player in daily_members(_recorded_knife_rows(data["records"]), data["names"])}
+    totals = {player["pcrid"]: player for player in daily_members(data["records"], data["names"])}
     rows = []
     for uid in sorted(data["names"], key=lambda uid: (-_damage(data["members"].get(uid, [])), uid)):
         records = data["members"].get(uid, [])
@@ -141,7 +141,7 @@ def member_data(data):
         headings.append(f"{date + timedelta(days=day):%m-%d}\n第{day + 1}天{status}")
     columns = ["成员", *headings, "整期折算", "原始总伤害\n（亿）"]
     return dict(title="本期复盘 · 成员五日明细", metadata=data["metadata"], cards=[], sections=[
-        ("", columns, rows or [["暂无名册与战绩", *["—"] * 7]], [290, 140, 140, 140, 140, 140, 160, 210])], note="记录折算：整1、尾/补0.5；*待核验或超参考额度，—无记录。每日3、整期15仅作参考，不据此认定漏刀。")
+        ("", columns, rows or [["暂无名册与战绩", *["—"] * 7]], [290, 140, 140, 140, 140, 140, 160, 210])], note="整刀计1，尾刀和补偿各计0.5。小字为已确认刀型次数，区间为可能的等效刀数，*为超额，—为无记录。")
 
 
 def _members(data):

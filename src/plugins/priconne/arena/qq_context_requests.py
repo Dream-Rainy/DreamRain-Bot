@@ -1,6 +1,5 @@
 from enum import IntEnum, unique
-from typing import Dict, Optional
-from datetime import datetime
+from time import monotonic
 
 @unique
 class RegionEnum(IntEnum):
@@ -10,35 +9,23 @@ class RegionEnum(IntEnum):
     Japan = 1 << 3
     All = 1 << 4
 
-class QueryRequestContext:
-    def __init__(self, region: RegionEnum = RegionEnum.Unknown):
-        self.time = datetime.now()
-        self.region = region
-    
-gs_qqid2request: Dict[int, QueryRequestContext] = {}
-gs_seconds_to_wait = 60
-_gs_last_clean_time = datetime.now()
+SCREENSHOT_TIMEOUT = 60
+RequestKey = tuple[str, str, str | None, str]
+_requests: dict[RequestKey, tuple[float, RegionEnum]] = {}
 
-def _ClearOldRequests():
-    current_time = datetime.now()
-    if (current_time - _gs_last_clean_time).seconds < 599:
-        return
-    to_delete = [qqid for qqid, context in gs_qqid2request.items() 
-                 if (current_time - context.time).seconds >= gs_seconds_to_wait]
-    for qqid in to_delete:
-        gs_qqid2request.pop(qqid, None)
 
-def GetRequest(qqid: int) -> Optional[QueryRequestContext]:
-    _ClearOldRequests()
-    
-    if qqid not in gs_qqid2request:
-        return None
-    req = gs_qqid2request[qqid]
-    if (datetime.now() - req.time).seconds >= gs_seconds_to_wait:
-        return None
-    return req
+def remember_request(key: RequestKey, region: RegionEnum):
+    now = monotonic()
+    for expired in [key for key, (end, _) in _requests.items() if end <= now]:
+        del _requests[expired]
+    _requests[key] = now + SCREENSHOT_TIMEOUT, region
 
-def PopRequest(qqid: int) -> Optional[QueryRequestContext]:
-    req = GetRequest(qqid)
-    gs_qqid2request.pop(qqid, None)
-    return req
+
+def has_requests() -> bool:
+    return any(end > monotonic() for end, _ in _requests.values())
+
+
+def pop_request(key: RequestKey) -> RegionEnum | None:
+    request = _requests.pop(key, None)
+    if request and request[0] > monotonic():
+        return request[1]

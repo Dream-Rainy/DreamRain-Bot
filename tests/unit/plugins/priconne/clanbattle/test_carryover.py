@@ -49,11 +49,13 @@ def test_full_carry_is_not_assigned_to_the_next_ninety_second_attack(carryover):
     assert result['records'][1]['flag'] is None
     assert result['inventory']['seconds'] == {90: (0, 1)}
     assert result['inventory']['total'] == (0, 1)
+    assert result['count']['normal_starts'] == (1, 2)
+    assert result['count']['equivalent'] == (1, 1.5)
 
 
 def test_parked_carry_can_be_used_after_another_full_attack_and_kill_early(carryover):
-    records = [hit(1, killed=True, manual=1, seconds=90, unit=101), hit(2, unit=102),
-               hit(3, killed=True, seconds=90, unit=101)]
+    records = [hit(1, killed=True, manual=1, seconds=60, unit=101), hit(2, unit=102),
+               hit(3, start=60, killed=True, unit=101)]
     result = carryover.analyse_day(records, complete=True)
     assert [r['flag'] for r in result['records']] == [1, 0, .5]
     assert result['records'][2]['carry_source'] == 1
@@ -61,12 +63,32 @@ def test_parked_carry_can_be_used_after_another_full_attack_and_kill_early(carry
     assert result['inventory']['total'] == (0, 0)
 
 
-def test_borrowed_character_reuse_does_not_force_compensation(carryover):
-    result = carryover.analyse_day([hit(1, unit=101, owner=2), hit(2, unit=101, owner=2)], complete=True)
+@pytest.mark.parametrize("owner", [1, 2])
+def test_should_count_two_ordinary_attacks_when_public_lineups_repeat(carryover, owner):
+    # Arrange two 90-second non-kills. The log gives no proof of unit ownership.
+    records = [hit(1, unit=101, owner=owner), hit(2, unit=101, owner=owner)]
+
+    # Act
+    result = carryover.analyse_day(records, complete=True)
+
+    # Assert no compensation was available and the two attacks are both countable.
     assert [r['flag'] for r in result['records']] == [0, 0]
     assert result['inventory']['total'] == (0, 0)
-    conflict = carryover.analyse_day([hit(1, unit=101), hit(2, unit=101)], complete=True)
-    assert conflict['inventory']['status'] == 'conflict'
+    assert result['count']['equivalent'] == (2, 2)
+
+
+def test_should_count_three_when_any_of_three_ninety_second_attacks_may_be_a_carry(carryover):
+    # Arrange one 90-second tail and three possible consumers of its compensation.
+    records = [hit(1, killed=True, seconds=90), hit(2), hit(3), hit(4)]
+
+    # Act
+    result = carryover.analyse_day(records, complete=True)
+
+    # Assert all legal interpretations use three ordinary attempts and exhaust the carry.
+    assert [row['flag'] for row in result['records']] == [1, None, None, None]
+    assert result['count']['normal_starts'] == (3, 3)
+    assert result['count']['equivalent'] == (3, 3)
+    assert result['inventory']['total'] == (0, 0)
 
 
 def test_multiple_sources_do_not_hide_a_certain_remaining_quantity(carryover):

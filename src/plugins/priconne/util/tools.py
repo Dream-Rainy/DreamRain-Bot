@@ -75,7 +75,13 @@ def lap2stage(lap_num):
         stage = 'D'
     return stage
 
-async def load_config(path):
+async def load_config(path, *, session=None):
+    from ..clanbattle import ownership, sql
+    if ownership.file_target(path):
+        if session is not None:
+            return await ownership.read_file(session, path)
+        async with sql.get_session() as session, session.begin():
+            return await ownership.read_file(session, path)
     try:
         with open(path, encoding='utf8') as f:
             config = json.load(f)
@@ -84,6 +90,11 @@ async def load_config(path):
         return []
 
 async def write_config(path, config):
+    from ..clanbattle import ownership, sql
+    if ownership.file_target(path):
+        async with sql.get_session() as session, session.begin():
+            await ownership.write_file(session, path, config)
+        return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(config, f, ensure_ascii=False)
