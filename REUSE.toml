@@ -64,6 +64,36 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "cc004/autopcr contributors"
 SPDX-License-Identifier = "CC-BY-NC-SA-4.0"
 
+[[annotations]]
+path = "src/plugin_adapters/upstream/nonebot_plugin_analysis_bilibili/__init__.py"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 DreamRain"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "src/plugin_adapters/upstream/nonebot_plugin_guess_song/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2025 CainithmBot"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "src/plugin_adapters/upstream/nonebot_plugin_memes/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2021 MeetWq"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "src/plugin_adapters/upstream/nonebot_plugin_whateat_pic/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2022 divandia"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "src/plugin_adapters/upstream/nonebot_plugin_wordcloud/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2022 hemengyang"
+SPDX-License-Identifier = "MIT"
+
 # Known included third-party directories that still need exact upstream license
 # confirmation before machine-readable annotation:
 # - src/plugins/nonebot_plugin_pcrjjc/ (AGPL-3.0, only/or-later unspecified)

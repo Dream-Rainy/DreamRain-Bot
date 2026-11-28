@@ -29,7 +29,7 @@
 
 | 插件 | 说明 | 来源 |
 |------|------|------|
-| 随机吃啥 | 今日伙食选择困难症终结者 | [whateat-pic](https://github.com/MinatoAquaCrews/nonebot_plugin_what2eat) |
+| 随机吃啥 | 今日伙食选择困难症终结者 | [whateat-pic](https://github.com/Cvandia/nonebot-plugin-whateat-pic) |
 | B站解析 | 分享 Bilibili 链接自动解析 | [analysis-bilibili](https://github.com/mengshouer/nonebot_plugin_analysis_bilibili) |
 | 表情包生成 | nonebot-plugin-memes | [plugin-memes](https://github.com/MemeCrafters/nonebot-plugin-memes) |
 | 词云 | 群聊词云统计 | [wordcloud](https://github.com/he0119/nonebot-plugin-wordcloud) |

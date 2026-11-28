@@ -132,21 +132,29 @@ release.
 - Notes: this license includes NonCommercial and ShareAlike terms. It is not
   covered by the root MIT license.
 
+### Plugin adapters with local source
+
+The modules under `src/plugin_adapters/upstream/` adapt the pinned releases
+below for QQ Official Bot and OneBot. The package paths also include the
+matching installed wheels for upstream modules and resources. See `uv.lock`
+for the distribution hashes.
+
+| Local source under `src/plugin_adapters/upstream/` | Upstream and release | License and notice |
+| --- | --- | --- |
+| `nonebot_plugin_analysis_bilibili/` | [mengshouer/nonebot_plugin_analysis_bilibili](https://github.com/mengshouer/nonebot_plugin_analysis_bilibili) · [2.8.0](https://pypi.org/project/nonebot-plugin-analysis-bilibili/2.8.0/) | MIT as declared in the 2.8.0 wheel `METADATA` and source distribution `PKG-INFO`. Upstream author mengshouer. |
+| `nonebot_plugin_guess_song/` | [apshuang/nonebot-plugin-guess-song](https://github.com/apshuang/nonebot-plugin-guess-song) · [1.4.1](https://pypi.org/project/nonebot-plugin-guess-song/1.4.1/) | [MIT](src/plugin_adapters/upstream/nonebot_plugin_guess_song/LICENSE) · Copyright (c) 2025 CainithmBot |
+| `nonebot_plugin_memes/` | [MemeCrafters/nonebot-plugin-memes](https://github.com/MemeCrafters/nonebot-plugin-memes) · [0.8.1](https://pypi.org/project/nonebot-plugin-memes/0.8.1/) | [MIT](src/plugin_adapters/upstream/nonebot_plugin_memes/LICENSE) · Copyright (c) 2021 MeetWq |
+| `nonebot_plugin_whateat_pic/` | [Cvandia/nonebot-plugin-whateat-pic](https://github.com/Cvandia/nonebot-plugin-whateat-pic) · [1.5.3](https://pypi.org/project/nonebot-plugin-whateat-pic/1.5.3/) | [MIT](src/plugin_adapters/upstream/nonebot_plugin_whateat_pic/LICENSE) · Copyright (c) 2022 divandia |
+| `nonebot_plugin_wordcloud/` | [he0119/nonebot-plugin-wordcloud](https://github.com/he0119/nonebot-plugin-wordcloud) · [0.9.0](https://pypi.org/project/nonebot-plugin-wordcloud/0.9.0/) | [MIT](src/plugin_adapters/upstream/nonebot_plugin_wordcloud/LICENSE) · Copyright (c) 2022 hemengyang |
+
+The Bilibili adaptation registers link and search handlers and uses the
+upstream parser from the installed wheel. Its local entry point is covered by
+the project's [MIT license](LICENSE).
+
 ## Package Dependencies
 
-The following external plugins are installed as dependencies rather than
-vendored source, according to the project README and dependency manifests:
-
-- `nonebot-plugin-whateat-pic` from
-  <https://github.com/MinatoAquaCrews/nonebot_plugin_what2eat>
-- `nonebot-plugin-analysis-bilibili` from
-  <https://github.com/mengshouer/nonebot_plugin_analysis_bilibili>
-- `nonebot-plugin-memes` from
-  <https://github.com/MemeCrafters/nonebot-plugin-memes>
-- `nonebot-plugin-wordcloud` from
-  <https://github.com/he0119/nonebot-plugin-wordcloud>
-- `nonebot-plugin-guess-song` from
-  <https://github.com/apshuang/nonebot-plugin-guess-song>
-
-When distributing release artifacts, generate a full dependency license report
-from the resolved environment and ship it with the release notes or artifact.
+The [NoneBot QQ adapter](https://github.com/nonebot/adapter-qq) is installed
+from its [1.7.4 release](https://pypi.org/project/nonebot-adapter-qq/1.7.4/),
+which declares MIT. See the dependency manifests for the full installed set,
+including the matching plugin wheels listed above. Generate and ship a
+dependency license report when preparing release artifacts.
