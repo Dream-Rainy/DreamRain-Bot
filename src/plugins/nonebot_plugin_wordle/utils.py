@@ -3,13 +3,10 @@ import random
 from io import BytesIO
 from pathlib import Path
 
-from PIL import ImageFont
 from PIL.Image import Image as IMG
-from PIL.ImageFont import FreeTypeFont
 from spellchecker.spellchecker import SpellChecker
 
 data_dir = Path(__file__).parent / "resources"
-fonts_dir = data_dir / "fonts"
 words_dir = data_dir / "words"
 
 dic_list = [f.stem for f in words_dir.iterdir() if f.suffix == ".json"]
@@ -35,7 +32,3 @@ def save_png(frame: IMG) -> BytesIO:
     frame = frame.convert("RGBA")
     frame.save(output, format="png")
     return output
-
-
-def load_font(name: str, fontsize: int) -> FreeTypeFont:
-    return ImageFont.truetype(str(fonts_dir / name), fontsize, encoding="utf-8")

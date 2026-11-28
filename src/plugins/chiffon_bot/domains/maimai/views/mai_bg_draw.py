@@ -140,7 +140,7 @@ def _generate_cache_key(user_data: dict, b35_data: list, b15_data: list, r50_dat
 	"""生成B50图片的缓存键（基于数据哈希）。"""
 	# 构建用于哈希的数据结构
 	cache_data = {
-		"render_version": 4,
+		"render_version": 5,
 		"user_data": user_data,
 		"b35_data": b35_data,
 		"b15_data": b15_data,
@@ -249,7 +249,7 @@ async def render_song_info_img(song_data: MaiSongData) -> bytes:
 		图片字节数据
 	"""
 	# 检查磁盘缓存
-	cache_key = f"song_v4_{song_data.id}"
+	cache_key = f"song_v5_{song_data.id}"
 	cached_img = _song_info_img_cache.get(cache_key, default=None)
 	if cached_img is not None and isinstance(cached_img, bytes):
 		return cached_img

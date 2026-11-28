@@ -267,6 +267,38 @@ def test_daily_table_lists_out_of_range_records_in_the_existing_review_group(rep
     ]
 
 
+def test_status_renders_the_japanese_middle_dot_with_a_font_that_lacks_it(reports, monkeypatch):
+    from base64 import b64decode
+    from io import BytesIO
+    from pathlib import Path
+
+    from PIL import Image, ImageChops
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+    from src.plugins.priconne.compat import convert2img
+
+    # Arrange. Inter has no U+30FB, just like the MiSans Regular mount.
+    font = (Path(convert2img.__file__).resolve().parents[2]
+            / "chiffon_bot/shared/render_templates/fonts/Inter-VariableFont_opsz,wght.ttf")
+    monkeypatch.setattr(convert2img, "MISANS_FONT_PATH", font)
+    period = BattlePeriod(42, ts(1, 5), ts(6, 0))
+    now = ts(3, 19)
+
+    def render_name(name):
+        message = reports.status_report({}, False, now, period, 456, monitor_name=name)
+        image = b64decode(message.removeprefix("[CQ:image,file=base64://").removesuffix("]"), validate=True)
+        with Image.open(BytesIO(image)) as png:
+            return png.convert("RGB")
+
+    # Act.
+    with_dot = render_name("A・")
+    without_dot = render_name("A ")
+
+    # Assert. The only added ink is the five-pixel dot from the regular CJK face.
+    diff = ImageChops.difference(with_dot, without_dot)
+    assert diff.getbbox() is not None
+    assert diff.crop(diff.getbbox()).size == (5, 5)
+
+
 def test_status_shows_current_game_day_equivalent_count_instead_of_lowest_lap(reports):
     from src.plugins.priconne.clanbattle.period import BattlePeriod
     from src.plugins.priconne.clanbattle.settlement import analyse_records

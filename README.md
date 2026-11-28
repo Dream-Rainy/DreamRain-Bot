@@ -173,7 +173,9 @@ uv run bot.py
 
 直接运行 Bot 时，可将同一字体放在源码的 `src/plugins/priconne/fonts/misans/` 和 `src/plugins/chiffon_bot/shared/render_templates/fonts/misans/`。远端 Playwright 需要能读取 HTML 中相同的文件 URI。MiSans 文件由部署方下载，缺文件或缺字时沿用现有字体回退。
 
-Chiffon 原有的回退字体位于 `src/plugins/chiffon_bot/shared/render_templates/fonts/`，容器内对应 `/app/src/plugins/chiffon_bot/shared/render_templates/fonts/`。
+Bot 和 Playwright 镜像内置下列 OFL 1.1 字体。无 MiSans 时，Chiffon 按模板使用思源黑体、Inter、Noto Sans JP 和源泉圆体回退。Wordle 使用 Inter Bold，Bot 镜像中的 AutoPCR 表格使用 Noto Sans CJK Regular。
+
+Chiffon 的回退字体位于 `src/plugins/chiffon_bot/shared/render_templates/fonts/`，容器内对应 `/app/src/plugins/chiffon_bot/shared/render_templates/fonts/`。
 
 | 文件 | 来源 |
 | --- | --- |
@@ -181,9 +183,6 @@ Chiffon 原有的回退字体位于 `src/plugins/chiffon_bot/shared/render_templ
 | `Inter-VariableFont_opsz,wght.ttf` | [Inter](https://rsms.me/inter/) |
 | `NotoSansJP-VariableFont_wght.ttf` | [Google Fonts Noto Sans JP](https://fonts.google.com/specimen/Noto+Sans+JP) |
 | `GenSenRounded2-ttc/GenSenRounded2-TW-{EL,L,R,M,B,H}.ttf` | [ButTaiwan 源泉圆体](https://github.com/ButTaiwan/gensen-font) |
-| `FOT-NewRodinPro/FOT-NewRodinProN-{M,DB,B,EB,UB}.otf`、`FOT-Seurat Pro DB.otf` | [Fontworks](https://fontworks.co.jp/assets/files/downloadfont/03/Fontworks-fontname.pdf) |
-| `ヒラギノ角ゴ Pro W3.otf` | [SCREEN Hiragino](https://www.screen-hiragino.com/pdf/HIRAGINO_FontCollection_en.pdf) |
-| `arialbd.ttf` | [Microsoft Typography 的 Arial 字体说明](https://learn.microsoft.com/en-us/typography/font-list/arial) |
 
 ## 配置
 

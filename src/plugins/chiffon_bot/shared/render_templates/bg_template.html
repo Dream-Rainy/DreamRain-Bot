@@ -31,70 +31,6 @@
             font-display: swap;
         }
 
-        @font-face {
-            font-family: "ヒラギノ角ゴ Pro W3";
-            src: local("HiraKakuPro-W3"), url("{{ fonts_dir }}/ヒラギノ角ゴ Pro W3.otf") format("opentype");
-            font-weight: 300;       /* W3 对应 Light/300 */
-            font-style: normal;
-            font-display: swap;
-        }
-
-        /* FOT-Seurat Pro：maimai 常用圆黑体（DemiBold） */
-        @font-face {
-            font-family: "FOT-Seurat Pro";
-            src: url("{{ fonts_dir }}/FOT-Seurat Pro DB.otf") format("opentype");
-            font-weight: 600;
-            font-style: normal;
-            font-display: swap;
-        }
-
-        /* FOT-RaglanPunchStd：冲压风格展示字体（UltraBold），适用于评级/大标题 */
-        @font-face {
-            font-family: "FOT-RaglanPunchStd";
-            src: url("{{ fonts_dir }}/FOT-RaglanPunchStd-UB.otf") format("opentype");
-            font-weight: 900;
-            font-style: normal;
-            font-display: swap;
-        }
-
-        /* FOT-NewRodinPro：maimai 主界面圆体；多字重共用同一 family-name，
-           通过 font-weight 区分，CSS 会自动选择最接近的字重文件 */
-        @font-face {
-            font-family: "FOT-NewRodinPro";
-            src: local("NewRodinProN-M"), url("{{ fonts_dir }}/FOT-NewRodinPro/FOT-NewRodinProN-M.otf") format("opentype");
-            font-weight: 500;
-            font-style: normal;
-            font-display: swap;
-        }
-        @font-face {
-            font-family: "FOT-NewRodinPro";
-            src: local("NewRodinProN-DB"), url("{{ fonts_dir }}/FOT-NewRodinPro/FOT-NewRodinProN-DB.otf") format("opentype");
-            font-weight: 600;
-            font-style: normal;
-            font-display: swap;
-        }
-        @font-face {
-            font-family: "FOT-NewRodinPro";
-            src: local("NewRodinProN-B"), url("{{ fonts_dir }}/FOT-NewRodinPro/FOT-NewRodinProN-B.otf") format("opentype");
-            font-weight: 700;
-            font-style: normal;
-            font-display: swap;
-        }
-        @font-face {
-            font-family: "FOT-NewRodinPro";
-            src: url("{{ fonts_dir }}/FOT-NewRodinPro/FOT-NewRodinProN-EB.otf") format("opentype");
-            font-weight: 800;
-            font-style: normal;
-            font-display: swap;
-        }
-        @font-face {
-            font-family: "FOT-NewRodinPro";
-            src: url("{{ fonts_dir }}/FOT-NewRodinPro/FOT-NewRodinProN-UB.otf") format("opentype");
-            font-weight: 900;
-            font-style: normal;
-            font-display: swap;
-        }
-
         /* GenSenRounded2：原 TTC 首 face 的 TW 字形，修复溢出的 cmap 后转为 TTF。
            系统字体优先；未安装时加载同字节文件。重建工具：tools/repair_gensen_fonts.py。 */
         @font-face {
@@ -161,20 +97,10 @@
             font-display: swap;
         }
 
-        /* ── 后备 Arial Bold ── */
-        @font-face {
-            font-family: "arial";
-            src: url("{{ fonts_dir }}/arialbd.ttf") format("truetype");
-            font-weight: 700;
-            font-style: normal;
-            font-display: swap;
-        }
-
         body {
             margin: 0;
             padding: 0;
-            font-family: 'MiSans', 'SourceHanSansCN', 'FOT-NewRodinPro', 'GenSenRounded2', 'Inter', 'NotoSansJP',
-                         'ヒラギノ角ゴ Pro W3', '思源黑体', 'arial', 'Microsoft YaHei', sans-serif;
+            font-family: 'MiSans', 'SourceHanSansCN', 'Inter', 'GenSenRounded2', 'NotoSansJP', '思源黑体', sans-serif;
             display: flex;
             flex-direction: column;
             height: 100vh;

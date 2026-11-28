@@ -126,7 +126,7 @@ release.
 
 - Path: `src/submodule/autopcr/`
 - Source: <https://github.com/cc004/autopcr>
-- Local form: git submodule at commit `93d3d5bee762952f86a33298b824057871d7f418`
+- Local form: git submodule at commit `c975851ec196bd9016f3c3958e178f939eb2b232`
 - License: CC-BY-NC-SA-4.0
 - License text: `src/submodule/autopcr/LICENSE`
 - Notes: this license includes NonCommercial and ShareAlike terms. It is not
@@ -150,6 +150,29 @@ for the distribution hashes.
 The Bilibili adaptation registers link and search handlers and uses the
 upstream parser from the installed wheel. Its local entry point is covered by
 the project's [MIT license](LICENSE).
+
+## Bundled Fonts
+
+The following fonts are distributed under SIL Open Font License 1.1. Their
+copyright and license texts ship in the shared render-font directory in both
+the Bot and Playwright images. Versions are from the bundled font metadata.
+
+| Font | Upstream and version | Local license |
+| --- | --- | --- |
+| Inter variable | [Inter](https://github.com/rsms/inter/tree/66647c0bb), 4.001 (git-66647c0bb) | [Inter-LICENSE.txt](src/plugins/chiffon_bot/shared/render_templates/fonts/Inter-LICENSE.txt) |
+| Noto Sans JP variable | [Google Fonts Noto Sans JP](https://github.com/google/fonts/tree/main/ofl/notosansjp), 2.004-H2 | [NotoSansJP-LICENSE.txt](src/plugins/chiffon_bot/shared/render_templates/fonts/NotoSansJP-LICENSE.txt) |
+| Source Han Sans CN variable and SC Bold | [Adobe Source Han Sans](https://github.com/adobe-fonts/source-han-sans), 2.005 and 2.004 | [SourceHanSans-LICENSE.txt](src/plugins/chiffon_bot/shared/render_templates/fonts/SourceHanSans-LICENSE.txt) |
+| GenSenRounded2 | [ButTaiwan gensen-font](https://github.com/ButTaiwan/gensen-font/tree/d347d3fffcb45e08857052433a0b432ed4f7ace8), 2.100 | [SIL_Open_Font_License_1.1.txt](src/plugins/chiffon_bot/shared/render_templates/fonts/GenSenRounded2-ttc/SIL_Open_Font_License_1.1.txt) |
+
+The GenSenRounded2 TW TTF files are derived from the bundled upstream TTC
+files with [the cmap repair script](tools/repair_gensen_fonts.py). They retain
+the GenSenRounded2 TW family name and the upstream OFL terms.
+
+In the Bot image, AutoPCR's draw module loads Noto Sans CJK Regular from
+Debian's OFL-licensed `fonts-noto-cjk` package through a link at its expected
+font path. The package attribution and license are in
+`/usr/share/doc/fonts-noto-cjk/copyright`. MiSans is supplied by the operator
+through the [runtime mounts](README.md#渲染字体) under Xiaomi's license.
 
 ## Package Dependencies
 

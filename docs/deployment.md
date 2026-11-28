@@ -349,7 +349,7 @@ docker logs playwright --tail 30
 
 本地 Windows 可用同版本 Node Playwright 执行 `node tools/playwright_server.cjs`，启用 GPU 时使用 ANGLE/D3D11；Linux 使用 Vulkan 参数。服务端按自己的操作系统选择参数，远程 `HTMLRENDER_CONNECT` 不受 bot 的 `htmlrender_browser_args` 控制。其他平台可使用默认/软件路径；本轮未验证 macOS 硬件加速。
 
-镜像将 Inter、NotoSansJP、Hiragino W3、FOT NewRodin M/DB/B、思源 CN Bold、思源 CN 可变字体（`SourceHanSansCN-VF.ttf`）和修复后的六个 GenSen TW 字重注册为系统字体。Chiffon 卡片优先加载 Bot 和 Playwright 两端只读挂载的 MiSans Regular。原有字体用于缺文件或缺字时回退，仍可通过 `local()` 或字体文件 URL 加载。模板和预热使用同一份字体声明。MiSans 文件来源和挂载路径见 [README 渲染字体](../README.md#渲染字体)。原 GenSen TTC 的损坏 cmap 已修复为保留完整 TW 字形的 TTF，可核对或重新生成：
+Playwright 镜像注册 Inter、Noto Sans JP、思源黑体 CN 和修复后的六个源泉圆体 TW 字重。Chiffon 卡片优先使用 Bot 和 Playwright 两端只读挂载的 MiSans Regular，缺文件或缺字时按模板使用内置 OFL 字体。模板和预热共用同一份字体声明。Bot 镜像中的 AutoPCR 在原绘图路径加载 Noto Sans CJK Regular。MiSans 文件来源和挂载路径见 [README 渲染字体](../README.md#渲染字体)。原 GenSen TTC 的损坏 cmap 已修复为保留完整 TW 字形的 TTF，可核对或重新生成：
 
 ```bash
 uv run python tools/repair_gensen_fonts.py --check

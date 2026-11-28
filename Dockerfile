@@ -108,6 +108,11 @@ RUN mkdir -p /app/config /app/data /app/logs /app/.cache && \
 
 COPY --from=source --chown=${UID}:${GID} /app/assets/ /app/src/
 COPY --from=source --chown=${UID}:${GID} /app/src/ /app/src/
+# AutoPCR's Drawer opens this path at import time.
+RUN if [ -d /app/src/submodule/autopcr/autopcr ]; then \
+        ln -s /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+            /app/src/submodule/autopcr/data/微软雅黑.ttf; \
+    fi
 COPY --chown=${UID}:${GID} scripts /app/scripts
 COPY --chown=${UID}:${GID} bot.py /app/bot.py
 COPY --chown=${UID}:${GID} LICENSE README.md THIRD_PARTY_NOTICES.md REUSE.toml /usr/share/doc/dreamrain-bot/
