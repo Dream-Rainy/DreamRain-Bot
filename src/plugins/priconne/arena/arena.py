@@ -1,10 +1,16 @@
 import string
 from nonebot import logger
+from sqlalchemy import select
+
+from src.platform_identity import active
+from src.plugins.platform_adapter import identity
 
 from .. import chara
 from .pcrdfans import PCRDSigner
 from ..compat import aiorequests
 from ..config import config
+from ..orm.arena import Homework
+from .screenshot import BattleLineup
 
 try:
     import ujson as json
@@ -159,11 +165,44 @@ def result2render(result, team_type="normal", id_list=[]):
     # return [{"atk": [chara.fromid(c["id"] // 100, c["star"], c["equip"]) for c in entry["atk"]], "up": entry["up"], "down": entry["down"], "val": caculateVal(entry), "team_type": team_type} for entry in result]
 
 
-async def do_query(id_list, region=1, try_cnt=1):
+async def save_homework(group_uuid: str, records: list[BattleLineup]) -> int:
+    """Record each distinct lineup and result once, including across protocol deliveries."""
+    added = 0
+    async with identity.get_session() as db, db.begin():
+        room = await active(db, group_uuid, "group")
+        for battle in records:
+            defense = id_list2str(sorted(battle.defense))
+            attack = id_list2str(sorted(battle.attack))
+            key = (room, 2, defense, attack, battle.result)
+            if await db.get(Homework, key) is None:
+                db.add(Homework(group_uuid=room, region=2, defense=defense, attack=attack,
+                                result=battle.result, recorded_at=int(time.time())))
+                added += 1
+    return added
+
+
+async def _local_wins(group_uuid: str, defense: list[int]):
+    async with identity.get_session() as db:
+        room = await active(db, group_uuid, "group", lock=False)
+        winners = await db.scalars(
+            select(Homework.attack).filter_by(group_uuid=room, region=2, result="win",
+                                               defense=id_list2str(sorted(defense)))
+            .order_by(Homework.recorded_at.desc(), Homework.attack).limit(10)
+        )
+        return [{"atk": [chara.fromid(unit) for unit in id_str2list(team)],
+                 "team_type": "homework", "val": 1.0} for team in winners]
+
+
+async def do_query(id_list, region=1, try_cnt=1, *, group_uuid=None):
     if len(id_list) < 4 or len(id_list) > 5:
         return []
     if len(id_list) == 4:
         return findApproximateTeamResult(id_list)
+
+    if group_uuid and region in (1, 2):
+        saved = await _local_wins(group_uuid, id_list)
+        if saved:
+            return saved
 
     defen = id_list
     key = ''.join([str(x) for x in sorted(defen)]) + str(region)
@@ -272,7 +311,7 @@ async def do_query(id_list, region=1, try_cnt=1):
 
             if query_again:
                 await asyncio.sleep(1)
-                return await do_query(id_list, region, try_cnt + 1)
+                return await do_query(id_list, region, try_cnt + 1, group_uuid=group_uuid)
 
     render = result2render(result)
     logger.info(f'    共有{len(render)}条结果')

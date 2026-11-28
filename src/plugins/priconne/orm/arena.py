@@ -51,6 +51,18 @@ class GroupRiseMute(Model):
     group_uuid: Mapped[str] = mapped_column(ForeignKey("bot_subject.id"), primary_key=True)
 
 
+class Homework(Model):
+    """A locally recorded battle between two complete teams."""
+    __tablename__ = "pcr_arena_homework"
+    __bind_key__ = "priconne"
+    group_uuid: Mapped[str] = mapped_column(ForeignKey("bot_subject.id"), primary_key=True)
+    region: Mapped[int] = mapped_column(primary_key=True)
+    defense: Mapped[str] = mapped_column(String(20), primary_key=True)
+    attack: Mapped[str] = mapped_column(String(20), primary_key=True)
+    result: Mapped[str] = mapped_column(String(7), primary_key=True)
+    recorded_at: Mapped[int] = mapped_column(BigInteger)
+
+
 class ArenaControl(Model):
     __tablename__ = "pcr_arena_control"
     __bind_key__ = "priconne"
@@ -121,7 +133,7 @@ class QueryAccount(Model):
 
 
 TABLES = tuple(model.__table__ for model in (Subscriber, Entry, ImportedSubscriber, ArenaControl, Player, RankChange,
-                                              ProfileRequest, QueryAccount, PendingChange, GroupRiseMute))
+                                              ProfileRequest, QueryAccount, PendingChange, GroupRiseMute, Homework))
 
 
 def combine_options(options, incoming):
@@ -205,5 +217,19 @@ async def merge_group_rise_mute(db, old, new, kind):
         await db.delete(source)
 
 
+async def merge_homework(db, old, new, kind):
+    if kind != "group":
+        return
+    for row in await db.scalars(select(Homework).where(Homework.group_uuid == old)):
+        key = (new, row.region, row.defense, row.attack, row.result)
+        kept = await db.get(Homework, key)
+        if kept is None:
+            row.group_uuid = new
+        else:
+            kept.recorded_at = min(kept.recorded_at, row.recorded_at)
+            await db.delete(row)
+
+
 register_merge_handler((Subscriber.__table__,), merge_arena)
 register_merge_handler((GroupRiseMute.__table__,), merge_group_rise_mute)
+register_merge_handler((Homework.__table__,), merge_homework)

@@ -13,6 +13,8 @@ import cv2
 from nonebot import logger
 
 from nonebot.adapters.onebot.v11 import MessageSegment
+from src.plugins.platform_adapter.context import is_group_event
+from src.plugins.platform_adapter.identity import dispatch_subjects
 from src.plugins.platform_adapter.message import coerce_message
 
 from .record import update_dic, update_record
@@ -22,8 +24,9 @@ from ..compat import aiorequests
 from ..compat.typing import CQEvent
 from ..compat.util import pic2b64, get_font
 from .arena import do_query
+from .screenshot import load_portraits
 from . import sv
-from ..storage import ARENA_BEST_ATK_RECORDS_FILE, ARENA_BUFFER_DIR, ARENA_DIC_FILE
+from ..storage import ARENA_BEST_ATK_RECORDS_FILE, ARENA_BUFFER_DIR
 
 HoshinoBot = Any
 try:
@@ -97,6 +100,8 @@ async def render_atk_def_teams(entries, border_pix=5):
                 draw.text((x1, y1 + 35), f"踩", (0, 0, 0, 255), font)
             draw.text((x1 + 25, y1 + 10), f"{e['up']}", (0, 0, 0, 255), font)
             draw.text((x1 + 25, y1 + 35), f"{e['down']}", (0, 0, 0, 255), font)
+        elif e["team_type"] == "homework":
+            draw.text((x1, y1 + 22), "本群录入", (0, 0, 0, 255), font)
         elif e["team_type"] == "approximation":
             draw.text((x1, y1 + 22), f"近似解", (0, 0, 0, 255), font)
         elif "approximation" in e["team_type"]:
@@ -125,17 +130,6 @@ async def getBox(img):
 thumb_up_a = _tint_icon(_load_thumb_icon("thumb_up", 16), (22, 163, 74))
 thumb_down_a = _tint_icon(_load_thumb_icon("thumb_down", 16), (220, 38, 38))
 
-dataDir = str(ARENA_DIC_FILE)
-if not exists(dataDir):
-    update_dic()
-try:
-    data = np.load(dataDir, allow_pickle=True).item()
-except Exception:
-    # 数据文件损坏时尝试重建，避免模块导入阶段崩溃
-    update_dic()
-    data = np.load(dataDir, allow_pickle=True).item()
-data_processed = None
-
 best_atk_records_path = str(ARENA_BEST_ATK_RECORDS_FILE)
 if not exists(best_atk_records_path):
     update_record()
@@ -146,60 +140,6 @@ except Exception:
     update_record()
     with open(best_atk_records_path, "r", encoding="utf-8") as fp:
         best_atk_records = json.load(fp)
-
-
-async def cut_image(image, hash_size=16):
-    '''
-    将图像缩小成(16+1)*16并转化成灰度图
-    :param image: PIL.Image
-    :return list[int]
-    '''
-
-    image1 = image.resize((hash_size + 1, hash_size), RESAMPLE_LANCZOS).convert('L')
-    pixel = list(image1.getdata())
-    return pixel
-
-
-async def trans_hash(lists):
-    '''
-    比较列表中相邻元素大小
-    :param lists: list[int]
-    :return list[bool]
-    '''
-    return [1 if lists[index - 1] > val else 0 for index, val in enumerate(lists)][1:]
-
-
-async def difference_value(image_lists):
-    # 获得图像差异值并获得指纹
-    assert len(image_lists) == 17 * 16, "size error"
-    m, n = 0, 17
-    hash_list = []
-    for i in range(0, 16):
-        slc = slice(m, n)
-        image_slc = image_lists[slc]
-        hash_list.append(await trans_hash(image_slc))
-        m += 17
-        n += 17
-    return hash_list
-
-
-async def get_hash_arr(image):
-    return np.array(await difference_value(await cut_image(image)))
-
-
-async def calc_distance_arr(arr1, arr2):
-    return int(np.abs(arr1 - arr2).sum())
-
-
-async def calc_distance_img(image1, image2):
-    return await calc_distance_arr(await get_hash_arr(image2), await get_hash_arr(image1))
-
-
-async def process_data():
-    global data, data_processed
-    data_processed = {}
-    for uid in data:
-        data_processed[uid] = await get_hash_arr(Image.fromarray(data[uid][25:96, 8:97, :]))
 
 
 async def cutting(img, mode):
@@ -427,33 +367,13 @@ async def getPos(img: Image):
 
 
 async def getUnit(img2):
-    img2 = img2.convert("RGB").resize((128, 128), RESAMPLE_LANCZOS)
-    img3 = np.array(img2)
-    img4 = img3[25:96, 8:97, :]
-    img4 = Image.fromarray(img4)
-    dic = {}
-    global data_processed
-    if data_processed == None:
-        await process_data()
-
-    img4_arr = await get_hash_arr(img4)
-    for uid in data_processed:
-        dic[uid] = await calc_distance_arr(data_processed[uid], img4_arr)
-
-    if not dic:
+    match = load_portraits().match(img2)
+    if match is None:
         return 0, 0, "Unknown", -1
-
-    lis = list(sorted(dic.items(), key=lambda x: abs(x[1])))
-
-    similarity = int(lis[0][1])
-    if similarity > 90:  # 没一个相似的
-        return 0, 0, "Unknown", 100 - similarity
-    uid_6 = int(lis[0][0])
-    uid = uid_6 // 100
-    try:
-        return uid_6, uid, chara.fromid(uid).name, 100 - similarity
-    except:
-        return uid_6, uid, "Unknown", 100 - similarity
+    if match.distance > 90:
+        return 0, 0, "Unknown", 100 - match.distance
+    name = chara.fromid(match.unit).name
+    return match.icon_id, match.unit, name, 100 - match.distance
 
 
 async def get_pic(address: str):
@@ -777,7 +697,10 @@ async def __arena_query(bot, ev: CQEvent, region: int, defen, raw=0, only_use_ca
         await bot.finish(ev, '编队中含未实装角色', at_sender=True)
 
     key = ''.join([str(x) for x in sorted(defen)]) + str(region)
-    res = await do_query(defen, region, -1 if only_use_cache else 1)
+    room = None
+    if len(defen) == 5 and region in (1, 2) and is_group_event(ev._event):
+        room = (await dispatch_subjects(bot._bot, ev._event)).group
+    res = await do_query(defen, region, -1 if only_use_cache else 1, group_uuid=room)
 
     defen = [chara.fromid(x).name for x in defen]
     defen = f"防守方【{' '.join(defen)}】"
@@ -806,7 +729,8 @@ async def __arena_query(bot, ev: CQEvent, region: int, defen, raw=0, only_use_ca
     teams = pic2b64(teams)
     teams = MessageSegment.image(teams)
     logger.info('Arena picture ready!')
-    msg = MessageSegment.text(defen + '\n') + teams
+    source = "\n本群录入 · 进攻胜利" if any(team["team_type"] == "homework" for team in res) else ""
+    msg = MessageSegment.text(defen + source + '\n') + teams
 
     if region == 1:
         msg.append(MessageSegment.text('\n※使用"b怎么拆"或"台怎么拆"可按服过滤'))
@@ -820,9 +744,6 @@ async def __arena_query(bot, ev: CQEvent, region: int, defen, raw=0, only_use_ca
 async def _update_dic(bot, ev):
     try:
         await bot.send(ev, f'{update_dic()}')
-        global data
-        data = np.load(dataDir, allow_pickle=True).item()
-        await process_data()
     except Exception as e:
         await bot.send(ev, f'Error: {e}')
 
@@ -831,9 +752,6 @@ async def _update_dic(bot, ev):
 async def _update_dic_cron():
     try:
         update_dic()
-        global data
-        data = np.load(dataDir, allow_pickle=True).item()
-        await process_data()
     except Exception as e:
         pass
     try:

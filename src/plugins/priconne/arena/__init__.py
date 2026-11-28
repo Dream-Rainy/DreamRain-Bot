@@ -1,12 +1,21 @@
 import asyncio
+import re
 from typing import Optional
 
-from nonebot import get_driver, logger
-from nonebot.adapters import Event
+import httpx
+from PIL import Image
+from nonebot import get_driver, logger, on_message
+from nonebot.adapters import Bot, Event
+from nonebot.rule import Rule
 from nonebot.adapters.onebot.v11 import Message
 from nonebot.adapters.qq.event import QQMessageEvent
 
+from src.command_syntax import command_start
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.context import get_reply_message, is_group_event
 from src.plugins.platform_adapter.identity import dispatch_subjects
+from src.plugins.platform_adapter.legacy import command_text
+from src.plugins.platform_adapter.sender import send_to_event
 
 from .. import chara
 from .._pcr_data import CHARA_NAME  # noqa: F401 - used by other modules
@@ -24,6 +33,8 @@ sv_help = '''
 防守队伍可以是五个角色的昵称，也可以是截图。
 截图支持局部图片和全局图片，支持多队查询，支持未定队伍查询，支持近似查询。
 截图与bjjc/rjjc/tjjc可以分开发送。
+主动挑战的对战履历详情可和「记一下」同发，也可引用战报后发「记一下」。
+防守战报用「记一下 右攻」。录入按 B 服保存，进攻获胜的作业可在本群用 bjjc 查到。
 竞技场预热状态：查看头像字典预热状态。
 竞技场预热头像：管理员手动触发头像预热与重建字典。
 源码：https://github.com/watermellye/arena
@@ -95,8 +106,62 @@ async def QueryJapanInterface(bot, ev):
     await _regional_query(bot, ev, RegionEnum.Japan, "日服")
 
 
+_HOMEWORK_COMMAND = re.compile(r"记一下(?:\s+(左攻|右攻))?")
+
+
+async def _is_homework_command(event: Event) -> bool:
+    if not is_group_event(event):
+        return False
+    if not getattr(event, "to_me", False) and command_start(
+        event.get_plaintext().strip(), get_driver().config.command_start
+    ) is None:
+        return False
+    return _HOMEWORK_COMMAND.fullmatch(command_text(event, normalize_onebot=True)) is not None
+
+
+homework_command = on_message(rule=Rule(_is_homework_command), priority=5, block=False)
+# QQ may keep the quote's auto-mention in the raw content. Match the SDK's
+# normalized message and apply the configured command prefix in our rule.
+register_feature(homework_command, "arena", native=True, passive=True, command_match=_HOMEWORK_COMMAND.fullmatch)
+
+
+@homework_command.handle()
+async def record_homework(bot: Bot, event: Event):
+    from .arena import save_homework
+    from .screenshot import download_battle_image, recognize_battle
+
+    image_url = GetImageUrlFromMessage(event.get_message())
+    if not image_url and (quoted := get_reply_message(event)):
+        image_url = GetImageUrlFromMessage(quoted)
+    if not image_url:
+        await send_to_event(bot, event, "请引用战报后发「记一下」，或把「记一下」和图片放在同一条消息里。")
+        return
+
+    command = _HOMEWORK_COMMAND.fullmatch(command_text(event, normalize_onebot=True))
+    assert command is not None
+    try:
+        content = await download_battle_image(image_url)
+        records = await asyncio.to_thread(recognize_battle, content, right_attacks=command.group(1) == "右攻")
+    except (httpx.HTTPError, OSError, ValueError, Image.DecompressionBombError):
+        await send_to_event(bot, event, "战报图片下载或读取失败，请直接附图重试。")
+        return
+    if not records:
+        await send_to_event(bot, event, "未识别到完整的攻防阵容，请发含双方各五个头像的对战履历详情。")
+        return
+
+    room = (await dispatch_subjects(bot, event)).group
+    added = await save_homework(room, records)
+    lines = [f"已录入 {added} 场（B服）。" if added else "这些阵容已在本群作业库。"]
+    for battle in records:
+        label = {"win": "进攻胜利", "loss": "进攻失败", "unknown": "胜负未确认"}[battle.result]
+        attack = "、".join(chara.fromid(unit).name for unit in battle.attack)
+        defense = "、".join(chara.fromid(unit).name for unit in battle.defense)
+        lines.append(f"{label}\n进攻：{attack}\n防守：{defense}")
+    await send_to_event(bot, event, "\n".join(lines))
+
+
 def _has_pending_image(event: Event, state):
-    if not has_requests():
+    if not has_requests() or _HOMEWORK_COMMAND.fullmatch(command_text(event, normalize_onebot=True)):
         return False
     if isinstance(event, QQMessageEvent):
         return any(a.url and a.content_type.startswith("image/") for a in event.attachments or ())
