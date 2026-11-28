@@ -5,6 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
         /* 字体路径通过 Jinja2 变量 fonts_dir（file:// URI）注入，指向 shared/render_templates/fonts/ */
+        @font-face {
+            font-family: "MiSans";
+            src: url("{{ fonts_dir }}/misans/MiSans-Regular.ttf") format("truetype");
+            font-weight: 400;
+            font-style: normal;
+            font-display: swap;
+        }
+
         /* ── 西文/通用 ── */
         @font-face {
             font-family: "Inter";
@@ -165,8 +173,7 @@
         body {
             margin: 0;
             padding: 0;
-            /* 辅助中文统一，曲名和曲师由各模板保留原字体。 */
-            font-family: 'SourceHanSansCN', 'FOT-NewRodinPro', 'GenSenRounded2', 'Inter', 'NotoSansJP',
+            font-family: 'MiSans', 'SourceHanSansCN', 'FOT-NewRodinPro', 'GenSenRounded2', 'Inter', 'NotoSansJP',
                          'ヒラギノ角ゴ Pro W3', '思源黑体', 'arial', 'Microsoft YaHei', sans-serif;
             display: flex;
             flex-direction: column;

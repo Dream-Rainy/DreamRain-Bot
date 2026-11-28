@@ -186,7 +186,7 @@ def boss_hp_cell(boss, typical, ready, fallback="待核验"):
 
 
 def status_data(snapshot, online, now, period, group_id, queues=None, names=None, details=False,
-                  records=None, monitor_name=None):
+                records=None, monitor_name=None, *, config=None):
     reason = snapshot.get("monitor_reason", "")
     updated = snapshot.get("time", 0)
     if (type(updated) not in (int, float) or not period.start <= updated < period.end
@@ -293,7 +293,13 @@ def status_data(snapshot, online, now, period, group_id, queues=None, names=None
                 actions.append(f"{'、'.join(invalid)}王申报待重确认，查看【boss状态】后重新【申请出刀】。")
         if not actions:
             actions.append("排刀与合刀看【会战指挥台】；成员出刀记录看【今日刀表】。")
-    sections.append(("提示", ["当前建议"], [[text] for text in actions[:2]], [1360]))
+    hints = actions[:2]
+    if config is not None and period.active(now):
+        if live and config.get("clan_battle_id") == period.id:
+            hints.extend(_carry_inventory_hints(records, config, now, period, synced=sync_issue == "正常"))
+        else:
+            hints.append("补偿库存待核验，发送【剩余补偿】查看已保存记录。")
+    sections.append(("提示", ["当前建议"], [[text] for text in hints], [1360]))
     start, end = datetime.fromtimestamp(period.start, GAME_TZ), datetime.fromtimestamp(period.end - 1, GAME_TZ)
     rank = snapshot.get("rank")
     monitor = ("在线" if live else "待刷新" if not snapshot else "历史" if not period.active(now) else
@@ -310,8 +316,9 @@ def status_data(snapshot, online, now, period, group_id, queues=None, names=None
         (monitor, "监控状态")], sections=sections, note=reason)
 
 
-def status_report(snapshot, online, now, period, group_id, queues=None, names=None, details=False, records=None, monitor_name=None):
-    data = status_data(snapshot, online, now, period, group_id, queues, names, details, records, monitor_name)
+def status_report(snapshot, online, now, period, group_id, queues=None, names=None, details=False,
+                  records=None, monitor_name=None, config=None):
+    data = status_data(snapshot, online, now, period, group_id, queues, names, details, records, monitor_name, config=config)
     return _report_image(data["title"], data["metadata"], data["cards"], data["sections"], data["note"]) if isinstance(data, dict) else data
 
 
@@ -541,6 +548,33 @@ def carry_inventory_text(inventory):
         pending = possible[0] if len(possible) == 1 and not certain else f"总库存{total}份；" + "、".join(possible)
         return "、".join(certain) or "—", pending
     return "、".join(certain) or "暂无未配对补偿", "—"
+
+
+def _carry_inventory_hints(records, config, now, period, *, synced):
+    members = carry_inventory_members(records, config, now, period)
+    names = Counter(member["name"] for member in members)
+    needs_review = not synced or not members
+    holders = []
+    for member in members:
+        inventory = member["inventory"]
+        if inventory["status"] != "ok":
+            needs_review = True
+            continue
+        if not inventory["total"][1]:
+            continue
+        name = member["name"] or "未命名"
+        if names[member["name"]] > 1:
+            name = f"{name} ({member['pcrid']})"
+        certain, possible = carry_inventory_text(inventory)
+        parts = [certain] if certain != "—" else []
+        if possible != "—":
+            parts.append(f"待确认 {possible}")
+        holders.append(f"{name}　{'，'.join(parts)}")
+
+    if holders:
+        title = "补偿库存待核验" if needs_review else "今日剩余补偿"
+        return [f"{title}（按已结算战绩推断）", "\n".join(holders)]
+    return ["补偿库存待核验，发送【剩余补偿】查看已保存记录。"] if needs_review else []
 
 
 def carryover_report(records, config, now, period, *, player_id=None, status_hint=""):

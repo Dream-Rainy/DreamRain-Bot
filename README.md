@@ -160,6 +160,31 @@ uv run bot.py
 
 更新镜像或插件时，先备份数据库、停止旧 Bot，再执行迁移和检查，成功后启动。后台容器无法回答启动时的迁移确认提示，具体命令见[生产环境数据库迁移](docs/deployment.md#生产环境数据库迁移)。
 
+### 渲染字体
+
+会战报表、舞萌 B50／最近成绩图、舞萌曲卡和中二曲卡优先使用 MiSans Regular。下载小米的 MiSans 字体包，将其中的 `MiSans/ttf/MiSans-Regular.ttf` 放入宿主机的 `./runtime/fonts/misans/`，并在同一目录保存许可文件 `MiSans-LICENSE.pdf`。 [小米 MiSans 下载](https://hyperos.mi.com/font/download) · [字体许可](https://hyperos.mi.com/font-download/MiSans%E5%AD%97%E4%BD%93%E7%9F%A5%E8%AF%86%E4%BA%A7%E6%9D%83%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf)
+
+在 Compose 中将这个目录只读挂载到以下位置，并重建 Bot 和 Playwright 容器。路径以 Compose 文件所在目录为基准。
+
+| 服务 | `volumes` 条目 |
+| --- | --- |
+| Bot（会战报表） | `./runtime/fonts/misans:/app/src/plugins/priconne/fonts/misans:ro` |
+| Bot 和 Playwright（Chiffon HTML） | `./runtime/fonts/misans:/app/src/plugins/chiffon_bot/shared/render_templates/fonts/misans:ro` |
+
+直接运行 Bot 时，可将同一字体放在源码的 `src/plugins/priconne/fonts/misans/` 和 `src/plugins/chiffon_bot/shared/render_templates/fonts/misans/`。远端 Playwright 需要能读取 HTML 中相同的文件 URI。MiSans 文件由部署方下载，缺文件或缺字时沿用现有字体回退。
+
+Chiffon 原有的回退字体位于 `src/plugins/chiffon_bot/shared/render_templates/fonts/`，容器内对应 `/app/src/plugins/chiffon_bot/shared/render_templates/fonts/`。
+
+| 文件 | 来源 |
+| --- | --- |
+| `SourceHanSansCN-VF.ttf`、`思源黑体CN-Bold.otf` | [Adobe 思源黑体](https://github.com/adobe-fonts/source-han-sans) |
+| `Inter-VariableFont_opsz,wght.ttf` | [Inter](https://rsms.me/inter/) |
+| `NotoSansJP-VariableFont_wght.ttf` | [Google Fonts Noto Sans JP](https://fonts.google.com/specimen/Noto+Sans+JP) |
+| `GenSenRounded2-ttc/GenSenRounded2-TW-{EL,L,R,M,B,H}.ttf` | [ButTaiwan 源泉圆体](https://github.com/ButTaiwan/gensen-font) |
+| `FOT-NewRodinPro/FOT-NewRodinProN-{M,DB,B,EB,UB}.otf`、`FOT-Seurat Pro DB.otf` | [Fontworks](https://fontworks.co.jp/assets/files/downloadfont/03/Fontworks-fontname.pdf) |
+| `ヒラギノ角ゴ Pro W3.otf` | [SCREEN Hiragino](https://www.screen-hiragino.com/pdf/HIRAGINO_FontCollection_en.pdf) |
+| `arialbd.ttf` | [Microsoft Typography 的 Arial 字体说明](https://learn.microsoft.com/en-us/typography/font-list/arial) |
+
 ## 配置
 
 本地使用 `.env`，生产环境使用 `.env.prod`。QQ 应用、OneBot、管理员、数据库和 LXNS 的配置参见 [.env.example](.env.example) 与 [配置参考](docs/deployment.md#配置)。可选的搜索模型参见 [搜索配置](docs/song-search.md)。

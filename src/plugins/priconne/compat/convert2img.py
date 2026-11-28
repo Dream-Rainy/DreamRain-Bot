@@ -9,10 +9,11 @@ from .util import get_font
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 FONT_PATH = _PLUGIN_ROOT / "fonts" / "SourceHanSansCN-Medium.otf"
+MISANS_FONT_PATH = FONT_PATH.parent / "misans" / "MiSans-Regular.ttf"
 
 
 def _load_font(size: int = 24):
-    return get_font(size, [str(FONT_PATH)])
+    return get_font(size, [str(MISANS_FONT_PATH), str(FONT_PATH)])
 
 
 def _to_str_rows(data: Iterable[Iterable[object]]) -> list[list[str]]:

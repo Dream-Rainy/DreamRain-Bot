@@ -47,7 +47,7 @@ _WARM_IMAGES_JS = r"""async ({urls, budget, timeout, paint}) => {
   })]); } finally { clearTimeout(timer); }
 }"""
 _FONT_FACES = (
-    ('Inter', '100 900'), ('FOT-NewRodinPro', '500'), ('FOT-NewRodinPro', '600'),
+    ('MiSans', '400'), ('Inter', '100 900'), ('FOT-NewRodinPro', '500'), ('FOT-NewRodinPro', '600'),
     ('FOT-NewRodinPro', '700'), ('SourceHanSansCN', '250 900'), ('思源黑体', '700'), ('GenSenRounded2', '400'),
     ('GenSenRounded2', '700'), ('NotoSansJP', '100 900'), ('ヒラギノ角ゴ Pro W3', '300'),
 )

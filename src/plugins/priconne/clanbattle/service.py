@@ -534,4 +534,5 @@ async def query_report(bot, group_id, view, now=None, *, group_number=None):
     now, snapshot, online, still_bound = await recheck_scene(group_id, monitor_id, monitor, period, at=at)
     return finish(status_data(snapshot, online, now, period, group_number or group_id,
                               queues if online and still_bound else {}, records=records,
-                              monitor_name=monitor_name if snapshot.get("monitor_owner_uuid") == owner else None))
+                              monitor_name=monitor_name if snapshot.get("monitor_owner_uuid") == owner else None,
+                              config=config if bound and still_bound else None))

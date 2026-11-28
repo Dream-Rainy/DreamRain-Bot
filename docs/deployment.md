@@ -185,6 +185,7 @@ uv run python scripts/permissions.py export-v4 /path/to/current.v4.json
 
 `当前战报`、`会战复盘`、`今日出刀` 等报表按群 UUID 读取。活动期内，新官方群的群主或管理员可发送【开启本期登记】，成员可在离线时预约、挂树、留言申请和取消。伤害申报使用本期 120 秒内的在线监控。已核验双协议群沿用所选 Bot 的响应路由。名册由会战监控或已认领群提供。适配的插件可用 `src.plugins.platform_adapter.identity.subjects_for_event(bot, event)` 取得用户和群 UUID。游戏角色继续使用游戏 UID。
 
+
 **纯官方新用户和新群**
 
 - 好友私聊发送 `/acc.bind` 开始 LXNS OAuth 授权，也可以直接发送 `/acc.bind <舞萌好友码>`。用 `/acc.list` 查看绑定和默认账号。好友身份与群成员身份各自建档。
@@ -293,6 +294,8 @@ OPENID_MAIL={"host":"smtp.example.org","port":465,"sender":"bot@example.org","pa
 
 合刀可直接发送 `cal 700 30s`、`合刀 700 30s` 或 `尾刀计算 700 30s`。官方端也支持会战帮助、档线、催刀、KPI、播报设置和管理员出刀修正。环奈笔记支持日程及 Wiki 查询，原需 @ 的角色查询继续需要 @。竞技场截图可和 `bjjc`、`tjjc` 或 `rjjc` 同发，也可由同一成员在原会话的 60 秒窗口内补发。 `mai.pic` 支持附图和协议已解析的引用图片。
 
+
+
 群主或管理员可在本群发送 `清空KPI` 查看本群修正条数。同一人须在两分钟内在本群发送 `清空KPI 确认 <确认码>`。确认时复核群角色与预览的修正内容，只清理本群 KPI 修正。两端同群由已选定的 Bot 处理。
 
 ### 官方好友私聊维护
@@ -345,7 +348,7 @@ docker logs playwright --tail 30
 
 本地 Windows 可用同版本 Node Playwright 执行 `node tools/playwright_server.cjs`，启用 GPU 时使用 ANGLE/D3D11；Linux 使用 Vulkan 参数。服务端按自己的操作系统选择参数，远程 `HTMLRENDER_CONNECT` 不受 bot 的 `htmlrender_browser_args` 控制。其他平台可使用默认/软件路径；本轮未验证 macOS 硬件加速。
 
-镜像将 Inter、NotoSansJP、Hiragino W3、FOT NewRodin M/DB/B、思源 CN Bold、思源 CN 可变字体（`SourceHanSansCN-VF.ttf`）和修复后的六个 GenSen TW 字重注册为系统字体。辅助中文使用思源 CN 可变字体，歌曲标题和曲师保留原字体。模板优先 `local()`，缺少系统字体时回退到同一字体文件 URL；复用现有同页字体预热。原 GenSen TTC 的损坏 cmap 已修复为保留完整 TW 字形的 TTF，可核对或重新生成：
+镜像将 Inter、NotoSansJP、Hiragino W3、FOT NewRodin M/DB/B、思源 CN Bold、思源 CN 可变字体（`SourceHanSansCN-VF.ttf`）和修复后的六个 GenSen TW 字重注册为系统字体。Chiffon 卡片优先加载 Bot 和 Playwright 两端只读挂载的 MiSans Regular。原有字体用于缺文件或缺字时回退，仍可通过 `local()` 或字体文件 URL 加载。模板和预热使用同一份字体声明。MiSans 文件来源和挂载路径见 [README 渲染字体](../README.md#渲染字体)。原 GenSen TTC 的损坏 cmap 已修复为保留完整 TW 字形的 TTF，可核对或重新生成：
 
 ```bash
 uv run python tools/repair_gensen_fonts.py --check

@@ -67,7 +67,7 @@ from ..pcrclient import ApiException, RETRYABLE_SERVER_ERROR_STATUS, _is_network
 
 help_text = '''
 查看进度
-【状态】监控人、五王血条、现场人数与当前提示
+【状态】监控人、五王血条、现场人数与剩余补偿提示
 【boss状态】状态图及申请、挂树明细
 【今日刀表 / 今日出刀】按刀数分组查看成员与人数
 【剩余补偿 / 查补偿】查看今日补偿库存；【我的补偿】【查补偿 @成员】查看个人
@@ -81,7 +81,7 @@ help_text = '''
 【申请出刀 3 完整 1000万】申报预计伤害，可追加留言
 【申请出刀 3 补偿60秒 450万】申报补偿刀；血量变化后重新申请
 【申请出刀 3 留言】【取消申请】普通申请与取消
-【预约 3 [周目] [留言]】周目、留言可省略
+【预约 3 [周目] [留言]】省略周目默认约该王下一轮。没有可用进度时请指定周目
 【预约表】【取消预约 王号】查看与取消预约；监控到王时由本群选定的 Bot 提醒
 【挂树 3】【查树】【下树】登记、查看与取消挂树；监控确认击破后自动下树
 【sl】【sl?】记录与查询今日SL
@@ -883,7 +883,7 @@ async def _send_battle_status(bot, ev, details=False):
             or snapshot.get("monitor_owner_uuid") != owner):
         monitor_name = None
     image = await timed_to_thread("render", status_report, snapshot, online, now, period, ev.group_id,
-                                  queues, names, details, records, monitor_name)
+                                  queues, names, details, records, monitor_name, config if bound else None)
     await _send_report(bot, ev, image)
 
 
@@ -923,11 +923,20 @@ async def subscirbe(bot, ev):
     uid = ev.user_id
     match = ev['match']
     boss = int(match.group(1))
-    lap = int(match.group(2)[1:]) if match.group(2) else 0
 
     if boss > 5 or boss < 1:
         await bot.send(ev, "不约，滚")
         return
+
+    if lap_arg := match.group(2):
+        lap = int(lap_arg)
+    else:
+        snapshot, online = await _report_context(group_id, int(time.time()), period)
+        bosses = snapshot_bosses(snapshot) if online else None
+        if not bosses or bosses[boss - 1]["lap_num"] < 1:
+            await bot.send(ev, f"暂无本期有效进度，请指定周目，例如【预约 {boss} 42】。", at_sender=True)
+            return
+        lap = bosses[boss - 1]["lap_num"] + 1
 
     subDao = SubscribeDao(group_id)
     if text := match.group(3):
@@ -939,7 +948,8 @@ async def subscirbe(bot, ev):
         await bot.send(ev, str(exc), at_sender=True)
         return
     if saved:
-        await bot.send(ev, '预约成功', at_sender=True)
+        target = f"{lap}周目{boss}王" if lap else f"{boss}王（不限周目）"
+        await bot.send(ev, f"预约成功，目标 {target}。", at_sender=True)
     else:
         await bot.send(ev, '预约失败', at_sender=True)
 

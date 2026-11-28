@@ -262,6 +262,73 @@ async def test_should_create_a_native_delivery_route_when_an_official_group_open
 
 
 @pytest.mark.parametrize("provider", ["qq", "onebot"])
+async def test_should_notify_an_implicit_reservation_when_the_next_lap_arrives(registration, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from src.platform_identity import ProviderAlias
+    from src.plugins.priconne import clanbattle
+    from src.plugins.priconne.clanbattle import reminders, sql
+
+    # Arrange a live 42nd lap with a challengeable boss at low HP.
+    send, sessions, _, _ = registration
+    await send("开启本期登记", role="admin", provider=provider)
+    async with sessions() as db:
+        room = await db.scalar(select(ProviderAlias.subject).where(ProviderAlias.kind == "group"))
+    period = await clanbattle.get_period()
+    monitor = await clanbattle.monitor_group(room)
+    now = int(time.time())
+    bosses = [dict(order=i, lap_num=42, stage="D", current_hp=1, max_hp=200,
+                   available=True, fighter_num=0) for i in range(1, 6)]
+    snapshot = dict(time=now, clan_battle_id=period.id, bosses=bosses)
+    monkeypatch.setattr(clanbattle, "run_group", {monitor: {"snapshot": snapshot}})
+    monkeypatch.setattr(clanbattle, "clanbattle_info", {monitor: SimpleNamespace(loop_check=True, event=period)})
+
+    async def poll(lap, hp):
+        top = dict(clan_battle_id=period.id, lap_num=lap, damage_history=[],
+                   boss_info=[dict(order_num=3, lap_num=lap, current_hp=hp)])
+        return await reminders.observe(room, period, top, time.time_ns() // 1_000)
+
+    # Act through the command and through the actual arrival observer.
+    [reply] = await send("预约 3", provider=provider)
+    current = await poll(42, 1)
+    saved = await sql.SubscribeDao(room).get_subscriber(3)
+    next_lap = await poll(43, 200)
+    repeated = await poll(43, 200)
+
+    # Assert that only the next occurrence consumes the reservation.
+    assert current is None, "当前残血王提前触发了下一轮预约"
+    assert "43周目3王" in reply and [item[1] for item in saved] == [43]
+    assert (next_lap, repeated) == (room, None)
+    assert await sql.SubscribeDao(room).get_subscriber(3) == []
+
+
+async def test_should_ask_for_an_explicit_lap_when_registration_has_no_live_progress(registration):
+    from sqlalchemy import select
+
+    from src.platform_identity import ProviderAlias
+    from src.plugins.priconne.clanbattle import sql
+
+    # Arrange an opened registration window without a monitor.
+    send, sessions, _, _ = registration
+    await send("开启本期登记", role="admin")
+    async with sessions() as db:
+        room = await db.scalar(select(ProviderAlias.subject).where(ProviderAlias.kind == "group"))
+
+    # Act
+    [reply] = await send("预约 3")
+    unknown_target = await sql.SubscribeDao(room).get_subscriber(3)
+    [explicit_reply] = await send("预约 3 43")
+
+    # Assert
+    assert "请指定周目" in reply and unknown_target == []
+    assert "预约成功" in explicit_reply
+    assert [item[1] for item in await sql.SubscribeDao(room).get_subscriber(3)] == [43]
+
+
+@pytest.mark.parametrize("provider", ["qq", "onebot"])
 async def test_should_refuse_private_or_unauthorized_open_and_keep_period_unset(registration, provider):
     from sqlalchemy import select
     from src.plugins.priconne.clanbattle.ownership import BattleProfile
@@ -765,6 +832,72 @@ async def test_boss_status_reuses_the_monitor_members_profile_for_the_queue(regi
     # Assert the same current nickname appears in both sections and only one QQ lookup was needed.
     assert replies == ["图片"] and drawn.count("群内监控人") == 2
     assert profiles == [("group-007", "member-A")]
+
+
+async def test_should_show_current_game_day_carryover_holders_in_the_status_footer(registration, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from PIL import ImageDraw
+    from sqlalchemy import select
+
+    from src.platform_identity import ProviderAlias
+    from src.plugins.priconne import clanbattle
+    from src.plugins.priconne.clanbattle.carryover import game_day_start
+    from src.plugins.priconne.clanbattle.ownership import BattleProfile
+    from src.plugins.priconne.clanbattle.service import query_report
+    from src.plugins.priconne.orm.models import Record
+    from tests.unit.plugins.priconne.clanbattle.test_settlement import row
+
+    # Arrange a confirmed 60s carry, a possible 90s carry, and a carry from before 05:00.
+    send, sessions, official, _ = registration
+    await send("开启本期登记", role="admin")
+    period = await clanbattle.get_period()
+    day = game_day_start(int(time.time()))
+    now = max(int(time.time()), day + 10)
+    monkeypatch.setattr(time, "time", lambda: now)
+    records = [
+        row(1, uid=1, raw=100, actual=100, used=50, moment=day + 1),
+        row(2, uid=2, raw=100, actual=100, used=20, moment=day + 2),
+        row(3, uid=2, raw=40, actual=40, killed=False, moment=day + 3),
+        row(4, uid=3, raw=100, actual=100, used=50, moment=day - 1),
+    ]
+    async with sessions.begin() as db:
+        room = await db.scalar(select(ProviderAlias.subject).where(ProviderAlias.kind == "group"))
+        profile = await db.get(BattleProfile, room)
+        profile.config = {**profile.config, "member_by_id": {"1": "持有人甲", "2": "持有人乙", "3": "昨日成员"},
+                          "record_coverage": dict(event_id=period.id, start=period.start, through=now, complete=True)}
+        for record in records:
+            fields = {column.name: record.get(column.name, 0) for column in Record.__table__.columns
+                      if column.name not in {"id", "group_id"}}
+            db.add(Record(group_id=room, **fields))
+    bosses = [dict(order=i, lap_num=42, stage="D", current_hp=100, max_hp=200,
+                   available=True, fighter_num=0) for i in range(1, 6)]
+    snapshot = dict(time=now, clan_battle_id=period.id, bosses=bosses, records_synced_at=now, record_sync_ok=True)
+    monkeypatch.setattr(clanbattle, "run_group", {room: {"snapshot": snapshot}})
+    monkeypatch.setattr(clanbattle, "clanbattle_info", {room: SimpleNamespace(loop_check=True, event=period)})
+    drawn = []
+    draw_text = ImageDraw.ImageDraw.text
+
+    def record_text(draw, xy, text, *args, **kwargs):
+        drawn.append(text)
+        return draw_text(draw, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", record_text)
+
+    # Act through the group image and the web status response.
+    replies = await send("状态", full_group=True)
+    web = await query_report(official, room, "status", now=now)
+    snapshot["record_sync_ok"] = False
+    stale_web = await query_report(official, room, "status", now=now)
+
+    # Assert both footers show today's holders, with ambiguity and stale coverage visible.
+    assert replies == ["图片"]
+    for footer in ("\n".join(drawn[drawn.index("提示"):]), str(web["sections"][-1])):
+        assert "持有人甲" in footer and "60s×1" in footer
+        assert "持有人乙" in footer and "90s×0～1" in footer and "待确认" in footer
+        assert "昨日成员" not in footer
+    assert "补偿库存待核验" in str(stale_web["sections"][-1])
 
 
 async def test_should_accept_official_damage_only_against_the_linked_groups_fresh_snapshot(registration, monkeypatch):
