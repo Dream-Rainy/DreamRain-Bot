@@ -188,4 +188,3 @@ async def test_should_keep_the_serving_v3_file_and_rejected_v4_edits_intact(perm
     assert source.read_text() == legacy
     assert json.loads(exported.read_text()) == first
     assert json.loads((tmp_path / "permissions.v4.current.json").read_text())["plugins"] == {}
-

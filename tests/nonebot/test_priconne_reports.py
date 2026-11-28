@@ -68,7 +68,7 @@ async def test_ended_event_keeps_same_period_reference_and_never_reads_live_queu
     monkeypatch.setattr(clanbattle, "ApplyDao", unexpected_queue)
     monkeypatch.setattr(reports, "_report_image", lambda title, metadata, cards, sections, note: tables.append(sections[0][2]) or "表格")
     async with app.test_matcher(_legacy_matcher(clanbattle.command_center)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("会战指挥台", 204))
     assert ranges == [(battle_schedule.start, battle_schedule.end)]
     assert "已结束" in sent[0] and "整期15刀" in sent[0] and "近7" not in sent[0]
@@ -79,6 +79,13 @@ from nonebot.adapters.onebot.v11 import Adapter, Bot, PrivateMessageEvent, Messa
 from nonebot.matcher import matchers
 
 from tests.nonebot.test_arcade_queries import _group_event
+
+
+def _report_bot(ctx):
+    # These matcher tests drive events directly. Connection hooks can outlive the fixture database.
+    return ctx.create_bot(
+        base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000", auto_connect=False,
+    )
 
 
 def _legacy_matcher(func):
@@ -120,7 +127,7 @@ async def test_current_battle_report_sends_verified_damage_and_marks_missing_par
     monkeypatch.setattr(clanbattle, "get_cbreport", render)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     async with app.test_matcher(_legacy_matcher(clanbattle.get_report)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("当前战报", 701))
     assert rendered[0][1:] == (100, 450)
     assert "1条实际扣血待核验" in sent[0] and "[CQ:image" in sent[0]
@@ -169,7 +176,7 @@ async def test_registration_queries_send_images_and_keep_member_lookup_failure_s
     monkeypatch.setattr(compat.LegacyBot, "get_group_member_info", member)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     async with app.test_matcher(_legacy_matcher(getattr(clanbattle, handler))) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 510))
     assert looked_up == [123] and len(sent) == 1
     assert sent[0].startswith("[CQ:image,file=base64://") and "[CQ:at" not in sent[0]
@@ -210,7 +217,7 @@ async def test_registration_queries_do_not_read_old_period_data(
     monkeypatch.setattr(reports, "_report_image", lambda *args: captured.append(args) or "[CQ:image,file=test.png]")
     handler = clanbattle.formsubscribe if command == "预约表" else clanbattle.tree_list
     async with app.test_matcher(_legacy_matcher(handler)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 511))
     assert sent == ["[CQ:image,file=test.png]"]
     assert ("会战复盘" if condition == "ended" else "绑定本期") in str(captured)
@@ -246,7 +253,7 @@ async def test_reservation_query_rechecks_period_binding_after_member_lookup(cur
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     monkeypatch.setattr(reports, "_report_image", lambda *args: captured.append(args) or "[CQ:image,file=test.png]")
     async with app.test_matcher(_legacy_matcher(clanbattle.formsubscribe)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("预约表", 512))
     assert "过渡中的旧登记" not in str(captured) and "绑定本期" in str(captured)
 
@@ -284,7 +291,7 @@ async def test_review_commands_load_and_send_scoped_pages(report_group_uuid, app
     monkeypatch.setattr(clanbattle, "render_review", render)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     async with app.test_matcher(_legacy_matcher(clanbattle.battle_review)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 404))
     assert ranges == [(battle_schedule.start, battle_schedule.end)]
     assert rendered == pages and len(sent) == len(pages)
@@ -332,7 +339,7 @@ async def test_report_commands_render_roster_even_without_records(report_group_u
     monkeypatch.setattr(clanbattle, "clanbattle_info", {})
     monkeypatch.setattr(reports, "_report_image", render)
     async with app.test_matcher(_legacy_matcher(getattr(clanbattle, handler))) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 91))
     assert len(sent) == 1 and expected == titles[0] and "[CQ:image" in sent[0]
     if handler == "today_state":
@@ -368,7 +375,7 @@ async def test_command_center_excludes_old_event_snapshot(report_group_uuid, app
     monkeypatch.setattr(clanbattle, "run_group", {})
     monkeypatch.setattr(clanbattle, "clanbattle_info", {})
     async with app.test_matcher(_legacy_matcher(clanbattle.command_center)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("会战指挥台", 92))
     assert len(sent) == 1 and sent[0].type == "text"
     assert "旧周目进度" not in str(sent[0]) and "缺少结构化状态" in str(sent[0])
@@ -422,7 +429,7 @@ async def test_command_center_renders_current_queues_and_keeps_cq_comments_as_te
     _patch_report_reader(monkeypatch, clanbattle, Queues)
     monkeypatch.setattr(reports, "_report_image", lambda title, metadata, cards, sections, note: tables.append(sections[0][2]) or "表格")
     async with app.test_matcher(_legacy_matcher(clanbattle.command_center)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("会战指挥台", 94))
     assert len(sent) == 2 and "监控：在线" in sent[0]
     assert len(tables) == 1 and tables[0][0][2] == "战0 申1 约0/1 树0"
@@ -450,7 +457,7 @@ async def test_private_report_does_not_read_group_data(app, monkeypatch, command
     monkeypatch.setattr(clanbattle, "ApplyDao", unexpected_read)
     monkeypatch.setattr(clanbattle, "TreeDao", unexpected_read)
     async with app.test_matcher(_legacy_matcher(getattr(clanbattle, handler))) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         event = PrivateMessageEvent(time=1, self_id=10000, post_type="message", sub_type="friend",
                                     user_id=123, message_type="private", message_id=93,
                                     message=Message(command), raw_message=command, font=0,
@@ -535,7 +542,7 @@ async def test_status_matchers_send_image_and_keep_each_boss_count_and_name_fall
 
     async def query():
         async with app.test_matcher(_legacy_matcher(handler)) as ctx:
-            bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+            bot = _report_bot(ctx)
             ctx.receive_event(bot, _group_event(command, 410))
 
     # Act. Hold the battle-record provider until the member provider is reached.
@@ -593,7 +600,7 @@ async def test_status_can_request_the_monitor_name_while_the_queue_read_is_pendi
 
     async def run_status():
         async with app.test_matcher(_legacy_matcher(clanbattle.daostate)) as ctx:
-            bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+            bot = _report_bot(ctx)
             ctx.receive_event(bot, _group_event("状态", 411))
 
     # Act. The ordinary status report only needs the queue later, when the image is built.
@@ -642,7 +649,7 @@ async def test_stopped_status_restores_last_monitor_but_never_leaks_other_period
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     monkeypatch.setattr(reports, "_report_image", lambda *args: captured.append(args) or "[CQ:image,file=test.png]")
     async with app.test_matcher(_legacy_matcher(clanbattle.daostate)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("状态", 712))
     assert sent == ["[CQ:image,file=test.png]"]
     monitor = captured[0][3][0]
@@ -676,7 +683,7 @@ async def test_status_query_never_reads_unavailable_period_queues(
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     monkeypatch.setattr(reports, "_report_image", lambda title, metadata, cards, sections, note: captured.append(sections) or "[CQ:image,file=test.png]")
     async with app.test_matcher(_legacy_matcher(clanbattle.bosstate)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event("boss状态", 411))
     assert sent == ["[CQ:image,file=test.png]"]
     assert "申请与挂树" not in str(captured)
@@ -708,7 +715,7 @@ async def test_application_saves_target_binding_and_keeps_comment_as_plain_text(
     monkeypatch.setattr(clanbattle, "ApplyDao", Applications)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     async with app.test_matcher(_legacy_matcher(clanbattle.apply)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         text = "申请出刀 3 补偿60秒 450万 [CQ:at,qq=all]"
         event = _group_event(text, 201)
         event.message = Message(MessageSegment.text(text))
@@ -747,7 +754,7 @@ async def test_offline_legacy_application_works_but_damage_declaration_requires_
     monkeypatch.setattr(clanbattle, "ApplyDao", Applications)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     async with app.test_matcher(_legacy_matcher(clanbattle.apply)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 202))
     assert saved == ([] if saved_expected is None else [saved_expected])
     assert len(sent) == 1
@@ -818,7 +825,7 @@ async def test_unified_command_center_uses_declarations_and_rechecks_snapshot(
     _patch_report_reader(monkeypatch, clanbattle, Queues)
     monkeypatch.setattr(reports, "_report_image", lambda title, metadata, cards, sections, note: tables.append(sections[0][2]) or "表格")
     async with app.test_matcher(_legacy_matcher(clanbattle.command_center)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 203))
     assert len(sent) == 2 and sent[1].type == "text"
     assert "[CQ:at,qq=all]" in sent[1].data["text"] and "[出刀申报]" not in sent[1].data["text"]
@@ -879,7 +886,7 @@ async def test_member_registration_permissions_and_identity_uniqueness(
     if mention is not None:
         event.message += MessageSegment.at(mention)
     async with app.test_matcher(_legacy_matcher(clanbattle.member_registration)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id='10000')
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, event)
     assert saved == ([] if expected is None else [expected])
     assert len(renamed) == (0 if expected is None else 1)
@@ -941,7 +948,7 @@ async def test_dispatch_command_joins_game_ids_and_requires_fresh_record_sync(cu
     monkeypatch.setattr(compat.LegacyBot, 'get_group_member_info', member)
     monkeypatch.setattr(compat.LegacyBot, 'send', send)
     async with app.test_matcher(_legacy_matcher(clanbattle.command_center)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id='10000')
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event('会战指挥台', 302))
     assert len(sent) == 2 and '调度附图' in sent[0]
     assert captured[0]['ready'] is not stale
@@ -973,7 +980,7 @@ async def test_member_registration_write_failure_preserves_existing_links(tmp_pa
     monkeypatch.setattr(clanbattle.os, 'replace', lambda *args: replacements.append(args))
     monkeypatch.setattr(compat.LegacyBot, 'send', send)
     async with app.test_matcher(_legacy_matcher(clanbattle.member_registration)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id='10000')
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event('登记会战成员 1', 303))
     assert not replacements and original == {'789': '2'}
     assert len(sent) == 1 and '原登记已保留' in sent[0]
@@ -1016,7 +1023,7 @@ async def test_carry_queries_send_real_images_or_scoped_personal_text(
     if mention is not None:
         event.message += MessageSegment.at(mention)
     async with app.test_matcher(_legacy_matcher(clanbattle.query_carry_inventory)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id='10000')
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, event)
     assert len(sent) == 1 and ranges == [(int(clanbattle.pcr_date(now).timestamp()), now+1)]
     if target is None:
@@ -1054,7 +1061,7 @@ async def test_carry_queries_reject_unready_identity_and_period_before_reading_r
     if condition == 'at_all':
         event.message += MessageSegment.at('all')
     async with app.test_matcher(_legacy_matcher(clanbattle.query_carry_inventory)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id='10000')
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, event)
     expected = dict(unlinked='登记会战成员', foreign='尚未绑定本期', ended='当前没有本期可用补偿', at_all='不能@全体')
     assert len(sent) == 1 and expected[condition] in sent[0]
@@ -1076,7 +1083,7 @@ async def test_broadcast_commands_enforce_permissions_and_persist_settings(app, 
     event = _group_event(command, 600)
     event.sender.role = role
     async with app.test_matcher(_legacy_matcher(clanbattle.manage_broadcast)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, event)
     path = tmp_path / "push_settings.json"
     if expected is None:
@@ -1099,7 +1106,7 @@ async def test_rankline_query_matcher_sends_real_image_and_rejects_bad_input(app
     monkeypatch.setattr(clanbattle, "get_rank_lines", data)
     monkeypatch.setattr(compat.LegacyBot, "send", send)
     async with app.test_matcher(_legacy_matcher(clanbattle.query_rankline)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, _group_event(command, 601))
     assert len(sent) == 1
     if valid:
@@ -1122,7 +1129,7 @@ async def test_correct_knife_requires_admin_and_passes_real_actor(app, monkeypat
     event = _group_event('修正出刀 101 '+word, 1450)
     event.sender.role = 'admin' if admin else 'member'
     async with app.test_matcher(_legacy_matcher(clanbattle.correct_dao)) as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id='10000')
+        bot = _report_bot(ctx)
         ctx.receive_event(bot, event)
     assert bool(saved) is (admin and bool(word))
     assert ('修改成功' if word else '请明确刀型') in sent[0] if admin else '仅群管理员' in sent[0]

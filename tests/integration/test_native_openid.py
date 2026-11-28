@@ -333,4 +333,3 @@ async def test_should_apply_the_verified_qq_to_scopes_manually_linked_before_a_l
     await links.confirm_account(challenge, private)
 
     assert [await links.legacy_user(who) for who in (private, member, unrelated)] == ["34567", "34567", None]
-

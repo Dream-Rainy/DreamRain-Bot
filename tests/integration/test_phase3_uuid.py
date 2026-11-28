@@ -313,5 +313,3 @@ async def test_should_isolate_equal_provider_ids_from_different_apps_until_verif
     current = await links.account_identity(bots[1], event)
 
     assert [a.account_key for a in await client.data.users.list_lxns_accounts(current)] == ["maimai:123456"]
-
-
