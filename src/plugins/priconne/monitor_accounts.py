@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from nonebot import logger
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 
 from src.platform_identity import ProviderAlias, active, serialize_sqlite
 from src.plugins.platform_adapter import identity
@@ -326,11 +326,31 @@ async def open_challenge(owner, scope, attempt, url, *, ttl):
     return token
 
 
+def _pending_challenge_conditions(scope, now):
+    return (
+        LoginChallenge.scope == scope,
+        LoginChallenge.expires > now,
+        LoginChallenge.answer.is_(None),
+    )
+
+
 async def pending_challenges(owner, scope):
     async with identity.get_session() as db, db.begin():
         owner = await active(db, owner, "user", lock=False)
-        return (await db.execute(select(LoginChallenge.token, LoginChallenge.url).filter_by(owner=owner, scope=scope)
-                                 .where(LoginChallenge.expires > int(time.time()), LoginChallenge.answer.is_(None)))).all()
+        now = int(time.time())
+        rows = await db.execute(
+            select(LoginChallenge.token, LoginChallenge.url, LoginChallenge.expires)
+            .filter_by(owner=owner).where(*_pending_challenge_conditions(scope, now))
+        )
+        return [(token, url, expires - now) for token, url, expires in rows]
+
+
+async def count_pending_challenges(scope) -> int:
+    async with identity.get_session() as db:
+        result = await db.execute(
+            select(func.count(LoginChallenge.token)).where(*_pending_challenge_conditions(scope, int(time.time())))
+        )
+        return result.scalar_one()
 
 
 async def answer_challenge(owner, scope, token, answer):

@@ -8,7 +8,8 @@ from uuid import uuid4
 
 import httpx
 from nonebot import get_driver, logger, on_command
-from nonebot.adapters import Message
+from nonebot.adapters import Bot, Message
+from nonebot.adapters.qq import Bot as QQBot
 from nonebot.params import CommandArg
 
 from src.plugin_adapters.context import BOT_ADMIN
@@ -26,6 +27,9 @@ captcha_header = {
 _captcha_auto = config.priconne_captcha_auto
 _captcha_local = config.priconne_captcha_local
 _pending: dict[str, "ManualCaptchaRequest"] = {}
+_PERSONAL_VERIFICATION_HINT = (
+    "会战账号如需验证，请持有人在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
+)
 
 
 @dataclass
@@ -36,6 +40,19 @@ class CaptchaContext:
     owner: str | None = None
     scope: str | None = None
     prompt: Callable[[str], Awaitable[None]] | None = None
+
+
+def private_scope(bot: Bot) -> str:
+    protocol = "qq" if isinstance(bot, QQBot) else "onebot"
+    return f"{protocol}:{bot.self_id}:private"
+
+
+def personal_verification_prompt(token: str, url: str, remaining_seconds: int) -> str:
+    return (
+        f"请在 {remaining_seconds} 秒内打开链接完成会战账号验证。\n"
+        f"{url}\n"
+        f"完成后在本好友私聊发送 /priconne.validate {token} <验证结果>。"
+    )
 
 
 @dataclass
@@ -203,7 +220,7 @@ async def manual_captcha_verifier(ctx: CaptchaContext | None = None):
         token = await accounts.open_challenge(ctx.owner, ctx.scope, attempt, url, ttl=ttl)
         try:
             if ctx.prompt:
-                await ctx.prompt(f"请本人完成验证：{url}\n在原好友私聊发送 /priconne.validate {token} <人工验证结果>")
+                await ctx.prompt(personal_verification_prompt(token, url, ttl))
             async with asyncio.timeout(ttl):
                 while True:
                     answer = await accounts.challenge_answer(token, attempt)
@@ -269,17 +286,23 @@ register_feature(captcha_mode, "management", stateless=True)
 
 
 @captcha_mode.handle()
-async def handle_captcha_mode(args: Message = CommandArg()):
+async def handle_captcha_mode(bot: Bot, args: Message = CommandArg()):
+    from .monitor_accounts import count_pending_challenges
+
     arg = args.extract_plain_text().strip().lower()
     if arg in ("auto", "自动", "on", "true", "1"):
         set_captcha_auto(True)
-        await captcha_mode.finish("priconne 过码已切换为自动优先")
+        await captcha_mode.finish(f"旧登录入口已切换为自动优先。\n{_PERSONAL_VERIFICATION_HINT}")
     if arg in ("manual", "手动", "off", "false", "0"):
         set_captcha_auto(False)
-        await captcha_mode.finish("priconne 过码已切换为手动")
+        await captcha_mode.finish(f"旧登录入口已切换为手动。\n{_PERSONAL_VERIFICATION_HINT}")
 
-    mode = "自动(本地+远程)" if is_captcha_auto_enabled() else "手动"
-    if is_captcha_auto_enabled() and not _captcha_local:
-        mode = "自动(仅远程)"
-    pending = ", ".join(sorted(_pending)) or "无"
-    await captcha_mode.finish(f"priconne 当前过码模式：{mode}；等待中：{pending}")
+    mode = "手动"
+    if is_captcha_auto_enabled():
+        mode = "自动优先（本地和远程）" if _captcha_local else "自动优先（远程）"
+    pending = await count_pending_challenges(private_scope(bot))
+    await captcha_mode.finish(
+        f"旧登录入口过码模式为{mode}。\n"
+        f"当前 Bot 有 {pending} 项会战账号待本人验证。\n"
+        f"{_PERSONAL_VERIFICATION_HINT}"
+    )

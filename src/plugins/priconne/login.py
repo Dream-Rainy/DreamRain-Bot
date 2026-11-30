@@ -1,7 +1,7 @@
 from nonebot import on_message
 from nonebot.adapters import Bot, Event
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
-from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.rule import Rule
 
 from src.command_syntax import strip_command_start
@@ -9,7 +9,7 @@ from src.plugin_routing import register_feature
 from src.plugins.platform_adapter.identity import subjects_for_event
 from src.plugins.platform_adapter.sender import send_to_event
 
-from .captcha import CaptchaContext, create_captcha_verifier
+from .captcha import CaptchaContext, create_captcha_verifier, personal_verification_prompt, private_scope
 from . import monitor_accounts as accounts
 from .credentials import CredentialKeyError
 from .pcrclient import pcrclient, bsdkclient
@@ -36,11 +36,6 @@ async def query(acccount_info, is_force=False, captcha_context: CaptchaContext |
         return client
     except Exception as e:
         raise Exception(f"登录失败：{e}") from e
-
-
-def private_scope(bot):
-    protocol = "qq" if isinstance(bot, QQBot) else "onebot"
-    return f"{protocol}:{bot.self_id}:private"
 
 
 def is_account_command(text):
@@ -93,7 +88,13 @@ async def account_action(bot: Bot, event: Event):
                 await reply("用法：会战账号 默认 账号编号")
         elif not args:
             pending = await accounts.pending_challenges(member.user, scope)
-            await reply("\n".join(f"{token} {url}" for token, url in pending) or "本会话没有待处理验证码。")
+            if pending:
+                await reply("\n\n".join(personal_verification_prompt(token, url, seconds) for token, url, seconds in pending))
+            else:
+                await reply(
+                    "本会话没有待处理的会战验证码。请在处理本次登录的 Bot 好友私聊查询。"
+                    "若已超时，请重新发起绑定或出刀监控。"
+                )
         elif len(args) == 2:
             await accounts.answer_challenge(member.user, scope, args[0], args[1])
             await reply("本次登录的验证码已提交。")

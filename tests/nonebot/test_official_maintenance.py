@@ -380,8 +380,40 @@ async def test_should_control_existing_captcha_mode_from_official_friend_chat(ma
         captcha.set_captcha_auto(before)
 
     # Assert both the action receipt and the new status.
-    assert replies == ["priconne 过码已切换为手动"]
-    assert len(status) == 1 and "当前过码模式：手动" in status[0]
+    assert replies == [
+        "旧登录入口已切换为手动。\n"
+        "会战账号如需验证，请持有人在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
+    ]
+    assert status == [
+        "旧登录入口过码模式为手动。\n"
+        "当前 Bot 有 0 项会战账号待本人验证。\n"
+        "会战账号如需验证，请持有人在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
+    ]
+
+
+async def test_should_count_only_current_bot_unanswered_active_captcha_tasks(
+    maintenance_chat, uuid_storage,
+):
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.priconne import monitor_accounts as accounts
+
+    # Arrange four tasks that differ in application, expiry or submission state.
+    async with uuid_storage.begin() as db:
+        owner = await resolve(db, ProviderKey.onebot("user", "123"))
+    scope = "qq:test-app:private"
+    link = "https://example.test/verification"
+    active = await accounts.open_challenge(owner, scope, "active", link, ttl=120)
+    await accounts.open_challenge(owner, "qq:other-app:private", "other-app", link, ttl=120)
+    submitted = await accounts.open_challenge(owner, scope, "submitted", link, ttl=120)
+    await accounts.answer_challenge(owner, scope, submitted, "fixture-proof")
+    await accounts.open_challenge(owner, scope, "expired", link, ttl=0)
+
+    # Act.
+    [status] = await maintenance_chat("/priconne.captcha")
+
+    # Assert.
+    assert "当前 Bot 有 1 项会战账号待本人验证。" in status.splitlines()
+    assert active not in status and link not in status
 
 
 async def test_should_set_onebot_tarot_forwarding_from_official_friend_chat(

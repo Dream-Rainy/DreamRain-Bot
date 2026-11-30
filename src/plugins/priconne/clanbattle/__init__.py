@@ -34,10 +34,10 @@ from src.plugins.platform_adapter.identity import registration_target
 from src.plugins.platform_adapter.sender import check_push_protocol, connected_onebots, group_address, group_destination, send_bound_group, send_group
 from src.request_timing import timed_stage, timed_to_thread
 
-from ..captcha import CaptchaContext
+from ..captcha import CaptchaContext, private_scope
 from ..compat import LegacyBot, Service, priv, on_startup, Message, MessageSegment
 from .. import monitor_accounts as accounts, pcrclient, storage
-from ..login import private_scope, query
+from ..login import query
 from ..util.tools import load_config, write_config, safe_send, check_client, DATA_PATH, stage_dict
 from . import ownership, reminders, sql
 from .base import *
@@ -1918,7 +1918,11 @@ async def _import_registry(period_id):
 
 def _monitor_login_context(lease, bot):
     async def waiting(_private_prompt):
-        await accounts.mark(lease, "等待监控账号持有人在原 Bot 好友私聊发送 /priconne.validate 完成人工验证。")
+        bot_name = "官方 QQ Bot" if isinstance(bot, QQBot) else "OneBot"
+        await accounts.mark(
+            lease,
+            f"等待监控账号持有人在 {bot_name} 的好友私聊发送 /priconne.validate 完成验证。",
+        )
     return CaptchaContext(owner=lease.owner, scope=private_scope(bot), prompt=waiting)
 
 
