@@ -292,23 +292,3 @@ async def test_official_link_preview_inherits_a_legacy_group_blocklist(
     [(path, body)] = requests
     assert path == "/v2/groups/group-008/messages"
     assert body["msg_id"] == "allowed" and "标题：测试视频" in body["content"]
-
-
-async def test_should_send_one_poke_help_reply_from_the_selected_bot(app, seeded_song_db, qq_transport, onebot_wire):
-    from src.qq_identity import GroupBinding
-
-    # Arrange a shared room where the official account is selected for business replies.
-    plugin = load_nonebot_plugin("src.plugins.pokepoke_miss", "pokepoke_miss")
-    qq, requests = qq_transport
-    await GroupBinding.create(legacy_group="456", app_id=qq.self_id, group_openid="group-007", delivery="qq")
-
-    # Act through both providers using an ordinary message.
-    async with app.test_matcher(list(plugin.matcher)) as ctx:
-        ctx.receive_event(qq, full_group(qq, "pokehelp", "poke-help"))
-        ctx.receive_event(onebot_wire.bot, _group_event("pokehelp", 77))
-
-    # Assert that the selected bot explains the supported way to use poke.
-    assert onebot_wire.sent == []
-    [(path, reply)] = requests
-    assert path == "/v2/groups/group-007/messages"
-    assert "OneBot 的戳一戳" in reply["content"]

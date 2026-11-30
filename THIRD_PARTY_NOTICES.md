@@ -105,24 +105,6 @@ submodule revisions recorded there. The Bot image carries this notice in
   login credential reuse and private verification reminders for superusers.
   [Initial import](https://github.com/Dream-Rainy/DreamRain-Bot/commit/59e9521) · [Dual-protocol adaptation](https://github.com/Dream-Rainy/DreamRain-Bot/commit/40a7270) · [Credential reuse](https://github.com/Dream-Rainy/DreamRain-Bot/commit/a201e1c)
 
-### nonebot_plugin_repeater
-
-- Path: `src/plugins/nonebot_plugin_repeater/`
-- Source: <https://github.com/Utmost-Happiness-Planet/nonebot-plugin-repeater>
-- License: GPL-3.0
-- Local changes: included as local plugin code with project-specific changes.
-- Notes: upstream includes the official GNU GPLv3 license text but does not
-  explicitly state whether the license is `GPL-3.0-only` or
-  `GPL-3.0-or-later`, so this directory is not annotated in `REUSE.toml` yet.
-
-### pokepoke_miss
-
-- Path: `src/plugins/pokepoke_miss/`
-- Source in local metadata: <https://github.com/shengwang52005/pokepoke_miss>
-- Source in README: <https://github.com/MWNya520/pokepoke_miss>
-- License: MIT
-- Local changes: included as local plugin code with project-specific changes.
-
 ### priconne
 
 The paths below are relative to `src/plugins/priconne/`. The listed upstream

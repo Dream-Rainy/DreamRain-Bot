@@ -174,9 +174,7 @@ Key plugins:
 
 - **`permission_admin/`** — Global per-plugin, per-group permission control. Installs a matcher guard that runs before every NoneBot handler. Must be initialized after all plugins are loaded (see `bot.py`).
 
-- **`pokepoke_miss/`** — Poke reaction handler.
-
-- Several copied external plugins (fortune, tarot, repeater, wordle, githubcard, picstatus, crazy_thursday, pcrjjc).
+- Several copied external plugins (fortune, tarot, wordle, githubcard, picstatus, crazy_thursday, pcrjjc).
 
 ### Configuration
 

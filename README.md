@@ -35,10 +35,8 @@
 | 词云 | 群聊词云统计 | [wordcloud](https://github.com/he0119/nonebot-plugin-wordcloud) |
 | 猜歌 | 舞萌猜曲小游戏 | [guess-song](https://github.com/apshuang/nonebot-plugin-guess-song) |
 | 抽签 / 塔罗 | 运势占卜 | [fortune](https://github.com/MinatoAquaCrews/nonebot_plugin_fortune) · [tarot](https://github.com/MinatoAquaCrews/nonebot_plugin_tarot)（改） |
-| 复读 | 群聊复读机 | [repeater](https://github.com/Utmost-Happiness-Planet/nonebot-plugin-repeater)（改） |
 | 状态图 | 服务器状态图生成 | [picstatus](https://github.com/lgc-NB2Dev/nonebot-plugin-picstatus)（改） |
 | 公主连接 | 公会战 / JJC 查询 / 角色猜谜 / Wiki 资料查询 | [pcrjjc](https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc)（改） · [priconne](THIRD_PARTY_NOTICES.md#priconne)（改） · [kanna_note](https://github.com/SonderXiaoming/kanna_note)（改） |
-| 戳一戳 | OneBot 原生戳一戳响应 | [pokepoke_miss](https://github.com/MWNya520/pokepoke_miss)（改） |
 | GitHub 卡片 | 检测 GitHub 链接自动发送仓库信息 | [githubcard](https://github.com/ElainaFanBoy/nonebot_plugin_githubcard)（改） |
 | 疯狂星期四 | KFC 疯四文案生成 | [crazy-thursday](https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday) |
 | Wordle | 猜词游戏 | [wordle](https://github.com/noneplugin/nonebot-plugin-wordle) |
@@ -95,7 +93,6 @@
 - 猜单词：`/猜单词`
 - B 站解析：直接发送 B 站视频链接（如 `https://www.bilibili.com/video/BV1xx411c7mD`）
 - GitHub 卡片：直接发送 GitHub 仓库链接（如 `https://github.com/Dream-Rainy/DreamRain-Bot`）
-- **戳一戳** — 在 OneBot 群里戳机器人，或发 `pokehelp` 查看用法。
 
 ## 快速开始
 
@@ -244,7 +241,6 @@ GitHub Actions 的 `Test` 默认并行。手动运行时，可将 `pytest_mode` 
 需要特别注意的第三方内容包括：
 
 - `src/plugins/nonebot_plugin_pcrjjc/`：AGPL-3.0
-- `src/plugins/nonebot_plugin_repeater/`：GPL-3.0
 - `src/submodule/autopcr/` 采用 CC-BY-NC-SA-4.0，由主仓固定独立 AutoPCR 服务的源码版本。Bot 镜像中的日常插件通过 HTTP 调用该服务。 [部署说明](docs/deployment.md#会战账号与-autopcr-升级)
 - `src/plugins/priconne/` 含来自 KCR 一代、HoshinoBot 和 LandosolRoster 的 GPLv3 上游代码。竞技场与合刀计算器移植的分发许可待确认。[来源和致谢](THIRD_PARTY_NOTICES.md#priconne)
 

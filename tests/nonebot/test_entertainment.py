@@ -193,29 +193,6 @@ async def test_wordcloud_shape_dialogue_accepts_an_image_followup(app, qq_wordcl
         assert (stored.size, stored.getpixel((0, 0))) == ((3, 2), (10, 20, 30))
 
 
-async def test_full_group_repeats_once_at_threshold_and_respects_selected_route(app, uuid_storage, seeded_song_db, qq_transport, monkeypatch):
-    from src.qq_identity import GroupBinding
-    from tests.conftest import load_nonebot_plugin
-
-    bot, requests = qq_transport
-    plugin = load_nonebot_plugin("src.plugins.nonebot_plugin_repeater", "nonebot_plugin_repeater")
-    config = plugin.module.config
-    monkeypatch.setattr(config, "repeater_group", ["70601"])
-    monkeypatch.setattr(config, "shortest_times", 2)
-    route = await GroupBinding.create(legacy_group="70601", app_id=bot.self_id, group_openid="group-007", delivery="onebot")
-    async with app.test_matcher(list(plugin.matcher)) as ctx:
-        ctx.receive_event(bot, full_group(bot, "一条普通消息", "not-selected"))
-    route.delivery = "qq"
-    await route.save()
-
-    async with app.test_matcher(list(plugin.matcher)) as ctx:
-        for mid in ("first", "second", "third"):
-            ctx.receive_event(bot, full_group(bot, "一条普通消息", mid))
-
-    assert [(path, reply["content"], reply["msg_id"]) for path, reply in requests] == [
-        ("/v2/groups/group-007/messages", "一条普通消息", "second")]
-
-
 async def test_guess_audio_uses_the_official_group_upload_and_reply(qq_transport, tmp_path):
     from nonebot.adapters.onebot.v11 import MessageSegment
     from src.plugin_adapters.guess_song import send_game_message

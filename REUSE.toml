@@ -44,12 +44,6 @@ SPDX-FileCopyrightText = "SonderXiaoming/kanna_note contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = "src/plugins/pokepoke_miss/**"
-precedence = "aggregate"
-SPDX-FileCopyrightText = "pokepoke_miss contributors"
-SPDX-License-Identifier = "MIT"
-
-[[annotations]]
 path = "src/submodule/autopcr/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "cc004/autopcr contributors"
@@ -88,7 +82,6 @@ SPDX-License-Identifier = "MIT"
 # Known included third-party directories that still need exact upstream license
 # confirmation before machine-readable annotation:
 # - src/plugins/nonebot_plugin_pcrjjc/ (AGPL-3.0, only/or-later unspecified)
-# - src/plugins/nonebot_plugin_repeater/ (GPL-3.0, only/or-later unspecified)
 # - src/plugins/priconne/ (see the file-level provenance and permission status
 #   in THIRD_PARTY_NOTICES.md)
 
