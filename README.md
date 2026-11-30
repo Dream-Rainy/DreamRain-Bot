@@ -225,6 +225,16 @@ uv run pytest tests/unit tests/integration tests/nonebot
 docker compose -f docker-compose-dev.yml restart dreamrain-bot
 ```
 
+本地也可以将全量测试拆成两路并行运行。
+
+```powershell
+uv run python scripts/pytest_parallel.py
+```
+
+一路运行 `tests/unit` 和 `tests/integration`，另一路运行 `tests/nonebot`。两路使用当前 Git 工作树的独立临时副本和测试数据库，各自输出结果。任一路测试失败时，命令返回非零退出码。
+
+GitHub Actions 的 `Test` 默认并行。手动运行时，可将 `pytest_mode` 选为 `serial`，用单进程执行全量测试。
+
 ## 许可
 
 本项目原创代码以 MIT License 开源，详见 [LICENSE](LICENSE)。
