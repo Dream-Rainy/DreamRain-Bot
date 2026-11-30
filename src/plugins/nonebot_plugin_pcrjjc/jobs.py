@@ -1,4 +1,5 @@
 """Database-owned B-server profile requests, fenced account leases and ranking observations."""
+import json
 from dataclasses import dataclass
 from datetime import timezone
 from uuid import uuid4
@@ -6,8 +7,9 @@ from uuid import uuid4
 from sqlalchemy import delete, func, select
 
 from src.plugins.platform_adapter import identity
+from src.plugins.priconne.credentials import decrypt_password, encrypt_password
 from src.plugins.priconne.orm.arena import ArenaControl, Entry, Player, ProfileRequest, QueryAccount, RankChange, Subscriber
-from .notifications import stage
+from .notifications import stage, stage_verification
 from .subscriptions import control, game_day
 
 LEASE_SECONDS = 24
@@ -114,6 +116,28 @@ async def _owned(db, ticket, now):
                            request_id=ticket.request_id).where(QueryAccount.expires > now))
 
 
+async def load_login_credentials(ticket, *, now=None) -> tuple[str, str] | None:
+    async with identity.get_session() as db:
+        account = await _owned(db, ticket, await _now(db, now))
+        if account is None or account.login_credentials_encrypted is None:
+            return None
+        saved = json.loads(decrypt_password(account.login_credentials_encrypted))
+    if not isinstance(saved, list) or len(saved) != 2 or not all(isinstance(item, str) and item for item in saved):
+        raise ValueError("竞技场保存的登录凭据格式无效")
+    return saved[0], saved[1]
+
+
+async def save_login_credentials(ticket, credentials: tuple[str, str] | None, *, now=None) -> bool:
+    encrypted = encrypt_password(json.dumps(credentials)) if credentials is not None else None
+    async with identity.get_session() as db, db.begin():
+        await control(db)
+        account = await _owned(db, ticket, await _now(db, now))
+        if account is None:
+            return False
+        account.login_credentials_encrypted = encrypted
+        return True
+
+
 async def heartbeat(ticket):
     async with identity.get_session() as db, db.begin():
         await control(db)
@@ -170,6 +194,8 @@ async def finish(ticket, profile=None, *, state="ok", pause=False, duration=None
         row.state, row.result, row.finished_at = state, profile, now
         _clear(account)
         account.pause_reason = state if pause else None
+        if account.pause_reason == "verification":
+            await stage_verification(db, ticket, now)
         return changes
 
 
@@ -184,7 +210,8 @@ async def result(request_id):
 async def challenge(ticket, fields, *, now=None):
     async with identity.get_session() as db, db.begin():
         await control(db)
-        account = await _owned(db, ticket, await _now(db, now))
+        now = await _now(db, now)
+        account = await _owned(db, ticket, now)
         if account is None:
             return None
         account.challenge_code = uuid4().hex
@@ -192,6 +219,7 @@ async def challenge(ticket, fields, *, now=None):
         account.solution = None
         row = await db.get(ProfileRequest, ticket.request_id)
         row.state = "waiting"
+        await stage_verification(db, ticket, now)
         return account.challenge_code
 
 

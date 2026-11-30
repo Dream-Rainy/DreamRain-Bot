@@ -112,6 +112,10 @@ class ApiException(Exception):
         self.code = code
 
 
+class LoginCredentialsRejected(ApiException):
+    """The game SDK login rejected the current account credential."""
+
+
 class BSdkClient:
     """
     acccountinfo = {
@@ -149,7 +153,10 @@ class PcrClient:
         self.shouldLoginB = True
 
     async def bili_login(self):
-        self.uid, self.access_key = await self.b_sdk.login()
+        self._use_login_credentials(*await self.b_sdk.login())
+
+    def _use_login_credentials(self, uid, access_key):
+        self.uid, self.access_key = uid, access_key
         self.platform = self.b_sdk.platform
         self.channel = self.b_sdk.channel
         self.headers["PLATFORM"] = str(self.platform)
@@ -258,7 +265,7 @@ class PcrClient:
 
             if not noerr and "server_error" in data:
                 data = data["server_error"]
-                logger.info("pcrclient: {} api failed {}", api_url, data)
+                logger.info("pcrclient: {} api failed status={}", api_url, data["status"])
                 raise ApiException(data["message"], data["status"])
 
             # logger.debug('pcrclient: {} api called', api_url)
@@ -267,8 +274,13 @@ class PcrClient:
             self.shouldLogin = True
             raise
 
-    async def login(self):
-        if self.shouldLoginB:
+    async def login(self, saved_credentials: tuple[str, str] | None = None):
+        if saved_credentials is not None or self.shouldLoginB:
+            self.headers.pop("SID", None)
+            self.viewer_id = 0
+        if saved_credentials is not None:
+            self._use_login_credentials(*saved_credentials)
+        elif self.shouldLoginB:
             await self.bili_login()
 
         if "REQUEST-ID" in self.headers:
@@ -306,15 +318,22 @@ class PcrClient:
         ver = manifest["required_manifest_ver"]
         logger.info("using manifest ver = {}", ver)
         self.headers["MANIFEST-VER"] = str(ver)
-        l_res = await self.callapi(
-            "/tool/sdk_login",
-            {
-                "uid": str(self.uid),
-                "access_key": self.access_key,
-                "channel": str(self.channel),
-                "platform": str(self.platform),
-            },
-        )
+        try:
+            l_res = await self.callapi(
+                "/tool/sdk_login",
+                {
+                    "uid": str(self.uid),
+                    "access_key": self.access_key,
+                    "channel": str(self.channel),
+                    "platform": str(self.platform),
+                },
+                noerr=False,
+            )
+        except ApiException as exc:
+            if exc.code not in {2, 3} or any(reason in str(exc) for reason in ("维护", "风险", "没过完教程")):
+                raise
+            self.shouldLoginB = True
+            raise LoginCredentialsRejected(str(exc), exc.code) from exc
         if "is_risk" in l_res and l_res["is_risk"] == 1:
             raise ApiException("账号存在风险", 403)
 

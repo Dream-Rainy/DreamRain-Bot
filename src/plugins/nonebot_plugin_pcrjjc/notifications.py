@@ -3,25 +3,28 @@ from collections import defaultdict
 from datetime import datetime
 import time
 
-from nonebot import get_bots, logger
+from nonebot import get_bots, get_driver, logger
 from nonebot.exception import ActionFailed, ApiNotAvailable, NetworkError
-from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.onebot.v11 import Bot as OneBot, Message, MessageSegment
 from nonebot.adapters.qq import Bot as QQBot, Message as QQMessage, MessageSegment as QQSegment
 from sqlalchemy import select
 
 from src import qq_identity as proof
-from src.platform_identity import ProviderAlias, ProviderKey, active, serialize_sqlite
+from src.platform_identity import ProviderAlias, ProviderKey, active, resolve, serialize_sqlite
 from src.plugins.permission_admin.store import is_allowed
 from src.plugins.platform_adapter import delivery, identity
 from src.plugins.platform_adapter.sender import (
     PrivateDestination, PushDisabled, PushUnavailable, check_push_protocol, connected_onebots,
     group_address, group_destination,
 )
-from src.plugins.priconne.orm.arena import Entry, GroupRiseMute, PendingChange, Subscriber
+from src.plugins.priconne.orm.arena import Entry, GroupRiseMute, PendingChange, ProfileRequest, QueryAccount, Subscriber
 from .config import config
 from .subscriptions import SHANGHAI
 
 SOURCE = "arena.change"
+VERIFICATION_SOURCE = "arena.verification"
+VERIFICATION_PREFIX = "verify/"
+VERIFICATION_TEXT = "竞技场查询账号需要人工验证。请在此私聊发送 /validatex。"
 VALID_SECONDS = 300
 PLUGIN = "nonebot_plugin_pcrjjc"
 
@@ -68,10 +71,93 @@ async def stage(db, player, changes, now):
             db.add(PendingChange(event_key=f"cn/{player.uid}/{player.version}/{change.kind}", observed_at=now, payload=data))
 
 
+async def stage_verification(db, ticket, now):
+    if not get_driver().config.superusers:
+        return
+    event = VERIFICATION_PREFIX + ticket.token
+    if await db.scalar(select(PendingChange.id).filter_by(event_key=event)):
+        return
+    if await db.scalar(select(delivery.Delivery.id).filter_by(source=VERIFICATION_SOURCE, event_key=event)):
+        return
+    db.add(PendingChange(
+        event_key=event, observed_at=now,
+        # Legacy workers safely discard candidates without rank recipients after a rollback.
+        payload=dict(account=ticket.account, session=ticket.session, attempt=ticket.token, request=ticket.request_id,
+                     recipients=[]),
+    ))
+
+
+def _verification_admins():
+    destinations = []
+    for bot in get_bots().values():
+        if isinstance(bot, QQBot):
+            protocol = "qq"
+            prefix = f"qq:{bot.self_id}:"
+            addresses = [entry[len(prefix):] for entry in bot.config.superusers
+                         if entry.startswith(prefix) and len(entry) > len(prefix)]
+        elif isinstance(bot, OneBot):
+            protocol = "onebot.v11"
+            addresses = [entry for entry in bot.config.superusers if entry.isdecimal()]
+        else:
+            continue
+        try:
+            check_push_protocol("arena", protocol)
+        except PushDisabled:
+            continue
+        destinations.extend(PrivateDestination(bot, address) for address in addresses)
+    return sorted(destinations, key=lambda item: (not isinstance(item.bot, QQBot), item.bot.self_id, item.address))
+
+
+async def _verification_status(db, payload, now):
+    account = await db.get(QueryAccount, payload["account"])
+    if account is None or account.session_key != payload["session"]:
+        return "closed"
+    if account.pause_reason == "verification":
+        request = await db.get(ProfileRequest, payload["request"])
+        return "ready" if request is not None and request.state == "verification" else "closed"
+    if account.expires <= now or account.token != payload["attempt"] or account.request_id != payload["request"]:
+        return "closed"
+    return "ready" if account.challenge_code and account.solution is None else "waiting"
+
+
+async def _prepare_verification(key):
+    try:
+        dest, _ = await _preflight(_verification_admins())
+    except PushUnavailable:
+        dest = None
+    async with identity.get_session() as db, db.begin():
+        await serialize_sqlite(db)
+        change = await db.get(PendingChange, key, with_for_update=True)
+        if change is None:
+            return
+        now = int(time.time())
+        expires = change.observed_at + VALID_SECONDS
+        status = await _verification_status(db, change.payload, now)
+        if expires <= now or status == "closed":
+            await db.delete(change)
+        elif status == "ready" and dest is not None:
+            if isinstance(dest.bot, QQBot):
+                who = proof.OfficialIdentity(dest.bot.self_id, dest.address)
+                admin_key = ProviderKey.official(who, "user")
+            else:
+                admin_key = ProviderKey.onebot("user", dest.address)
+            target = await resolve(db, admin_key)
+            payload = dict(change.payload, sender=dest.sender, recipient=dest.address)
+            await delivery.enqueue(db, target, VERIFICATION_SOURCE, change.event_key, payload, now, expires, kind="user")
+            await db.delete(change)
+
+
 async def prepare_pending():
     async with identity.get_session() as db:
-        ids = list(await db.scalars(select(PendingChange.id).order_by(PendingChange.id).limit(100)))
-    for key in ids:
+        entries = (await db.execute(
+            select(PendingChange.id, PendingChange.event_key).order_by(
+                PendingChange.event_key.startswith(VERIFICATION_PREFIX).desc(), PendingChange.id
+            ).limit(100)
+        )).all()
+    for key, event in entries:
+        if event.startswith(VERIFICATION_PREFIX):
+            await _prepare_verification(key)
+            continue
         async with identity.get_session() as db, db.begin():
             await serialize_sqlite(db)
             change = await db.get(PendingChange, key, with_for_update=True)
@@ -117,7 +203,12 @@ async def _private_address(db, user):
     return choices
 
 
-async def _destinations(db, target, kind):
+async def _destinations(db, target, kind, verification=None):
+    if verification is not None:
+        for dest in _verification_admins():
+            if dest.sender == verification["sender"] and dest.address == verification["recipient"]:
+                return [dest]
+        raise PushUnavailable("超管验证提醒的私聊入口暂不可用。")
     if kind == "user":
         return await _private_address(db, target)
     return [await group_destination(await group_address(db, target), feature="arena")]
@@ -187,10 +278,16 @@ async def _message(db, row, dest):
     return Message([MessageSegment.text(text), *(MessageSegment.at(m) for m in dict.fromkeys(mentions))])
 
 
-async def _deliver(key, target, kind):
+async def _deliver(key, target, kind, source=SOURCE):
     try:
         async with identity.get_session() as db:
-            options = await _destinations(db, target, kind)
+            verification = None
+            if source == VERIFICATION_SOURCE:
+                row = await db.get(delivery.Delivery, key)
+                if row is None:
+                    return
+                verification = row.payload
+            options = await _destinations(db, target, kind, verification)
         dest, outcome = await _preflight(options)
     except (PushUnavailable, PushDisabled):
         return
@@ -198,11 +295,12 @@ async def _deliver(key, target, kind):
         if await active(db, target, kind) != target:
             return
         now = int(time.time())
-        row = await db.scalar(delivery.due(SOURCE, now, kind=kind).filter_by(id=key, target_uuid=target).with_for_update())
+        row = await db.scalar(delivery.due(source, now, kind=kind).filter_by(id=key, target_uuid=target).with_for_update())
         if row is None:
             return
         try:
-            choices = await _destinations(db, target, kind)
+            verification = row.payload if source == VERIFICATION_SOURCE else None
+            choices = await _destinations(db, target, kind, verification)
         except PushUnavailable:
             return
         except PushDisabled:
@@ -210,7 +308,15 @@ async def _deliver(key, target, kind):
             return
         if not any(c.bot is dest.bot and c.address == dest.address for c in choices):
             return
-        message = await _message(db, row, dest)
+        if verification is not None:
+            status = await _verification_status(db, verification, now)
+            if status == "waiting":
+                return
+            message = None
+            if status == "ready":
+                message = QQMessage(VERIFICATION_TEXT) if isinstance(dest.bot, QQBot) else Message(VERIFICATION_TEXT)
+        else:
+            message = await _message(db, row, dest)
         if message is None:
             row.ready_at = None
             return
@@ -226,15 +332,18 @@ async def _deliver(key, target, kind):
 
 async def deliver_pending():
     await prepare_pending()
+    rows = []
     async with identity.get_session() as db:
         d = delivery.Delivery
-        rows = (await db.execute(delivery.due(SOURCE, int(time.time()), kind=None)
-                .with_only_columns(d.id, d.target_uuid, d.target_kind).order_by(d.id))).all()
-    for row in rows:
+        for source in (VERIFICATION_SOURCE, SOURCE):
+            due = await db.execute(delivery.due(source, int(time.time()), kind=None)
+                .with_only_columns(d.id, d.target_uuid, d.target_kind).order_by(d.id))
+            rows.extend((source, key, target, kind) for key, target, kind in due)
+    for source, key, target, kind in rows:
         try:
-            await _deliver(*row)
+            await _deliver(key, target, kind, source)
         except Exception:
-            logger.exception(f"处理竞技场投递失败 delivery={row.id}")
+            logger.exception(f"处理竞技场投递失败 delivery={key}")
 
 
 async def private_status(user):

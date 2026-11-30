@@ -19,22 +19,24 @@ from nonebot.permission import Permission, SUPERUSER
 
 from src.command_syntax import command_pattern
 from src.plugin_routing import register_feature
+from src.plugins.priconne.credentials import CredentialKeyError
 from src.qq_identity import official_superuser
 from . import jobs
 from .aiorequests import get
 from .bsgamesdk import CAPTCHA_REQUIRED
 from .config import config
-from .pcrclient import ApiException, BSdkClient, PcrClient
+from .pcrclient import ApiException, BSdkClient, LoginCredentialsRejected, PcrClient
 
 path = Path(config.data_path)
 font_path = str(path / "SourceHanSansCN-Medium.otf")
 POLL = 0.4
 REPLY_SECONDS = 30
+GAME_REQUEST_SECONDS = 155
 ERRORS = {
     "missing": "找不到这个uid，大概率是你输错了！",
     "timeout": "竞技场查询超时，请稍后重试。",
-    "verification": "查询账号需要管理员完成人工验证，请稍后重试。",
-    "unavailable": "竞技场查询服务暂不可用，请检查查询账号配置。",
+    "verification": "竞技场查询账号需要超管验证。请联系超管在管理入口发送 /validatex。",
+    "unavailable": "竞技场查询服务暂不可用，请稍后重试。",
     "auth": "竞技场查询账号登录失败，请管理员检查已有授权。",
 }
 
@@ -118,12 +120,44 @@ class QueryService:
         finally:
             self.game_calls.discard(task)
 
+    async def _login(self, client, ticket, deadline: asyncio.Timeout):
+        if not isinstance(client, PcrClient):
+            await self._call_game(client.login)
+            return True
+
+        in_memory = not client.shouldLoginB
+        saved = None
+        if not in_memory:
+            try:
+                saved = await jobs.load_login_credentials(ticket)
+            except (CredentialKeyError, ValueError):
+                logger.warning("竞技场登录凭据无法读取，请核对凭据密钥。")
+        try:
+            await self._call_game(client.login, saved)
+        except LoginCredentialsRejected:
+            if not in_memory and saved is None:
+                raise
+            if not await jobs.save_login_credentials(ticket, None):
+                return False
+            # A rejected cache must leave the normal human verification window intact.
+            deadline.reschedule(asyncio.get_running_loop().time() + GAME_REQUEST_SECONDS)
+            await self._call_game(client.login)
+            saved = None
+        if saved is not None:
+            return True
+        try:
+            return await jobs.save_login_credentials(ticket, (str(client.uid), client.access_key))
+        except CredentialKeyError:
+            logger.warning("竞技场已登录，凭据密钥不可用，本次登录凭据只保存在内存。")
+            return True
+
     async def _read(self, client, ticket):
         started = time.monotonic()
         try:
-            async with asyncio.timeout(155):
+            async with asyncio.timeout(GAME_REQUEST_SECONDS) as deadline:
                 if client.shouldLogin:
-                    await self._call_game(client.login)
+                    if not await jobs.heartbeat(ticket) or not await self._login(client, ticket, deadline):
+                        return None
                 if not await jobs.heartbeat(ticket):
                     return None
                 response = await self._call_game(client.callapi, "/profile/get_profile", {"target_viewer_id": ticket.uid})

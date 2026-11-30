@@ -130,6 +130,7 @@ class QueryAccount(Model):
     challenge_code: Mapped[str | None] = mapped_column(String(32), unique=True)
     challenge_data: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     solution: Mapped[str | None] = mapped_column(Text)
+    login_credentials_encrypted: Mapped[str | None] = mapped_column(Text)
 
 
 TABLES = tuple(model.__table__ for model in (Subscriber, Entry, ImportedSubscriber, ArenaControl, Player, RankChange,

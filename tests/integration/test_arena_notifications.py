@@ -102,6 +102,75 @@ async def test_should_send_one_receipted_rank_change_per_group_after_the_query_w
     assert sorted(await a.receipts()) == sorted((g, "sent", "qq:test-app", "ack-qq") for g in a.groups)
 
 
+@pytest.mark.parametrize("official", [True, False], ids=["official-priority", "onebot-friend"])
+async def test_should_notify_one_current_superuser_when_login_first_needs_verification(arena, monkeypatch, official):
+    a = arena
+
+    # Arrange two online protocols with one reachable superuser on each.
+    superusers = {"qq:other-app:foreign-admin", "42", "43"}
+    if official:
+        superusers.add(f"qq:{a.qq.self_id}:admin-friend")
+    monkeypatch.setattr(a.qq.config, "superusers", superusers)
+    private = []
+
+    async def friends(self):
+        return [{"user_id": 42}, {"user_id": 999}]
+
+    async def send_private(self, *, user_id, message):
+        private.append((user_id, str(message)))
+        return {"message_id": 92}
+
+    monkeypatch.setattr(Bot, "get_friend_list", friends, raising=False)
+    monkeypatch.setattr(Bot, "send_private_msg", send_private, raising=False)
+    await a.jobs.submit(UID, 3, now=a.now)
+    ticket = await a.jobs.claim("account", "worker", now=a.now)
+
+    # Act. A challenge and the final verification pause belong to the same login.
+    if official:
+        await a.jobs.challenge(ticket, {"gt": "fixture", "challenge": "opaque", "userid": "test"}, now=a.now)
+        await asyncio.gather(a.push.deliver_pending(), a.push.deliver_pending())
+    await a.jobs.finish(ticket, state="verification", pause=True, now=a.now)
+    await a.push.deliver_pending()
+
+    # Assert one private message through the selected protocol and one receipt.
+    text = "竞技场查询账号需要人工验证。请在此私聊发送 /validatex。"
+    if official:
+        assert a.calls == [("/v2/users/admin-friend/messages", text)] and private == []
+        expected_receipt = ("sent", "qq:test-app", "ack-qq")
+    else:
+        assert private == [(42, text)] and a.calls == []
+        expected_receipt = ("sent", "onebot.v11:10000", "92")
+    assert [row[1:] for row in await a.receipts()] == [expected_receipt]
+
+
+async def test_should_skip_an_answered_challenge_and_receipt_a_later_notice_rejection(arena, monkeypatch):
+    a = arena
+    monkeypatch.setattr(a.qq.config, "superusers", {f"qq:{a.qq.self_id}:admin-friend"})
+
+    # Arrange an already answered challenge and a new task that still needs the administrator.
+    await a.jobs.submit(UID, 3, now=a.now)
+    first = await a.jobs.claim("account", "worker", now=a.now)
+    fields = {"gt": "fixture", "challenge": "opaque", "userid": "test"}
+    code = await a.jobs.challenge(first, fields, now=a.now)
+    assert await a.jobs.answer(code, "fixture-answer", now=a.now)
+    a.outcome = 403
+
+    # Act. Drain the answered task before processing its completed login.
+    await a.push.deliver_pending()
+    await a.jobs.take_answer(first, now=a.now)
+    await a.jobs.finish(first, profile(10), now=a.now)
+    await a.jobs.submit(UID + 1, 3, now=a.now)
+    second = await a.jobs.claim("account", "worker", now=a.now)
+    await a.jobs.challenge(second, fields, now=a.now)
+    await a.push.deliver_pending()
+    await a.push.deliver_pending()
+
+    # Assert that only the second task reaches the official C2C API.
+    assert a.calls == [("/v2/users/admin-friend/messages", "竞技场查询账号需要人工验证。请在此私聊发送 /validatex。")]
+    assert [row[1:] for row in await a.receipts()] == [("blocked", "qq:test-app", None)]
+    assert await a.jobs.availability() == "verification"
+
+
 async def test_should_recheck_destination_and_exclude_an_explicitly_cancelled_subscription(arena):
     a = arena
     await a.store.toggle(a.users[2], False)

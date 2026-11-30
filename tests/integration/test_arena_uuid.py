@@ -291,3 +291,167 @@ async def test_should_pause_a_rejected_human_login_and_complete_the_next_authori
         assert (accepted, await jobs.result(retry), attempts) == ("ok", ("ok", profile(10)), ["expired", "confirmed"])
     finally:
         await service.stop()
+
+
+@pytest.fixture
+def login_gateway(modules, monkeypatch):
+    from base64 import b64encode
+    from types import SimpleNamespace
+    from src.plugins.nonebot_plugin_pcrjjc import pcrclient, query
+    from src.plugins.nonebot_plugin_pcrjjc.config import AccountInfo
+
+    monkeypatch.delenv("PRICONNE_CREDENTIAL_KEY_FILE", raising=False)
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "fixture-arena-credential-key")
+    gateway = SimpleNamespace(password_logins=[], game_logins=[], rejected=set(), maintenance=False)
+
+    async def login(account, password, verifier):
+        gateway.password_logins.append(account)
+        return dict(code=0, uid="12345", access_key=f"fixture-access-key-{len(gateway.password_logins)}")
+
+    async def post(url, *, data, **kwargs):
+        body = {}
+        if "/source_ini/get_maintenance_status" in url:
+            body = ({"server_error": {"status": 503, "message": "服务器在维护"}} if gateway.maintenance
+                    else {"required_manifest_ver": "fixture"})
+            response = json.dumps({"data_headers": {}, "data": body}).encode()
+        else:
+            if url.endswith("/tool/sdk_login"):
+                request, _ = pcrclient.PcrClient.unpack(b64encode(data))
+                gateway.game_logins.append((request["uid"], request["access_key"]))
+                if request["access_key"] in gateway.rejected:
+                    body = {"server_error": {"status": 3, "message": "登录凭据已失效"}}
+            elif url.endswith("/profile/get_profile"):
+                body = {"user_info": profile(10)}
+            response = b64encode(pcrclient.PcrClient.pack({"data_headers": {}, "data": body}, b"0" * 32))
+
+        async def content():
+            return response
+
+        return SimpleNamespace(content=content())
+
+    async def lookup():
+        service = query.QueryService([AccountInfo(account="fixture", password="fixture-password")])
+        await service.start()
+        try:
+            async with asyncio.timeout(6):
+                return await service.lookup(UID, 3)
+        finally:
+            await service.stop()
+
+    monkeypatch.setattr(pcrclient, "login", login)
+    monkeypatch.setattr(pcrclient, "post", post)
+    gateway.lookup = lookup
+    return gateway
+
+
+async def test_should_reuse_encrypted_game_login_after_restarting_the_query_worker(login_gateway, arena_storage):
+    from pathlib import Path
+
+    # Arrange a successful login and release the original worker and database connections.
+    first = await login_gateway.lookup()
+    engine = arena_storage.kw["bind"]
+    await engine.dispose()
+
+    # Act through a fresh query service.
+    second = await login_gateway.lookup()
+
+    # Assert the game is reached with the same credential and the database contains no plaintext key.
+    assert first == second == profile(10)
+    assert login_gateway.password_logins == ["fixture"]
+    assert login_gateway.game_logins == [("12345", "fixture-access-key-1")] * 2
+    assert b"fixture-access-key-1" not in Path(engine.url.database).read_bytes()
+
+
+async def test_should_refresh_a_rejected_cached_login_once_and_save_the_replacement(login_gateway):
+    # Arrange a verified login whose key is then explicitly rejected by the game.
+    await login_gateway.lookup()
+    login_gateway.rejected.add("fixture-access-key-1")
+
+    # Act through the refresh and a later worker restart.
+    renewed = await login_gateway.lookup()
+    restored = await login_gateway.lookup()
+
+    # Assert.
+    assert renewed == restored == profile(10)
+    assert login_gateway.password_logins == ["fixture", "fixture"]
+    assert login_gateway.game_logins == [
+        ("12345", "fixture-access-key-1"), ("12345", "fixture-access-key-1"),
+        ("12345", "fixture-access-key-2"), ("12345", "fixture-access-key-2"),
+    ]
+
+
+async def test_should_keep_the_cached_login_during_game_maintenance(login_gateway):
+    from src.plugins.nonebot_plugin_pcrjjc.query import QueryError
+
+    # Arrange a verified login followed by a temporary server maintenance response.
+    await login_gateway.lookup()
+    login_gateway.maintenance = True
+
+    # Act.
+    with pytest.raises(QueryError) as during_maintenance:
+        await login_gateway.lookup()
+    login_gateway.maintenance = False
+    recovered = await login_gateway.lookup()
+
+    # Assert.
+    assert during_maintenance.value.state == "unavailable"
+    assert recovered == profile(10)
+    assert login_gateway.password_logins == ["fixture"]
+    assert login_gateway.game_logins == [("12345", "fixture-access-key-1")] * 2
+
+
+async def test_should_reject_credential_updates_from_an_expired_query_lease(modules, monkeypatch):
+    _, jobs = modules
+    monkeypatch.delenv("PRICONNE_CREDENTIAL_KEY_FILE", raising=False)
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "fixture-arena-credential-key")
+
+    # Arrange a second worker holding the live lease with a verified credential.
+    await jobs.submit(UID, 3, now=100)
+    old = await jobs.claim("fixture", "old-worker", now=100)
+    now = 101 + jobs.LEASE_SECONDS
+    current = await jobs.claim("fixture", "current-worker", now=now)
+    assert await jobs.save_login_credentials(current, ("12345", "fixture-current"), now=now)
+
+    # Act through the expired lease.
+    accepted = await jobs.save_login_credentials(old, ("12345", "fixture-stale"), now=now)
+
+    # Assert.
+    assert accepted is False
+    assert await jobs.load_login_credentials(current, now=now) == ("12345", "fixture-current")
+
+
+def test_should_keep_existing_query_rows_across_the_login_cache_upgrade_and_downgrade(app):
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, inspect, text
+
+    migrations = "src.plugins.priconne.migrations."
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+            # Arrange the deployed query tables with an existing paused account.
+            import_module(migrations + "ed5b731ca602_arena_queries").upgrade()
+            db.execute(text(
+                "INSERT INTO pcr_arena_query_account (key, worker, session_key, expires, pause_reason) "
+                "VALUES ('old-account', 'old-worker', 'old-session', 123, 'verification')"
+            ))
+
+            # Act and assert each schema can read the existing paused account.
+            change = import_module(migrations + "fa6be72a384f_arena_login_credentials")
+            change.upgrade()
+            assert db.execute(text(
+                "SELECT pause_reason, login_credentials_encrypted FROM pcr_arena_query_account"
+            )).one() == ("verification", None)
+            db.execute(text("UPDATE pcr_arena_query_account SET login_credentials_encrypted='fixture-ciphertext'"))
+            change.downgrade()
+
+            # Assert only the added cache column was removed.
+            columns = {item["name"] for item in inspect(db).get_columns("pcr_arena_query_account")}
+            assert "login_credentials_encrypted" not in columns
+            assert db.execute(text(
+                "SELECT key, worker, session_key, expires, pause_reason FROM pcr_arena_query_account"
+            )).one() == ("old-account", "old-worker", "old-session", 123, "verification")
+    finally:
+        engine.dispose()

@@ -166,29 +166,36 @@ async def test_should_restrict_pending_verifications_to_authorized_management_se
     assert await jobs.take_answer(ticket) == "human-proof"
 
 
-async def test_should_report_a_game_service_failure_without_claiming_the_uid_is_missing(
-    app, arena_storage, seeded_song_db, qq_transport, monkeypatch,
+@pytest.mark.parametrize(("status", "reason", "expected"), [
+    (503, "服务器维护", "竞技场查询服务暂不可用，请稍后重试。"),
+    (200000, "需要验证码", "竞技场查询账号需要超管验证。请联系超管在管理入口发送 /validatex。"),
+])
+async def test_should_distinguish_game_service_failure_from_required_verification(
+    app, arena_storage, seeded_song_db, qq_transport, monkeypatch, status, reason, expected,
 ):
     plugin = load_nonebot_plugin("src.plugins.nonebot_plugin_pcrjjc", "nonebot_plugin_pcrjjc")
     from src.plugins.nonebot_plugin_pcrjjc import query
     from src.plugins.nonebot_plugin_pcrjjc.config import AccountInfo
 
+    # Arrange a game response using the external API's error fields.
     class Game:
         shouldLogin = False
         async def callapi(self, endpoint, payload):
-            return {"server_error": {"status": 503, "message": "服务器维护"}}
+            return {"server_error": {"status": status, "message": reason}}
     service = query.QueryService([AccountInfo(account="fixture", password="unused")], client_factory=lambda a, v: Game())
     monkeypatch.setattr(query, "service", service)
     bot, replies = qq_transport
     await service.start()
     try:
+        # Act.
         async with app.test_matcher(list(plugin.matcher)) as ctx:
             ctx.receive_event(bot, qq_message(False, f"/竞技场查询 {UID}"))
     finally:
         await service.stop()
 
+    # Assert.
     assert [(path, body["content"]) for path, body in replies] == [
-        ("/v2/users/000123/messages", "竞技场查询服务暂不可用，请检查查询账号配置。")]
+        ("/v2/users/000123/messages", expected)]
 
 
 async def test_should_choose_official_private_delivery_only_from_the_linked_friend_session(
