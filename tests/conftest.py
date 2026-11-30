@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
@@ -130,9 +134,31 @@ def loaded_openid(app):
     return load_nonebot_plugin("src.plugins.openid", "openid")
 
 
+@pytest.fixture(scope="session")
+def sqlite_templates(tmp_path_factory) -> Path:
+    return tmp_path_factory.mktemp("sqlite-templates")
+
+
+def _save_sqlite_template(database: Path, template: Path) -> None:
+    # Back up committed data, including WAL pages, and publish the finished file.
+    with TemporaryDirectory(dir=template.parent) as directory:
+        snapshot = Path(directory) / template.name
+        with (
+            closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(snapshot)) as destination,
+        ):
+            source.backup(destination)
+        snapshot.replace(template)
+
+
 @pytest_asyncio.fixture()
-async def seeded_song_db(tmp_path: Path, loaded_chiffon_bot, uuid_storage, monkeypatch):
+async def seeded_song_db(tmp_path: Path, loaded_chiffon_bot, uuid_storage, monkeypatch, sqlite_templates: Path):
     db_path = tmp_path / "songs.sqlite3"
+    template = sqlite_templates / db_path.name
+    restored = template.is_file()
+    if restored:
+        copyfile(template, db_path)
+
     await Tortoise.init(
         {
             "connections": {
@@ -149,21 +175,31 @@ async def seeded_song_db(tmp_path: Path, loaded_chiffon_bot, uuid_storage, monke
             },
         }
     )
-    await Tortoise.generate_schemas()
-    await seed_song_data()
-    from src.plugins.chiffon_bot.integrations.lxns.client import lxns_client
-    async def fixture_sites(**kwargs):
-        return []
-    # Each DB-backed test owns its source scope; do not import live catalogs.
-    monkeypatch.setattr(lxns_client.data.catalog.arcade_songs, "sites", fixture_sites)
-    lxns_client.data.catalog._catalog_games = None
-    lxns_client.identities._song_cache.clear()
-    lxns_client.catalog.search.invalidate_alias_cache()
-    lxns_client.data.catalog.search.invalidate_alias_cache()
-    await initialize_catalog_storage()
-    await migrate_catalog_identities(store=lxns_client.identities, dry_run=False)
-    await lxns_client.data.lifecycle.start()
     try:
+        if restored:
+            # Open the connection before tests can start concurrent transactions.
+            await Tortoise.get_connection("default").execute_query("SELECT 1")
+        else:
+            await Tortoise.generate_schemas()
+            await seed_song_data()
+
+        from src.plugins.chiffon_bot.integrations.lxns.client import lxns_client
+
+        async def fixture_sites(**kwargs):
+            return []
+
+        # Each DB-backed test owns its source scope; do not import live catalogs.
+        monkeypatch.setattr(lxns_client.data.catalog.arcade_songs, "sites", fixture_sites)
+        lxns_client.data.catalog._catalog_games = None
+        lxns_client.identities._song_cache.clear()
+        lxns_client.catalog.search.invalidate_alias_cache()
+        lxns_client.data.catalog.search.invalidate_alias_cache()
+        if not restored:
+            await initialize_catalog_storage()
+            await migrate_catalog_identities(store=lxns_client.identities, dry_run=False)
+            _save_sqlite_template(db_path, template)
+
+        await lxns_client.data.lifecycle.start()
         yield
     finally:
         await Tortoise.close_connections()
@@ -187,22 +223,30 @@ def song_indexes(seeded_song_db):
 
 
 @pytest_asyncio.fixture
-async def uuid_storage(app, tmp_path, monkeypatch):
+async def uuid_storage(app, tmp_path: Path, monkeypatch, sqlite_templates: Path):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from src.plugins.platform_adapter import identity
     from src.plugins.priconne.clanbattle import sql
     from tests.fixtures.clanbattle import create_battle_tables
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/identity.sqlite")
+    db_path = tmp_path / "identity.sqlite"
+    template = sqlite_templates / db_path.name
+    restored = template.is_file()
+    if restored:
+        copyfile(template, db_path)
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(sql, "get_session", sessions)
     monkeypatch.setattr(identity, "get_session", sessions)
     try:
-        async with engine.begin() as connection:
-            await connection.run_sync(create_battle_tables)
-            from src.plugins.permission_admin import store
-            for table in store.TABLES:
-                await connection.run_sync(table.create)
+        if not restored:
+            async with engine.begin() as connection:
+                await connection.run_sync(create_battle_tables)
+                from src.plugins.permission_admin import store
+                for table in store.TABLES:
+                    await connection.run_sync(table.create)
+            _save_sqlite_template(db_path, template)
         yield sessions
     finally:
         await engine.dispose()

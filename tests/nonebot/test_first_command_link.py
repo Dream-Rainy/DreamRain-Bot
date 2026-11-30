@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from nonebot.adapters.onebot.v11 import Adapter, GroupMessageEvent, Message, MessageSegment
 from nonebot.adapters.qq.models.payload import Dispatch
 from nonebot.drivers import Response
@@ -46,6 +47,40 @@ def binding_bots(qq_transport, onebot_wire, monkeypatch, loaded_openid):
     monkeypatch.setattr(Adapter, "_call_api", transport)
     yield SimpleNamespace(qq=qq, old=old, qq_sent=qq_sent, old_sent=onebot_wire.sent, rooms=rooms)
     clear_first_commands()
+
+
+@pytest_asyncio.fixture
+async def finish_collision_window(monkeypatch):
+    from src.qq_first_command import COLLISION_WINDOW
+
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    call_later = loop.call_later
+    elapsed = 0.0
+    observers = []
+
+    def track_timer(delay, callback, *args, context=None):
+        timer = call_later(delay, callback, *args, context=context)
+        if delay == COLLISION_WINDOW:
+            task = asyncio.current_task()
+            if task is not None:
+                observers.append((timer, task))
+        return timer
+
+    monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+    monkeypatch.setattr(loop, "call_later", track_timer)
+
+    async def finish():
+        nonlocal elapsed
+        # Let observers register their timers before advancing the loop clock.
+        await asyncio.sleep(0)
+        elapsed += 4.5
+        deadline = loop.time()
+        ready = [task for timer, task in observers if timer.when() <= deadline]
+        async with asyncio.timeout(5):
+            await asyncio.gather(*ready)
+
+    return finish
 
 
 @pytest.fixture
@@ -106,7 +141,7 @@ def qq_post(bot, text, now, *, mid="qq-1", author="member-A", room="room-A",
     ("GROUP_AT_MESSAGE_CREATE", True, False),
 ])
 async def test_should_silently_merge_both_uuids_from_one_post_without_a_business_matcher(
-    app, seeded_song_db, uuid_storage, binding_bots, kind, at, prefix,
+    app, seeded_song_db, uuid_storage, binding_bots, finish_collision_window, kind, at, prefix,
 ):
     from src.platform_identity import active
     from src.plugins.platform_adapter.identity import subjects_for_event
@@ -130,8 +165,7 @@ async def test_should_silently_merge_both_uuids_from_one_post_without_a_business
             await handle_event(bot, event)
         for bot, event in reversed(ordered):
             await handle_event(bot, event)
-        # Allow the short collision window to close before inspecting persistent state.
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     # Assert the persisted redirects directly; resolving subjects here could perform a lazy merge.
     route = await group_by_number("456")
@@ -146,7 +180,7 @@ async def test_should_silently_merge_both_uuids_from_one_post_without_a_business
 
 @pytest.mark.parametrize("mismatch", ["same-name", "other-room", "other-mention", "one-sided"])
 async def test_should_skip_an_ambiguous_or_unpaired_message_without_sending(
-    app, seeded_song_db, uuid_storage, binding_bots, mismatch,
+    app, seeded_song_db, uuid_storage, binding_bots, finish_collision_window, mismatch,
 ):
     from src.qq_identity import GroupBinding, UserBinding
 
@@ -160,14 +194,14 @@ async def test_should_skip_an_ambiguous_or_unpaired_message_without_sending(
             await handle_event(b.qq, qq_post(b.qq, text, now, room=room))
         if mismatch == "same-name":
             await handle_event(b.qq, qq_post(b.qq, text, now, mid="qq-2", author="member-B"))
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     assert (await GroupBinding.filter(legacy_group="456").count(), await UserBinding.all().count()) == (0, 0)
     assert (b.old_sent, b.qq_sent) == ([], [])
 
 
 async def test_should_keep_existing_owners_and_limit_the_enrolled_pilot(
-    app, seeded_song_db, uuid_storage, binding_bots, monkeypatch,
+    app, seeded_song_db, uuid_storage, binding_bots, finish_collision_window, monkeypatch,
 ):
     from src.qq_identity import GroupBinding, OfficialIdentity, UserBinding, confirm_account, issue_account
 
@@ -186,14 +220,14 @@ async def test_should_keep_existing_owners_and_limit_the_enrolled_pilot(
             text = f"/查不到的命令 {user}"
             await handle_event(b.qq, qq_post(b.qq, text, now, author=member, mid=member))
             await handle_event(b.old, old_post(text, now, author=user, mid=user))
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     assert await UserBinding.all().values_list("qq", "openid") == [("123", "existing-owner")]
     assert (b.old_sent, b.qq_sent) == ([], [])
 
 
 async def test_should_send_only_the_normal_song_reply_when_a_silent_link_matches_a_command(
-    app, seeded_song_db, uuid_storage, loaded_chiffon_bot, binding_bots,
+    app, seeded_song_db, uuid_storage, loaded_chiffon_bot, binding_bots, finish_collision_window,
 ):
     from src.qq_identity import OfficialIdentity, legacy_user
 
@@ -209,7 +243,7 @@ async def test_should_send_only_the_normal_song_reply_when_a_silent_link_matches
     # The lookup replies while the four-second collision window is still open.
     await asyncio.wait_for(receive(), timeout=3)
     assert [data["content"] for _, data in b.qq_sent] == ["未找到该 maimai 乐曲"]
-    await asyncio.sleep(4.5)
+    await finish_collision_window()
 
     assert await legacy_user(OfficialIdentity.from_event(b.qq, official)) == "123"
     assert b.old_sent == []
@@ -398,7 +432,7 @@ async def test_should_serve_an_official_only_song_command_when_no_peer_arrives(
 
 @pytest.mark.parametrize("at_only", [False, True])
 async def test_should_limit_all_member_linking_to_the_configured_numeric_group(
-    app, seeded_song_db, uuid_storage, binding_bots, monkeypatch, at_only,
+    app, seeded_song_db, uuid_storage, binding_bots, finish_collision_window, monkeypatch, at_only,
 ):
     from src.qq_identity import GroupBinding, UserBinding
 
@@ -414,7 +448,7 @@ async def test_should_limit_all_member_linking_to_the_configured_numeric_group(
             await handle_event(b.old, old_post(text, now, room=room, at="22222" if at_only else None))
             await handle_event(b.qq, qq_post(b.qq, text, now, room=remote, author=author,
                                             kind="GROUP_AT_MESSAGE_CREATE" if at_only else "GROUP_MESSAGE_CREATE"))
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     assert await GroupBinding.all().values_list("legacy_group", "group_openid") == [("456", "room-A")]
     assert await UserBinding.all().values_list("qq", "openid") == [("123", "inside")]
@@ -422,7 +456,7 @@ async def test_should_limit_all_member_linking_to_the_configured_numeric_group(
 
 
 async def test_should_match_the_dedicated_at_prefix_when_tencent_omits_mention_details(
-    app, seeded_song_db, uuid_storage, binding_bots,
+    app, seeded_song_db, uuid_storage, binding_bots, finish_collision_window,
 ):
     from src.qq_identity import OfficialIdentity, legacy_user
 
@@ -435,14 +469,14 @@ async def test_should_match_the_dedicated_at_prefix_when_tencent_omits_mention_d
     with app.provider.context({}):
         await handle_event(b.old, old)
         await handle_event(b.qq, qq)
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     assert await legacy_user(OfficialIdentity.from_event(b.qq, qq)) == "123"
     assert (b.old_sent, b.qq_sent) == ([], [])
 
 
 async def test_should_preserve_an_existing_uuid_owner_even_if_it_has_no_legacy_binding_row(
-    app, seeded_song_db, uuid_storage, binding_bots,
+    app, seeded_song_db, uuid_storage, binding_bots, finish_collision_window,
 ):
     from src.platform_identity import ProviderKey, merge_verified
     from src.qq_identity import GroupBinding, OfficialIdentity, UserBinding
@@ -456,7 +490,7 @@ async def test_should_preserve_an_existing_uuid_owner_even_if_it_has_no_legacy_b
     with app.provider.context({}):
         await handle_event(b.old, old_post("普通发言", now))
         await handle_event(b.qq, qq_post(b.qq, "普通发言", now))
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     assert await GroupBinding.filter(legacy_group="456").count() == 0
     assert await UserBinding.all().count() == 0
@@ -465,7 +499,7 @@ async def test_should_preserve_an_existing_uuid_owner_even_if_it_has_no_legacy_b
 
 @pytest.mark.parametrize("evidence", ["ambiguous", "one-sided", "existing-owner", "different-sender"])
 async def test_should_leave_target_bindings_intact_when_the_two_mentions_cannot_prove_ownership(
-    app, seeded_song_db, binding_bots, evidence,
+    app, seeded_song_db, binding_bots, finish_collision_window, evidence,
 ):
     from tests.conftest import load_nonebot_plugin
     from src.qq_identity import GroupBinding, OfficialIdentity, UserBinding, confirm_account, issue_account
@@ -494,7 +528,7 @@ async def test_should_leave_target_bindings_intact_when_the_two_mentions_cannot_
     with app.provider.context({}):
         for bot, event in deliveries:
             await handle_event(bot, event)
-        await asyncio.sleep(4.5)
+        await finish_collision_window()
 
     # Assert that neither the existing speaker nor any target has changed owners.
     assert set(await UserBinding.all().values_list("qq", "openid")) == before
