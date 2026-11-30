@@ -50,15 +50,6 @@ SPDX-FileCopyrightText = "pokepoke_miss contributors"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = [
-    "src/plugins/priconne/games/avatar_guess.py",
-    "src/plugins/priconne/games/desc_guess.py",
-]
-precedence = "override"
-SPDX-FileCopyrightText = "GWYOG-Hoshino-plugins contributors"
-SPDX-License-Identifier = "GPL-3.0-only"
-
-[[annotations]]
 path = "src/submodule/autopcr/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "cc004/autopcr contributors"
@@ -98,7 +89,8 @@ SPDX-License-Identifier = "MIT"
 # confirmation before machine-readable annotation:
 # - src/plugins/nonebot_plugin_pcrjjc/ (AGPL-3.0, only/or-later unspecified)
 # - src/plugins/nonebot_plugin_repeater/ (GPL-3.0, only/or-later unspecified)
-# - src/plugins/priconne/ except the specifically annotated GPL-3.0 files above
+# - src/plugins/priconne/ (see the file-level provenance and permission status
+#   in THIRD_PARTY_NOTICES.md)
 
 [[annotations]]
 path = "src/plugins/chiffon_bot/shared/render_templates/fonts/Inter-VariableFont_opsz,wght.ttf"

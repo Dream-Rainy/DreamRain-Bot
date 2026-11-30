@@ -10,6 +10,15 @@ of vendored into this repository, see `pyproject.toml`, `requirements.txt`, and
 `uv.lock`. Generate a dependency license report separately when preparing a
 release.
 
+## Source for published Bot images
+
+The release workflow records the source repository and build revision in the
+`org.opencontainers.image.source` and `org.opencontainers.image.revision` OCI
+labels. The matching source is the tree at that revision, including the
+submodule revisions recorded there. The Bot image carries this notice in
+`/usr/share/doc/dreamrain-bot/` and the bundled plugin license texts in
+`/app/src/plugins/` alongside the plugin source.
+
 ## Included Third-Party Code
 
 ### nonebot_plugin_crazy_thursday
@@ -83,15 +92,18 @@ release.
 
 ### nonebot_plugin_pcrjjc
 
-- Path: `src/plugins/nonebot_plugin_pcrjjc/`
-- Source: <https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc>
-- Package metadata: <https://pypi.org/project/nonebot-plugin-pcrjjc/>
-- License reference: <https://getsafety.com/packages/pypi/nonebot-plugin-pcrjjc/>
-- License: AGPL-3.0
-- Local changes: included as local plugin code with project-specific changes.
-- Notes: upstream includes the official GNU AGPLv3 license text but does not
-  explicitly state whether the license is `AGPL-3.0-only` or
-  `AGPL-3.0-or-later`, so this directory is not annotated in `REUSE.toml` yet.
+- Local path `src/plugins/nonebot_plugin_pcrjjc/`.
+- Upstream credit goes to reine-ishyanami and the upstream contributors. The
+  verified comparison is release `0.8.1` at `15dedd6`, which matches four
+  source files in the initial local import. [Upstream source](https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc/tree/15dedd6e255ab99d3deaf1fa075b3519921b42a4) · [Upstream author metadata](https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc/blob/15dedd6e255ab99d3deaf1fa075b3519921b42a4/pyproject.toml)
+- The bundled text is the [GNU Affero General Public License version 3](src/plugins/nonebot_plugin_pcrjjc/LICENSE).
+  The upstream package metadata specifies `AGPL-3` and leaves the
+  `only`/`or-later` distinction unspecified.
+- DreamRain-Bot imported and adapted the plugin on 2026-05-23. On 2026-11-28
+  it added QQ Official Bot support, UUID-based subscription ownership, database
+  query jobs, and routed rank notifications. On 2026-11-30 it added encrypted
+  login credential reuse and private verification reminders for superusers.
+  [Initial import](https://github.com/Dream-Rainy/DreamRain-Bot/commit/59e9521) · [Dual-protocol adaptation](https://github.com/Dream-Rainy/DreamRain-Bot/commit/40a7270) · [Credential reuse](https://github.com/Dream-Rainy/DreamRain-Bot/commit/a201e1c)
 
 ### nonebot_plugin_repeater
 
@@ -113,14 +125,43 @@ release.
 
 ### priconne
 
-- Path: `src/plugins/priconne/`
-- Source in README: <https://github.com/SonderXiaoming/kanna_connection_redive_2>
-- License: no repository-level license identified
-- Local changes: migrated and adapted for this project.
-- Notes: at least the following files carry their own GPL-3.0 notice from
-  GWYOG-Hoshino-plugins and are annotated in `REUSE.toml`:
-  - `src/plugins/priconne/games/avatar_guess.py`
-  - `src/plugins/priconne/games/desc_guess.py`
+The paths below are relative to `src/plugins/priconne/`. The listed upstream
+revisions were used to verify the provenance of the ported code.
+The bundled [GNU General Public License version 3](src/plugins/priconne/LICENSE.GPL-3.0)
+applies to the upstream-derived files listed in the three GPLv3 rows.
+
+| Local files | Upstream reference and attribution | License or permission status |
+| --- | --- | --- |
+| `clanbattle/__init__.py`, `clanbattle/base.py`, `clanbattle/bigfun.py`, `clanbattle/kpi.py`, `clanbattle/model.py`, `clanbattle/sql.py`, `login.py`, `pcrclient.py`, `bsgamesdk.py`, `playerpref.py`, `rsacr.py`, `safeservice.py`, `util/text2img.py`, `util/tools.py` | SonderXiaoming and KCR contributors. [KCR v1, `6fd3bc5`](https://github.com/SonderXiaoming/kanna_connection_redive/tree/6fd3bc51e6f1fb2a400088a687c92917fcfd2695) | Retained and adapted battle, login, client, and utility code. [GNU GPLv3](https://github.com/SonderXiaoming/kanna_connection_redive/blob/6fd3bc51e6f1fb2a400088a687c92917fcfd2695/LICENSE) |
+| `cherugo.py`, `compat/aiorequests.py`, `chara.py`, `pcr_data_updater.py` | HoshinoBot developers and contributors to the Ice9Coffee fork. [HoshinoBot, `781a902`](https://github.com/Ice9Coffee/HoshinoBot/tree/781a902a4d701162d87456bebb7254a8803a4e31) | Adapted Cheru language, HTTP utility, and character handling code. [GNU GPLv3](https://github.com/Ice9Coffee/HoshinoBot/blob/781a902a4d701162d87456bebb7254a8803a4e31/LICENSE) |
+| `_pcr_data.py` | Ice9Coffee and LandosolRoster contributors. [LandosolRoster, `6ac64ad`](https://github.com/Ice9Coffee/LandosolRoster/tree/6ac64addc8626ed48ab210fe8743f0e22a2483f2) | Upstream character names and aliases. [GNU GPLv3](https://github.com/Ice9Coffee/LandosolRoster/blob/6ac64addc8626ed48ab210fe8743f0e22a2483f2/LICENSE) |
+| `arena/.gitignore`, `arena/README.md`, `arena/__init__.py`, `arena/arena.py`, `arena/old_main.py`, `arena/qq_context_requests.py`, `arena/record.py` | [watermellye/arena, `b1e1cea`](https://github.com/watermellye/arena/tree/b1e1ceafec5d0b8558c1a4b1549f51879ab018f0) | The upstream README records source-use permission from the original author. Permission to redistribute the current port and its extensions as public source and container images remains unconfirmed. |
+| `clanbattle/pcr_calculator.py`, `util/output.py`, `util/pack.py` | [watermellye/pcr_calculator_plus, `dbc9995`](https://github.com/watermellye/pcr_calculator_plus/tree/dbc9995fe5ad6049e4908fd64573a12c64cacaec) | An upstream license and permission for public redistribution remain unconfirmed. |
+
+`arena/pcrdfans.py` contains the local Playwright integration with pcrdfans.
+The provenance of its embedded script is pending confirmation.
+
+DreamRain-Bot contributors made the following local adaptations to the
+GPLv3-derived files.
+
+- On 2026-05-23 the initial port integrated the battle, game client, language,
+  and character helpers into the local NoneBot plugin. [Initial import](https://github.com/Dream-Rainy/DreamRain-Bot/commit/59e9521)
+- On 2026-05-30 character data handling and client utilities gained local
+  storage paths and runtime data overrides. [Storage adaptation](https://github.com/Dream-Rainy/DreamRain-Bot/commit/9267c50)
+- On 2026-11-28 the battle and Cheru commands gained dual-protocol routing, and
+  the battle storage and game account paths gained UUID-based ownership. The
+  command entry also gained next-round reservations and updated status
+  reporting. [Dual-protocol adaptation](https://github.com/Dream-Rainy/DreamRain-Bot/commit/40a7270) · [Battle command changes](https://github.com/Dream-Rainy/DreamRain-Bot/commit/2633f58)
+- On 2026-11-30 the login and battle command paths gained clearer manual
+  verification and pending-task messages. [Verification changes](https://github.com/Dream-Rainy/DreamRain-Bot/commit/22cf3d2)
+
+Thanks to SonderXiaoming and the KCR contributors, the HoshinoBot and
+LandosolRoster contributors, and ellye (watermellye) for the upstream code and
+data. The arena port also thanks 0皆无0 for the original 可可萝·Android bot
+and IceCoffee for the refactor. [Arena upstream credits](https://github.com/watermellye/arena/blob/b1e1ceafec5d0b8558c1a4b1549f51879ab018f0/README.md#L50)
+
+Earlier revisions included character-guessing ports based on
+GWYOG-Hoshino-plugins, with credit to GWYOG and Ice9Coffee.
 
 ### autopcr
 
