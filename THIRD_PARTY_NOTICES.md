@@ -132,6 +132,10 @@ release.
 - Notes: this license includes NonCommercial and ShareAlike terms. It is not
   covered by the root MIT license.
 
+The submodule pins the source version for a separately deployed AutoPCR service.
+The Bot image ships the HTTP client plugin. Deploy the service and its HTTP
+bridge from the matching source checkout. [Deployment](docs/deployment.md#会战账号与-autopcr-升级)
+
 ### Plugin adapters with local source
 
 The modules under `src/plugin_adapters/upstream/` adapt the pinned releases
@@ -168,11 +172,10 @@ The GenSenRounded2 TW TTF files are derived from the bundled upstream TTC
 files with [the cmap repair script](tools/repair_gensen_fonts.py). They retain
 the GenSenRounded2 TW family name and the upstream OFL terms.
 
-In the Bot image, AutoPCR's draw module loads Noto Sans CJK Regular from
-Debian's OFL-licensed `fonts-noto-cjk` package through a link at its expected
-font path. The package attribution and license are in
-`/usr/share/doc/fonts-noto-cjk/copyright`. MiSans is supplied by the operator
-through the [runtime mounts](README.md#渲染字体) under Xiaomi's license.
+The Bot image installs Debian's OFL-licensed `fonts-noto-cjk` package. Its
+attribution and license are in `/usr/share/doc/fonts-noto-cjk/copyright`. MiSans
+is supplied by the operator through the [runtime mounts](README.md#渲染字体)
+under Xiaomi's license.
 
 ## Package Dependencies
 

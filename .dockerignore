@@ -50,8 +50,9 @@ src/submodule/
 !src/submodule/
 !src/submodule/arcade-helper/
 !src/submodule/arcade-helper/**
-# AutoPCR uses an OFL font at this path in the Bot image.
-src/submodule/autopcr/data/微软雅黑.ttf
+# AutoPCR runs as a separate service.
+src/submodule/autopcr/
+src/plugins/autopcr/_httpserver_asgi.py
 # MiSans is provided through runtime mounts.
 src/plugins/priconne/fonts/misans
 src/plugins/chiffon_bot/shared/render_templates/fonts/misans

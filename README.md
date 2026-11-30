@@ -173,7 +173,7 @@ uv run bot.py
 
 直接运行 Bot 时，可将同一字体放在源码的 `src/plugins/priconne/fonts/misans/` 和 `src/plugins/chiffon_bot/shared/render_templates/fonts/misans/`。远端 Playwright 需要能读取 HTML 中相同的文件 URI。MiSans 文件由部署方下载，缺文件或缺字时沿用现有字体回退。
 
-Bot 和 Playwright 镜像内置下列 OFL 1.1 字体。无 MiSans 时，Chiffon 按模板使用思源黑体、Inter、Noto Sans JP 和源泉圆体回退。Wordle 使用 Inter Bold，Bot 镜像中的 AutoPCR 表格使用 Noto Sans CJK Regular。
+Bot 和 Playwright 镜像内置下列 OFL 1.1 字体。无 MiSans 时，Chiffon 按模板使用思源黑体、Inter、Noto Sans JP 和源泉圆体回退。Wordle 使用 Inter Bold。
 
 Chiffon 的回退字体位于 `src/plugins/chiffon_bot/shared/render_templates/fonts/`，容器内对应 `/app/src/plugins/chiffon_bot/shared/render_templates/fonts/`。
 
@@ -235,7 +235,7 @@ docker compose -f docker-compose-dev.yml restart dreamrain-bot
 
 - `src/plugins/nonebot_plugin_pcrjjc/`：AGPL-3.0
 - `src/plugins/nonebot_plugin_repeater/`：GPL-3.0
-- `src/submodule/autopcr/`：CC-BY-NC-SA-4.0
+- `src/submodule/autopcr/` 采用 CC-BY-NC-SA-4.0，由主仓固定独立 AutoPCR 服务的源码版本。Bot 镜像中的日常插件通过 HTTP 调用该服务。 [部署说明](docs/deployment.md#会战账号与-autopcr-升级)
 - `src/plugins/priconne/`：未识别到明确的仓库级许可证，部分文件另有单独许可证说明
 
 如果你计划分发本项目、发布 Docker 镜像，或部署为公开网络服务，请先核对上述第三方许可证义务，尤其是 GPL / AGPL 相关条款。

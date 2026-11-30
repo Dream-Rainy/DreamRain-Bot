@@ -225,10 +225,18 @@ uv run python scripts/permissions.py export-v4 /path/to/current.v4.json
 
 ### 会战账号与 AutoPCR 升级
 
+Bot 镜像通过 HTTP 连接独立的 AutoPCR 服务。部署 AutoPCR 时，在与 Bot 对应的主仓版本检出固定的服务端源码，再与同版本的 [HTTP 桥接](../src/plugins/autopcr/_httpserver_asgi.py) 一起部署。
+
+```bash
+git submodule update --init src/submodule/autopcr
+```
+
+在 Bot 环境中填写 `autopcr_api_base_url`、`autopcr_public_base_url` 和 `autopcr_bot_token`。
+
 1. 在已完成数据库迁移的实例上保留旧 `account/<QQ>.json` 和 `clanbattle/rungroup.json`。首次连接或开启监控时会按旧文件导入账号及群快照。损坏的账号文件在日志中列出文件名和错误类型，可修复后重启重试。已导入的账号和已取消的监控均保留数据库中的状态。
 2. 在 OneBot 或官方 Bot 的好友私聊发 `绑定账号 <游戏账号> <密码>`。用 `会战账号` 查看账号编号，发 `会战账号 默认 <编号>` 选择默认账号。身份关联后，不同游戏账号都保留。两边原先各有不同默认账号时，需本人重新选择。官方好友与群身份通过 `/openid` 关联后即可在群中使用同一份授权。
 3. 会战期内在群发 `/出刀监控`。管理员可用 QQ 的成员选择器在同一条消息里 @ 一名已授权的群成员。官方 Bot 通过此次群消息的原生 @ 识别目标，使用该成员的默认游戏账号。手动启动成功时会通知一次。切换 Bot、重启或后台续接同一期监控时静默恢复采集。监控人或群管理员可发 `/取消出刀监控`。群内的 `/状态` 和管理后台均可查看最近快照及等待原因。超管命令「缓存运行群」会将所有群的监控状态导出到 `clanbattle/rungroup-uuid.json`。
-4. 独立部署 AutoPCR 远端服务时同步更新仓库中的 HTTP 桥接。聊天命令沿用 `autopcr_prefix`（默认 `#`）。例如在官方群发送 `/#日常记录`。个人操作使用已核验的旧 QQ，群账号使用已核验的旧群号及当前群角色。群管理员的「查禁用」仅查询本群可核验成员，「查群禁用」查询本群账号。「查内鬼」和「清内鬼」已在两个 Bot 和远端桥接停用。
+4. AutoPCR 聊天命令沿用 `autopcr_prefix`（默认 `#`）。例如在官方群发送 `/#日常记录`。个人操作使用已核验的旧 QQ，群账号使用已核验的旧群号及当前群角色。群管理员的「查禁用」仅查询本群可核验成员，「查群禁用」查询本群账号。「查内鬼」和「清内鬼」已在两个 Bot 和远端桥接停用。
 5. 清日常等执行请求中断后，可从已关联的另一端发送相同指令。已取得远端任务号的请求会继续查询原任务。若收到「提交回执待核对」，请运营人员按本地回执号查询 `pcr_remote_operation` 的 `id`、`remote_path`、`created_at`、`job` 和 `state`，与远端同一账号的执行记录核对。确认原任务号后，可将该条回执从 `uncertain` 更新为 `accepted` 并填入 `job`。确认已有终态或远端确未接单后，才可将该条回执标记为 `done`。人工更新须限定原回执号、`state = 'uncertain'` 和 `job IS NULL`。
 6. 需要回退时，先停止所有实例的接单和监控，保存新增账号、快照和未结回执。修订 `a5169bcc704e` 的表中已有数据时，降级命令会停止。使用同一备份点的数据库、旧文件与密钥恢复，再核对升级后的增量。
 
@@ -355,7 +363,7 @@ docker logs playwright --tail 30
 
 本地 Windows 可用同版本 Node Playwright 执行 `node tools/playwright_server.cjs`，启用 GPU 时使用 ANGLE/D3D11；Linux 使用 Vulkan 参数。服务端按自己的操作系统选择参数，远程 `HTMLRENDER_CONNECT` 不受 bot 的 `htmlrender_browser_args` 控制。其他平台可使用默认/软件路径；本轮未验证 macOS 硬件加速。
 
-Playwright 镜像注册 Inter、Noto Sans JP、思源黑体 CN 和修复后的六个源泉圆体 TW 字重。Chiffon 卡片优先使用 Bot 和 Playwright 两端只读挂载的 MiSans Regular，缺文件或缺字时按模板使用内置 OFL 字体。模板和预热共用同一份字体声明。Bot 镜像中的 AutoPCR 在原绘图路径加载 Noto Sans CJK Regular。MiSans 文件来源和挂载路径见 [README 渲染字体](../README.md#渲染字体)。原 GenSen TTC 的损坏 cmap 已修复为保留完整 TW 字形的 TTF，可核对或重新生成：
+Playwright 镜像注册 Inter、Noto Sans JP、思源黑体 CN 和修复后的六个源泉圆体 TW 字重。Chiffon 卡片优先使用 Bot 和 Playwright 两端只读挂载的 MiSans Regular，缺文件或缺字时按模板使用内置 OFL 字体。模板和预热共用同一份字体声明。MiSans 文件来源和挂载路径见 [README 渲染字体](../README.md#渲染字体)。原 GenSen TTC 的损坏 cmap 已修复为保留完整 TW 字形的 TTF，可核对或重新生成：
 
 ```bash
 uv run python tools/repair_gensen_fonts.py --check
