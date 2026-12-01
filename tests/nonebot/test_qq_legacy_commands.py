@@ -178,8 +178,9 @@ async def test_perm_requires_a_superuser_of_the_current_app_in_private(
 async def test_arena_screenshot_continues_only_in_the_original_group(
     app, seeded_song_db, qq_transport, monkeypatch,
 ):
+    import httpx
     from nonebot.adapters.qq.models import Attachment
-    from src.plugins.priconne.arena import QueryArenaMessageContextInterface, QueryBilibiliInterface, old_main
+    from src.plugins.priconne.arena import homework_image, homework_lookup
 
     # Arrange identical images from the same sender in two different groups.
     bot, requests = qq_transport
@@ -188,14 +189,14 @@ async def test_arena_screenshot_continues_only_in_the_original_group(
     image.attachments = [Attachment(content_type="image/png", url="https://qq-media.invalid/team.png")]
     other = image.model_copy(update={"id": "other-group", "group_openid": "group-008"})
 
-    async def unavailable(url, **kwargs):
-        assert url == "https://qq-media.invalid/team.png"
-        raise TimeoutError
+    async def unavailable(self, request, **kwargs):
+        assert str(request.url) == "https://qq-media.invalid/team.png"
+        raise httpx.ReadTimeout("测试下载超时")
 
-    monkeypatch.setattr(old_main.aiorequests, "get", unavailable)
+    monkeypatch.setattr(httpx.AsyncClient, "send", unavailable)
 
     # Act through the registered command and screenshot handler.
-    candidates = [_legacy_matcher(QueryBilibiliInterface), _legacy_matcher(QueryArenaMessageContextInterface)]
+    candidates = [homework_lookup, homework_image]
     async with app.test_matcher(candidates) as ctx:
         for event in (start, other, image):
             ctx.receive_event(bot, event)

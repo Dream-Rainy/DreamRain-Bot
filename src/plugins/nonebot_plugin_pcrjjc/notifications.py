@@ -17,9 +17,9 @@ from src.plugins.platform_adapter.sender import (
     PrivateDestination, PushDisabled, PushUnavailable, check_push_protocol, connected_onebots,
     group_address, group_destination,
 )
-from src.plugins.priconne.orm.arena import Entry, GroupRiseMute, PendingChange, ProfileRequest, QueryAccount, Subscriber
+from src.plugins.priconne.orm.arena import ArenaControl, Entry, GroupRiseMute, PendingChange, ProfileRequest, QueryAccount, Subscriber
 from .config import config
-from .subscriptions import SHANGHAI
+from .subscriptions import SHANGHAI, login_window_at
 
 SOURCE = "arena.change"
 VERIFICATION_SOURCE = "arena.verification"
@@ -29,10 +29,10 @@ VALID_SECONDS = 300
 PLUGIN = "nonebot_plugin_pcrjjc"
 
 
-def eligible(notice, kind, old, new):
+def eligible(notice, kind, old, new, *, level_one_open):
     if kind == 3:
         level = notice % 10
-        return level != 0 and (level != 1 or datetime.fromtimestamp(new, SHANGHAI).hour == 14)
+        return level != 0 and (level != 1 or level_one_open)
     place = 10000 if kind == 1 else 1000
     return notice // place % 10 != 0 and (new > old or notice // 100 % 10 != 0)
 
@@ -41,7 +41,12 @@ def _is_rise(kind, old, new):
     return kind in (1, 2) and new < old
 
 
-async def stage(db, player, changes, now):
+def _login_is_in_window(override, login_at, now):
+    window = login_window_at(override, now)
+    return window.contains(login_at) and window.contains(now)
+
+
+async def stage(db, player, changes, now, login_window_override):
     """Same transaction as the winning profile read. Capture only subscribers entitled at observation."""
     rows = (await db.execute(select(Subscriber, Entry, GroupRiseMute.group_uuid)
             .join(Entry, Entry.owner == Subscriber.user_uuid)
@@ -51,10 +56,11 @@ async def stage(db, player, changes, now):
     for change in changes:
         audience = []
         is_rise = _is_rise(change.kind, change.old, change.new)
+        level_one_open = change.kind == 3 and _login_is_in_window(login_window_override, change.new, now)
         for sub, item, muted_group in rows:
             if is_rise and muted_group is not None and not sub.private:
                 continue
-            if item.paused or not eligible(item.notice, change.kind, change.old, change.new):
+            if item.paused or not eligible(item.notice, change.kind, change.old, change.new, level_one_open=level_one_open):
                 continue
             if change.kind == 3:
                 baseline = item.login_baseline if item.login_baseline is not None else change.old
@@ -233,8 +239,13 @@ async def _preflight(destinations):
     raise PushUnavailable("所选 OneBot 与订阅人没有好友关系。")
 
 
-async def _message(db, row, dest):
+async def _message(db, row, dest, now):
     data = row.payload
+    level_one_open = False
+    if data["kind"] == 3:
+        settings = await db.get(ArenaControl, 1)
+        override = settings.login_window_override if settings is not None else None
+        level_one_open = _login_is_in_window(override, data["new"], now)
     room = row.target_uuid if row.target_kind == "group" else None
     if room and _is_rise(data["kind"], data["old"], data["new"]) and await db.get(GroupRiseMute, room):
         return None
@@ -249,7 +260,9 @@ async def _message(db, row, dest):
     for sub, item in await db.execute(query):
         if sub.private != (room is None) or (room and sub.group_uuid != room):
             continue
-        if item.paused or item.since_version >= data["version"] or not eligible(item.notice, data["kind"], data["old"], data["new"]):
+        if item.paused or item.since_version >= data["version"] or not eligible(
+            item.notice, data["kind"], data["old"], data["new"], level_one_open=level_one_open,
+        ):
             continue
         if not await is_allowed(db, PLUGIN, user=sub.user_uuid, group=room):
             continue
@@ -316,7 +329,7 @@ async def _deliver(key, target, kind, source=SOURCE):
             if status == "ready":
                 message = QQMessage(VERIFICATION_TEXT) if isinstance(dest.bot, QQBot) else Message(VERIFICATION_TEXT)
         else:
-            message = await _message(db, row, dest)
+            message = await _message(db, row, dest, now)
         if message is None:
             row.ready_at = None
             return

@@ -74,7 +74,7 @@ jjc/pjjc当天排名上升次数、最后登录时间。
 #5个数字依次代表jjc、pjjc、排名上升、at、上线提醒
 #例如：“竞技场设置10111 2” “竞技场设置11110 0”
 #上线提醒：第5位表示上线提醒等级，可以写0~3
-0表示关闭，1表示{config.notice_cd_min}分钟cd，仅在14点~15点报，
+0表示关闭，1表示{config.notice_cd_min}分钟cd，在当天设置的时段播报（默认14:00–15:00），
 2表示{config.notice_cd_min}分钟cd，全天报；3表示1分钟cd全天报。
 每天5点会把上线提醒等级3改成2，有需要的可以再次手动开启。
 12）在本群推送（限群聊发送，无需好友）\n13）换私聊推送（在要接收提醒的 Bot 好友私聊发送）
@@ -91,6 +91,7 @@ pcrjjc关闭私聊推送
 pcrjjc关闭排名上升
 pcrjjc删除绑定 <用户 UUID 或已关联旧 QQ>
 发送命令预览，按提示确认。
+pcrjjc上线时段 [10:00-11:00 或 默认] 查看或修改当天的一级上线提醒时段。
 """
 
 
@@ -446,6 +447,22 @@ async def arena_bulk_settings(bot: BaseBot, event: Event, matcher: Matcher, grou
 async def local_group_admin(event: ArenaGroup):
     role = event.author.member_role if isinstance(event, GroupMessageCreateEvent) else event.sender.role
     return role in {"admin", "owner"}
+
+
+login_window_command = on_regex(
+    command_pattern(r"pcrjjc上线时段(?:\s+(.+))?"),
+    permission=PRIVATE_BOT_ADMIN,
+)
+register_feature(login_window_command, "arena", stateless=True)
+
+
+@login_window_command.handle()
+async def login_window_settings(matcher: Matcher, group: tuple = RegexGroup()):
+    try:
+        window = await store.configure_login_window(group[0])
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    await matcher.finish(f"一级上线提醒时段（北京时间 {window.day}）为 {window}。")
 
 
 group_settings = arena(on_regex(

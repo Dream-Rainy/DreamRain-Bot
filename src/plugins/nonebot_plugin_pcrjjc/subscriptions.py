@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+import re
 import time
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -20,6 +21,41 @@ from src.plugins.priconne.orm.arena import (
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 NO_BINDING = "您还没有绑定竞技场！"
 BAD_INDEX = "序号超出范围，请检查您绑定的竞技场列表"
+
+
+@dataclass(frozen=True)
+class LoginWindow:
+    day: str
+    start_minute: int
+    end_minute: int
+
+    def contains(self, timestamp: int | float) -> bool:
+        local = datetime.fromtimestamp(timestamp, SHANGHAI)
+        minute = local.hour * 60 + local.minute
+        return local.date().isoformat() == self.day and self.start_minute <= minute < self.end_minute
+
+    def __str__(self):
+        start_hour, start_minute = divmod(self.start_minute, 60)
+        end_hour, end_minute = divmod(self.end_minute, 60)
+        return f"{start_hour:02}:{start_minute:02}–{end_hour:02}:{end_minute:02}"
+
+
+def login_window_at(override: dict | None, now: int | float) -> LoginWindow:
+    day = datetime.fromtimestamp(now, SHANGHAI).date().isoformat()
+    if override is not None and override["day"] == day:
+        return LoginWindow(day, override["start_minute"], override["end_minute"])
+    return LoginWindow(day, 14 * 60, 15 * 60)
+
+
+def _parse_login_window(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([0-9]{2}):([0-9]{2})-([0-9]{2}):([0-9]{2})", text)
+    if match:
+        start_hour, start_minute, end_hour, end_minute = map(int, match.groups())
+        start = start_hour * 60 + start_minute
+        end = end_hour * 60 + end_minute
+        if start_minute < 60 and end_minute < 60 and start < end <= 24 * 60:
+            return start, end
+    raise ValueError("时段格式为 HH:MM-HH:MM，结束时间须晚于开始时间，且在同一天内。")
 
 
 def game_day(now):
@@ -40,6 +76,21 @@ async def control(db):
         except IntegrityError:
             row = (await db.scalars(query)).one()
     return row
+
+
+async def configure_login_window(text: str | None = None) -> LoginWindow:
+    minutes = None if text in (None, "默认") else _parse_login_window(text)
+    async with identity.get_session() as db, db.begin():
+        row = await db.get(ArenaControl, 1) if text is None else await control(db)
+        now = time.time()
+        if text is not None:
+            override = None
+            if minutes is not None:
+                start, end = minutes
+                override = dict(day=datetime.fromtimestamp(now, SHANGHAI).date().isoformat(),
+                                start_minute=start, end_minute=end)
+            row.login_window_override = override
+        return login_window_at(row.login_window_override if row is not None else None, now)
 
 
 @dataclass

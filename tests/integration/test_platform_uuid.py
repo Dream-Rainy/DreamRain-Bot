@@ -518,6 +518,7 @@ def test_should_have_no_pending_schema_changes_after_uuid_upgrade(app):
                     "430af795d612_arena_group_rise_mute",
                     "5ace984ba627_arena_homework",
                     "fa6be72a384f_arena_login_credentials",
+                    "e3618cfda97b_arena_login_window",
                 ):
                     import_module(f"src.plugins.priconne.migrations.{revision}").upgrade()
 

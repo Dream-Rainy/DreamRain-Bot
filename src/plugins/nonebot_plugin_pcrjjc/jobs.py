@@ -10,7 +10,7 @@ from src.plugins.platform_adapter import identity
 from src.plugins.priconne.credentials import decrypt_password, encrypt_password
 from src.plugins.priconne.orm.arena import ArenaControl, Entry, Player, ProfileRequest, QueryAccount, RankChange, Subscriber
 from .notifications import stage, stage_verification
-from .subscriptions import control, game_day
+from .subscriptions import control, game_day, login_window_at
 
 LEASE_SECONDS = 24
 RESULT_SECONDS = 300
@@ -156,7 +156,7 @@ async def release(worker):
             await _release(db, account, now)
 
 
-async def _observe(db, row, info, now):
+async def _observe(db, row, info, now, login_window_override):
     player = await db.get(Player, row.uid)
     day = game_day(now)
     if player is None:
@@ -176,7 +176,7 @@ async def _observe(db, row, info, now):
     player.profile, player.rises, player.game_day = info, rises, day
     player.observed_at = now
     if changes:
-        await stage(db, player, changes, now)
+        await stage(db, player, changes, now, login_window_override)
     return changes
 
 
@@ -188,7 +188,7 @@ async def finish(ticket, profile=None, *, state="ok", pause=False, duration=None
         if account is None:
             return None
         row = await db.get(ProfileRequest, ticket.request_id)
-        changes = await _observe(db, row, profile, now) if state == "ok" else []
+        changes = await _observe(db, row, profile, now, queue.login_window_override) if state == "ok" else []
         if duration is not None and row.interval is not None and queue.average_seconds is not None:
             queue.average_seconds = queue.average_seconds * 0.8 + max(duration, 0.1) * 0.2
         row.state, row.result, row.finished_at = state, profile, now
@@ -277,11 +277,12 @@ async def availability():
         return "auth" if rows else "unavailable"
 
 
-async def schedule(refresh, notice_cd, account_count):
+async def schedule(refresh, notice_cd, account_count, *, now=None):
     """Admit each UID once across schedulers. Keep the earliest interval requested by its subscribers."""
     async with identity.get_session() as db, db.begin():
         queue = await control(db)
-        now = await _now(db, None)
+        now = await _now(db, now)
+        level_one_open = login_window_at(queue.login_window_override, now).contains(now)
         await db.execute(delete(ProfileRequest).where(ProfileRequest.finished_at < now-RESULT_SECONDS))
         rows = await db.scalars(select(Entry).join(Subscriber, Entry.owner == Subscriber.user_uuid).where(Subscriber.enabled.is_(True)))
         intervals = {}
@@ -290,10 +291,11 @@ async def schedule(refresh, notice_cd, account_count):
                 continue
             if item.notice // 1000:
                 interval = refresh
-            elif item.notice % 10:
-                interval = 60 if item.notice % 10 == 3 else max(60, notice_cd*60)
             else:
-                continue
+                level = item.notice % 10
+                if not level or (level == 1 and not level_one_open):
+                    continue
+                interval = 60 if level == 3 else max(60, notice_cd * 60)
             intervals[item.uid] = min(intervals.get(item.uid, interval), interval)
         if not intervals:
             return

@@ -1,4 +1,4 @@
-"""Read the two sets of portraits and result badges in an arena battle detail."""
+"""Identify arena teams and result badges from battle screenshots."""
 from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
@@ -88,8 +88,9 @@ async def download_battle_image(url: str) -> bytes:
     return bytes(content)
 
 
-def _portrait_rows(gray: np.ndarray, threshold: int) -> list[list[Box]]:
-    height, width = gray.shape
+def _portrait_rows(gray: np.ndarray, threshold: int, *, allow_single_team: bool = False) -> list[list[Box]]:
+    _, width = gray.shape
+    max_width = width * (.24 if allow_single_team else .12)
     contours, _ = cv2.findContours(
         cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY)[1],
         cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE,
@@ -97,7 +98,7 @@ def _portrait_rows(gray: np.ndarray, threshold: int) -> list[list[Box]]:
     boxes: list[Box] = []
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
-        if (max(18, width * .025) <= w <= width * .12 and .88 <= w / h <= 1.12
+        if (max(18, width * .025) <= w <= max_width and .88 <= w / h <= 1.12
                 and cv2.contourArea(contour) >= .72 * w * h):
             boxes.append((x, y, w, h))
 
@@ -117,12 +118,16 @@ def _portrait_rows(gray: np.ndarray, threshold: int) -> list[list[Box]]:
 
     complete = []
     for row in rows:
-        if len(row) != 10:
+        if len(row) != 10 and not (allow_single_team and len(row) == 5):
             continue
         row.sort()
         intervals = [(b[0] - a[0]) / a[2] for a, b in zip(row, row[1:])]
         # A battle row contains five evenly spaced portraits on each side of the VS divider.
-        if 1.5 <= intervals[4] <= 3.0 and all(.82 <= gap <= 1.4 for gap in intervals[:4] + intervals[5:]):
+        if len(row) == 5 and all(.82 <= gap <= 1.4 for gap in intervals):
+            complete.append(row)
+        elif len(row) == 10 and 1.5 <= intervals[4] <= 3.0 and all(
+            .82 <= gap <= 1.4 for gap in intervals[:4] + intervals[5:]
+        ):
             complete.append(row)
     return sorted(complete, key=lambda row: row[0][1])
 
@@ -153,11 +158,25 @@ def _result_badge(hsv: np.ndarray, box: Box) -> Result:
     return "unknown"
 
 
-def recognize_battle(content: bytes, *, right_attacks: bool = False) -> list[BattleLineup]:
+def _read_image(content: bytes) -> Image.Image:
     with Image.open(BytesIO(content)) as source:
         if source.width * source.height > _MAX_IMAGE_PIXELS:
             raise ValueError("截图分辨率过大")
-        image = ImageOps.exif_transpose(source).convert("RGB")
+        return ImageOps.exif_transpose(source).convert("RGB")
+
+
+def recognize_defenses(content: bytes) -> list[tuple[int, ...]]:
+    image = _read_image(content)
+    gray = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
+    rows = max((_portrait_rows(gray, threshold, allow_single_team=True) for threshold in (210, 195, 228)), key=len)
+    if not 1 <= len(rows) <= 3:
+        return []
+    portraits = load_portraits()
+    return [team for row in rows if (team := _team(image, row[-5:], portraits))]
+
+
+def recognize_battle(content: bytes, *, right_attacks: bool = False) -> list[BattleLineup]:
+    image = _read_image(content)
     rgb = np.asarray(image)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     rows = max((_portrait_rows(gray, threshold) for threshold in (210, 195, 228)), key=len)

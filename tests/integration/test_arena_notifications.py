@@ -1,7 +1,9 @@
 import asyncio
 import json
 import time
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import nonebot
 import pytest
@@ -279,6 +281,56 @@ async def test_should_accumulate_short_logins_until_each_subscribers_cooldown(ar
     await a.push.deliver_pending()
 
     assert len(a.calls) == 1 and "角色40" in a.calls[0][1] and "角色41" not in a.calls[0][1]
+
+
+async def test_should_use_the_temporary_window_for_every_level_one_subscriber_until_midnight(arena):
+    # Arrange two level-one subscribers and one all-day subscriber over two groups.
+    a = arena
+    a.now = int(datetime(2026, 12, 1, 10, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    for user, notice in zip(a.users, (11011, 11012, 11011), strict=True):
+        await a.store.set_options(user, 1, notice=notice)
+    await a.store.configure_login_window("10:00-11:00")
+    await a.observe(9, login=a.now - 1800)
+
+    # Act at the opening boundary, the old window that same day, and the next day.
+    payloads = []
+    for delta in (0, 4 * 3600, 86400):
+        a.now += delta
+        await a.observe(10, login=a.now)
+        await a.push.deliver_pending()
+        payloads.append(a.calls[:])
+        a.calls.clear()
+
+    # Assert the temporary window covers both groups and only level one changes.
+    logins = [{path: sent for path, sent in messages if "上线了" in sent} for messages in payloads]
+    room_a, room_b = "/v2/groups/room-a/messages", "/v2/groups/room-b/messages"
+    assert set(logins[0]) == {room_a, room_b}
+    assert all(name in logins[0][room_a] for name in ("角色40", "角色41")) and "角色42" in logins[0][room_b]
+    assert set(logins[1]) == {room_a} and "角色41" in logins[1][room_a] and "角色40" not in logins[1][room_a]
+    assert set(logins[2]) == {room_a, room_b} and "角色40" in logins[2][room_a] and "角色42" in logins[2][room_b]
+    assert sorted(path for path, sent in payloads[0] if "9-&gt;10" in sent) == sorted((room_a, room_b))
+
+
+async def test_should_stop_a_queued_level_one_notification_at_the_end_of_the_window(arena):
+    # Arrange a login and an unrelated rank change just before the window closes.
+    a = arena
+    a.now = int(datetime(2026, 12, 1, 10, 59, 30, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    await a.store.toggle(a.users[1], False)
+    await a.store.toggle(a.users[2], False)
+    await a.store.set_options(a.users[0], 1, notice=11011)
+    await a.store.configure_login_window("10:00-11:00")
+    await a.observe(9, login=a.now - 1800)
+    await a.observe(10, login=a.now)
+    await a.push.prepare_pending()
+
+    # Act at the closing boundary, while both observations are still fresh.
+    a.now += 30
+    await a.push.deliver_pending()
+
+    # Assert only the ranked change was delivered.
+    [(path, body)] = a.calls
+    assert path == "/v2/groups/room-a/messages" and "9-&gt;10" in body
+    assert "上线了" not in body and a.legacy == []
 
 
 async def test_should_explain_lost_onebot_friendship_and_keep_private_notifications_out_of_groups(arena, monkeypatch):

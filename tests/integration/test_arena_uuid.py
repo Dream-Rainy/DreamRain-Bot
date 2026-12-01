@@ -139,6 +139,36 @@ async def test_should_share_a_fresh_manual_observation_with_the_same_poll_round(
     assert await jobs.claim("account", "worker") is None
 
 
+async def test_should_only_poll_an_online_only_level_one_subscription_in_its_effective_window(arena_storage, modules, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import time
+
+    from src.platform_identity import ProviderKey, resolve
+
+    # Arrange desktop maintenance that moves the window ahead of a login-only poll.
+    store, jobs = modules
+    now = int(datetime(2026, 12, 1, 9, 59, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(time, "time", lambda: now)
+    async with arena_storage.begin() as db:
+        user = await resolve(db, ProviderKey.onebot("user", 42))
+        room = await resolve(db, ProviderKey.onebot("group", 111))
+    await store.add(user, room, UID, "角色", limit=1)
+    await store.set_options(user, 1, notice=1)
+    await store.configure_login_window("10:00-11:00")
+
+    # Act just before and at the opening boundary.
+    await jobs.schedule(60, 10, 1, now=now)
+    outside = await jobs.claim("account", "worker", now=now)
+    now += 60
+    await jobs.schedule(60, 10, 1, now=now)
+    inside = await jobs.claim("account", "worker", now=now)
+
+    # Assert only the in-window attempt reaches the query worker.
+    assert outside is None
+    assert inside.uid == UID
+
+
 async def test_should_downgrade_level_three_once_per_game_day_across_schedulers(modules, arena_storage):
     from src.platform_identity import ProviderKey, resolve
     store, _ = modules
@@ -453,5 +483,38 @@ def test_should_keep_existing_query_rows_across_the_login_cache_upgrade_and_down
             assert db.execute(text(
                 "SELECT key, worker, session_key, expires, pause_reason FROM pcr_arena_query_account"
             )).one() == ("old-account", "old-worker", "old-session", 123, "verification")
+    finally:
+        engine.dispose()
+
+
+def test_should_keep_the_existing_control_row_across_the_daily_login_window_migration(app):
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, text
+
+    migrations = "src.plugins.priconne.migrations."
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+            # Arrange the control table used by existing subscription and query workers.
+            import_module(migrations + "d84e19bd405a_arena_subscriptions").upgrade()
+            db.execute(text(
+                "UPDATE pcr_arena_control SET reset_day='2026-11-30', average_seconds=2.5 WHERE id=1"
+            ))
+
+            # Act through the migration and its rollback.
+            migration = import_module(migrations + "e3618cfda97b_arena_login_window")
+            migration.upgrade()
+            assert db.execute(text(
+                "SELECT reset_day, average_seconds, login_window_override FROM pcr_arena_control"
+            )).one() == ("2026-11-30", 2.5, None)
+            migration.downgrade()
+
+            # Assert the old workers can still read their settings.
+            assert db.execute(text(
+                "SELECT id, reset_day, average_seconds FROM pcr_arena_control"
+            )).one() == (1, "2026-11-30", 2.5)
     finally:
         engine.dispose()

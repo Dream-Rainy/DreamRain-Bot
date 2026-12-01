@@ -69,6 +69,7 @@ class ArenaControl(Model):
     id: Mapped[int] = mapped_column(primary_key=True)
     reset_day: Mapped[str | None] = mapped_column(String(10))
     average_seconds: Mapped[float | None] = mapped_column(Float)
+    login_window_override: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Player(Model):

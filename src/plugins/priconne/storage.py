@@ -26,10 +26,7 @@ PCR_DATA_FILE = PRICONNE_DATA_DIR / "_pcr_data.py"
 ICON_CACHE_DIR = PRICONNE_DATA_DIR / "icons"
 ICON_WARMUP_STATE_FILE = PRICONNE_DATA_DIR / "icon_warmup_state.json"
 ARENA_DATA_DIR = PRICONNE_DATA_DIR / "arena"
-ARENA_BUFFER_DIR = ARENA_DATA_DIR / "buffer"
-ARENA_BUFFER_INDEX_FILE = ARENA_BUFFER_DIR / "buffer.json"
 ARENA_DIC_FILE = ARENA_DATA_DIR / "dic.npy"
-ARENA_BEST_ATK_RECORDS_FILE = ARENA_BUFFER_DIR / "best_atk_records.json"
 CLANBATTLEWORK_FILE = PRICONNE_CACHE_DIR / "fendao" / "clanbattlework.json"
 
 STATIC_IMG_DIR = PLUGIN_ROOT / "img"
@@ -70,7 +67,7 @@ def _ensure_dirs() -> None:
         FENDAO_DATA_DIR,
         SUPPORT_QUERY_DATA_DIR,
         ICON_CACHE_DIR,
-        ARENA_BUFFER_DIR,
+        ARENA_DATA_DIR,
         CLANBATTLEWORK_FILE.parent,
     ):
         directory.mkdir(parents=True, exist_ok=True)
@@ -79,7 +76,6 @@ def _ensure_dirs() -> None:
 def migrate_legacy_storage() -> None:
     old_data_dir = PLUGIN_ROOT / "data"
     old_arena_dir = PLUGIN_ROOT / "arena"
-    old_arena_buffer_dir = old_arena_dir / "buffer"
     old_fendao_dir = PLUGIN_ROOT / "fendao"
     old_clanbattle_dir = PLUGIN_ROOT / "clanbattle"
 
@@ -96,12 +92,8 @@ def migrate_legacy_storage() -> None:
 
         _copy_tree_missing(old_data_dir / "icons", ICON_CACHE_DIR)
         _copy_file_missing(old_data_dir / "icon_warmup_state.json", ICON_WARMUP_STATE_FILE)
-        _copy_tree_missing(old_arena_buffer_dir, ARENA_BUFFER_DIR)
         _copy_file_missing(old_arena_dir / "dic.npy", ARENA_DIC_FILE)
         _copy_file_missing(old_fendao_dir / "clanbattlework.json", CLANBATTLEWORK_FILE)
-
-        if not ARENA_BUFFER_INDEX_FILE.exists():
-            ARENA_BUFFER_INDEX_FILE.write_text("{}", encoding="utf-8")
     except Exception as e:
         logger.warning(f"priconne legacy storage migration failed: {e}")
 

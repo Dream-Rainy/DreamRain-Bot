@@ -158,6 +158,75 @@ async def test_should_record_once_and_find_homework_with_bjjc(
         await route.delete()
 
 
+async def test_should_report_no_local_homework_on_a_group_miss(
+    app, seeded_song_db, arena_storage, qq_transport, battle_screenshot, monkeypatch,
+):
+    from nonebot_plugin_htmlrender import browser
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.priconne import chara
+    from src.plugins.priconne.arena.arena import save_homework
+    from src.plugins.priconne.arena.screenshot import BattleLineup
+
+    # Arrange a winning match in another group and an offline browser boundary.
+    official, requests = qq_transport
+    async with arena_storage.begin() as db:
+        other_room = await resolve(db, ProviderKey.onebot("group", 457))
+    await save_homework(other_room, [BattleLineup(LEFT, RIGHT, "win")])
+
+    async def unexpected_browser(*args, **kwargs):
+        raise AssertionError("本群无作业时仍然启动了外部查作业浏览器")
+
+    monkeypatch.setattr(browser, "init_browser", unexpected_browser)
+    query = "bjjc " + " ".join(chara.fromid(unit).name for unit in RIGHT)
+
+    # Act through the public lookup command.
+    async with app.test_matcher(arena_matchers()) as ctx:
+        ctx.receive_event(official, full_group(official, query, "local-miss"))
+
+    # Assert that another group's winning team is not returned.
+    [reply] = official_replies(requests)
+    assert "本群暂无匹配的进攻胜利战报。" in reply
+
+
+@pytest.mark.parametrize("quoted", [False, True], ids=["defense-crop", "quoted-battle"])
+async def test_should_find_local_wins_from_a_defense_image(
+    app, seeded_song_db, arena_storage, qq_transport, battle_screenshot, monkeypatch, quoted,
+):
+    from src.plugins.platform_adapter import identity
+    from src.plugins.priconne.arena.arena import save_homework
+    from src.plugins.priconne.arena.screenshot import BattleLineup
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange one local win and a defense screenshot or quoted full battle.
+    official, requests = qq_transport
+    event = official_image(official, "bjjc", "defense-image", quoted)
+    who = OfficialIdentity.from_event(official, event)
+    async with arena_storage.begin() as db:
+        room = await identity.verified_group(db, who=who)
+    await save_homework(room, [BattleLineup(LEFT, RIGHT, "win")])
+    content = battle_screenshot[0]
+    if not quoted:
+        with Image.open(BytesIO(content)) as image:
+            out = BytesIO()
+            image.crop((416, 148, 744, 237)).save(out, format="PNG")
+            content = out.getvalue()
+
+    async def download(self, request, **kwargs):
+        assert str(request.url) == IMAGE_URL
+        return httpx.Response(200, content=content, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", download)
+
+    # Act using the public query command and image.
+    async with app.test_matcher(arena_matchers()) as ctx:
+        ctx.receive_event(official, event)
+
+    # Assert a single result for the recorded winning team.
+    [reply] = official_replies(requests)
+    assert "本群录入 · 进攻胜利" in reply
+    assert any(path == "/v2/media-images/complete" for path, _ in requests)
+
+
 @pytest.mark.parametrize("command, expected", [
     ("记一下", "未识别到完整的攻防阵容"),
     ("记一下这首歌", None),

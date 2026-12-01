@@ -36,7 +36,7 @@
 | 猜歌 | 舞萌猜曲小游戏 | [guess-song](https://github.com/apshuang/nonebot-plugin-guess-song) |
 | 抽签 / 塔罗 | 运势占卜 | [fortune](https://github.com/MinatoAquaCrews/nonebot_plugin_fortune) · [tarot](https://github.com/MinatoAquaCrews/nonebot_plugin_tarot)（改） |
 | 状态图 | 服务器状态图生成 | [picstatus](https://github.com/lgc-NB2Dev/nonebot-plugin-picstatus)（改） |
-| 公主连接 | 公会战 / JJC 查询 / 角色猜谜 / Wiki 资料查询 | [pcrjjc](https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc)（改） · [priconne](THIRD_PARTY_NOTICES.md#priconne)（改） · [kanna_note](https://github.com/SonderXiaoming/kanna_note)（改） |
+| 公主连接 | 公会战 / 竞技场排名与本群作业 / 角色猜谜 / Wiki 资料查询 | [pcrjjc](https://github.com/reine-ishyanami/nonebot-plugin-pcrjjc)（改） · [priconne](THIRD_PARTY_NOTICES.md#priconne)（改） · [kanna_note](https://github.com/SonderXiaoming/kanna_note)（改） |
 | GitHub 卡片 | 检测 GitHub 链接自动发送仓库信息 | [githubcard](https://github.com/ElainaFanBoy/nonebot_plugin_githubcard)（改） |
 | 疯狂星期四 | KFC 疯四文案生成 | [crazy-thursday](https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday) |
 | Wordle | 猜词游戏 | [wordle](https://github.com/noneplugin/nonebot-plugin-wordle) |
@@ -81,7 +81,9 @@
 - **自然语言查歌** — 发送 `セツナトリップ是什么歌`。官方应用已开通自定义键盘并启用互动时，点歌曲按钮可直接查看曲目。备用选曲方式见 [查歌和官方 QQ 连接](docs/deployment.md#查歌和官方-qq-连接)。
 - **账号系统** — `/acc help`、`/acc.bind`、`/acc.list`
 - **会战** — `状态`、`今日刀表`、`剩余补偿`、`预约表`、`/当前战报`、`/会战复盘`。群管理员可用 `开启本期登记`，会战成员可用 `/登记会战成员 <游戏ID>`。
-- **竞技场** — `/竞技场绑定 <13位游戏UID>`、`/竞技场查询 <13位游戏UID>`、`竞技场查询 @成员`、`/竞技场订阅状态`
+- **竞技场排名** — `/竞技场绑定 <13位游戏UID>` 订阅播报，可用 `/竞技场查询 <13位游戏UID>`、`竞技场查询 @成员` 和 `/竞技场订阅状态`。
+- **本群竞技场作业** — 附图或引用对战履历详情后发「记一下」。用 `bjjc 五人防守阵容` 或附图查本群录入的进攻胜利战报。
+- **一级上线提醒** — 超管好友私聊发 `pcrjjc上线时段 10:00-11:00` 可调整当天的全局时段，北京时间零点恢复 14:00–15:00。
 - **日程提醒** — 群主或管理员可发 `/日程提醒设置 18:42`。官方端需要群允许主动消息。
 - **今天吃什么** — `/今天吃什么` 返回一道菜的名称和图片。
 - 上一届音游赛事已结束。`/event.help` 可查看暂停说明，历届队伍与成绩保留。

@@ -1,6 +1,8 @@
 import asyncio
 import re
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -10,6 +12,48 @@ from tests.nonebot.test_binding_only_groups import onebot_wire
 from tests.nonebot.test_first_command_link import binding_bots, old_post, qq_post
 
 UID = 1000000000001
+
+
+async def test_should_limit_the_daily_login_window_to_superuser_friend_chats(
+    app, arena_storage, seeded_song_db, qq_transport, onebot_wire, monkeypatch,
+):
+    from nonebot.adapters.onebot.v11 import Message, PrivateMessageEvent
+
+    # Arrange two authorized friend identities, a group owner and an unrelated QQ application.
+    plugin = load_nonebot_plugin("src.plugins.nonebot_plugin_pcrjjc", "nonebot_plugin_pcrjjc")
+    official, requests = qq_transport
+    monkeypatch.setattr(official.config, "superusers", {"qq:test-app:000123", "qq:other-app:stranger", "123"})
+    monkeypatch.setattr(onebot_wire.bot.config, "superusers", set(official.config.superusers))
+    clock = datetime(2026, 12, 1, 10, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+    monkeypatch.setattr(time, "time", lambda: clock)
+    set_command = "/pcrjjc上线时段 10:00-11:00"
+    group = qq_message(True, "/pcrjjc上线时段 09:00-10:00")
+    group.author.member_role = "owner"
+    stranger = qq_message(False, "/pcrjjc上线时段 08:00-09:00")
+    stranger.author.user_openid = "stranger"
+    read = PrivateMessageEvent(
+        time=1, self_id=10000, post_type="message", sub_type="friend", user_id=123,
+        message_type="private", message_id=99, message=Message("/pcrjjc上线时段"),
+        raw_message="/pcrjjc上线时段", font=0, sender={"user_id": 123},
+    )
+
+    # Act through the real QQ and OneBot matchers.
+    async with app.test_matcher(list(plugin.matcher)) as ctx:
+        for event in (qq_message(False, set_command), group, stranger):
+            ctx.receive_event(official, event)
+        ctx.receive_event(onebot_wire.bot, read)
+        ctx.receive_event(official, qq_message(False, "/pcrjjc上线时段 25:00-26:00"))
+        ctx.receive_event(official, qq_message(False, "/pcrjjc上线时段 默认"))
+
+    # Assert only friend superusers can write, validation reports the error, and reset works.
+    messages = [(path, body["content"]) for path, body in requests if path.endswith("/messages")]
+    assert [path for path, _ in messages] == ["/v2/users/000123/messages"] * 3
+    assert "2026-12-01" in messages[0][1] and "10:00–11:00" in messages[0][1]
+    assert "时段格式" in messages[1][1]
+    assert "14:00–15:00" in messages[2][1]
+    [(_, reply)] = onebot_wire.sent
+    assert (reply["message_type"], reply["user_id"]) == ("private", 123)
+    assert "10:00–11:00" in str(reply["message"])
 
 
 async def test_should_bind_and_query_from_an_official_only_group_and_read_settings_while_offline(

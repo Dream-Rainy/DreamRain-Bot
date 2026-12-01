@@ -6,10 +6,6 @@
 
 ## 配置
 
-环境变量（或 `bot.py` 所在目录的 `.env` 文件）：
-
-- `priconne_arena_auth_key`：arena 查询 API 认证密钥（用于 bjjc/rjjc/tjjc 查作业）
-
 群权限与 `chiffon_bot` 等相同，由 `permission_admin` 统一管理：默认全群可用，在群内使用 `perm off priconne` 可禁用本群（`perm list` 可查看本群是否可用）。
 
 ## 功能说明
@@ -143,15 +139,14 @@ OneBot 和 QQ 官方 Bot 都支持【状态】【boss状态】【预约表】【
 ### 4. 其他
 
 - 【切噜一下】【切噜～♪】切噜语转换
-- bjjc/rjjc/tjjc + 防守队伍：arena 查作业（需配置 `arena_auth_key`）
 - 【记一下】：在群里把命令和完整的「对战履历详情」截图同发，也可以引用图片后发送命令。默认录入 B 服主动挑战战报，左侧为进攻方。若是别人打你的防守战报，可发【记一下 右攻】。只有识别完整的五人阵容才会入库。
-- 【bjjc 防守阵容】：优先查本群录入的进攻胜利作业，再按现有方式查找。胜负未明或进攻失败的记录保留在本群库中。
+- 【bjjc 防守阵容】查本群录入的进攻胜利作业。可输入五个角色名，也可附图、引用图片或先发命令再补图。胜负未明或进攻失败的记录保留在本群库中。
 - 【更新花名册】/【重载花名册】 — 两端超管在好友私聊发起角色别名库后台更新，可发送【花名册更新状态】查看结果。
 
 ## 数据目录
 
 - 个人会战账号、监控归属和快照保存在身份数据库。旧账号目录、助战、分刀用户配置和设备 ID 由 `nonebot_plugin_localstore` 接管，默认位于 `localstore` 的 `data/priconne/`
-- 角色头像、arena 查询结果、识别库、作业网数据等可再生成缓存由 `nonebot_plugin_localstore` 接管，默认位于 `localstore` 的 `cache/priconne/`
+- 本群作业保存在身份数据库。头像和识别字典由 `nonebot_plugin_localstore` 接管，默认位于 `localstore` 的 `data/priconne/`。
 
 ### 档线与播报
 
