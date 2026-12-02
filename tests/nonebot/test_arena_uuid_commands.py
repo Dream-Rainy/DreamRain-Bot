@@ -14,6 +14,51 @@ from tests.nonebot.test_first_command_link import binding_bots, old_post, qq_pos
 UID = 1000000000001
 
 
+@pytest.mark.parametrize("protocol", ["qq", "onebot"])
+async def test_should_offer_versioned_source_with_arena_help_for_members(
+    app, arena_storage, seeded_song_db, qq_transport, onebot_wire, monkeypatch, protocol,
+):
+    from nonebot.adapters.onebot.v11 import Message, PrivateMessageEvent
+
+    # Arrange a distributed image with a known source revision and an ordinary user.
+    repository = "https://github.com/Dream-Rainy/DreamRain-Bot"
+    revision = "a" * 40
+    monkeypatch.setenv("IMAGE_SOURCE", repository)
+    monkeypatch.setenv("VCS_REF", revision)
+    plugin = load_nonebot_plugin("src.plugins.nonebot_plugin_pcrjjc", "nonebot_plugin_pcrjjc")
+    from src.plugins.nonebot_plugin_pcrjjc import text2img
+
+    monkeypatch.setattr(text2img, "font_path", "DejaVuSans.ttf")
+    command = "/竞技场帮助"
+    if protocol == "qq":
+        bot, requests = qq_transport
+        event = qq_message(True, command)
+    else:
+        bot = onebot_wire.bot
+        event = PrivateMessageEvent(
+            time=1, self_id=10000, post_type="message", sub_type="friend", user_id=321,
+            message_type="private", message_id=99, message=Message(command),
+            raw_message=command, font=0, sender={"user_id": 321},
+        )
+
+    # Act through the real help command and the normal media sender.
+    async with app.test_matcher(list(plugin.matcher)) as ctx:
+        ctx.receive_event(bot, event)
+
+    # Assert the exact revision is available as text in the same reply as the help image.
+    url = f"{repository}/tree/{revision}"
+    if protocol == "qq":
+        (path, reply), = [(path, body) for path, body in requests if path.endswith("/messages")]
+        content = reply.get("markdown", {}).get("content", "")
+        assert url in content
+        assert (path, reply["msg_type"]) == ("/v2/groups/group-007/messages", 2)
+        assert "qqbot-media://image/" in content
+    else:
+        (api, reply), = onebot_wire.sent
+        assert url in reply["message"].extract_plain_text()
+        assert (api, reply["user_id"], len(reply["message"]["image"])) == ("send_msg", 321, 1)
+
+
 async def test_should_limit_the_daily_login_window_to_superuser_friend_chats(
     app, arena_storage, seeded_song_db, qq_transport, onebot_wire, monkeypatch,
 ):

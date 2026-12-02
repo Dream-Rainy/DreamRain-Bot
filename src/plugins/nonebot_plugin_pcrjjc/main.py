@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from os import getenv
 from secrets import token_urlsafe
 import time
 
@@ -123,11 +124,13 @@ async def execute(matcher, action, success=None):
     await matcher.finish(success or result)
 
 
-async def picture(bot, event, text):
+async def picture(bot, event, text, *, caption: str = ""):
     try:
         message = MessageSegment.image(image_draw(text))
     except OSError:
         message = text
+    if caption:
+        message = MessageSegment.text(caption + "\n") + message
     await send_to_event(bot, event, message)
 
 
@@ -146,7 +149,11 @@ async def help_command(bot: BaseBot, event: ArenaMessage):
         help_text += sv_help_private_admin
     if await query.admin(bot, event):
         help_text += "\n/validatex 查看查询账号的人工验证任务"
-    await picture(bot, event, help_text)
+    repository, revision = getenv("IMAGE_SOURCE"), getenv("VCS_REF")
+    caption = ""
+    if repository and revision:
+        caption = f"本版本源码（AGPLv3）\n{repository.rstrip('/')}/tree/{revision}"
+    await picture(bot, event, help_text, caption=caption)
 
 
 group_count_cmd = on_fullmatch(command_names("查询群数"))

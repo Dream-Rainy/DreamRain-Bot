@@ -19,6 +19,10 @@ submodule revisions recorded there. The Bot image carries this notice in
 `/usr/share/doc/dreamrain-bot/` and the bundled plugin license texts in
 `/app/src/plugins/` alongside the plugin source.
 
+Bot users can use `竞技场帮助` to obtain the corresponding source link for
+the running image. The link uses the repository and revision passed to the image
+build. [Deployment](docs/deployment.md#竞技场源码)
+
 ## Included Third-Party Code
 
 ### nonebot_plugin_fortune
@@ -27,7 +31,8 @@ submodule revisions recorded there. The Bot image carries this notice in
 - Source: <https://github.com/MinatoAquaCrews/nonebot_plugin_fortune>
 - Package metadata: <https://pypi.org/project/nonebot-plugin-fortune/>
 - Author: KafCoppelia
-- License: MIT
+- Bundled MIT license with the 2022 KafCoppelia copyright notice.
+  [Local license](src/plugins/nonebot_plugin_fortune/LICENSE) · [Upstream license at `136a6db`](https://github.com/MinatoAquaCrews/nonebot_plugin_fortune/blob/136a6db97bd8c778811fdb2f60d07b6b95f3e70e/LICENSE)
 - Local changes: included as local plugin code with project-specific changes.
 
 ### nonebot_plugin_tarot
@@ -46,9 +51,9 @@ submodule revisions recorded there. The Bot image carries this notice in
 - Path: `src/plugins/nonebot_plugin_githubcard/`
 - Source: <https://github.com/ElainaFanBoy/nonebot_plugin_githubcard>
 - Package metadata: <https://pypi.org/project/nonebot-plugin-githubcard/>
-- License reference: <https://data.safetycli.com/packages/pypi/nonebot-plugin-githubcard/>
 - Author: Nanako
-- License: MIT
+- Bundled MIT license with the 2023 Nanako copyright notice.
+  [Local license](src/plugins/nonebot_plugin_githubcard/LICENSE) · [Upstream license at `f67f436`](https://github.com/ElainaFanBoy/nonebot_plugin_githubcard/blob/f67f436c3f84fb541f8f751476ae9f984054f083/LICENSE)
 - Local changes: included as local plugin code with project-specific changes.
 
 ### nonebot_plugin_picstatus
@@ -57,7 +62,8 @@ submodule revisions recorded there. The Bot image carries this notice in
 - Source: <https://github.com/lgc-NB2Dev/nonebot-plugin-picstatus>
 - Package metadata: <https://pypi.org/project/nonebot-plugin-picstatus/>
 - Author: student_2333
-- License: MIT
+- Bundled MIT license with the 2022 LgCookie copyright notice.
+  [Local license](src/plugins/nonebot_plugin_picstatus/LICENSE) · [Upstream license at `0112714`](https://github.com/lgc-NB2Dev/nonebot-plugin-picstatus/blob/0112714ae5f128007e7a17f692e17083a67bed37/LICENSE)
 - Local changes: included as local plugin code with project-specific changes.
 
 ### nonebot_plugin_wordle
@@ -65,9 +71,9 @@ submodule revisions recorded there. The Bot image carries this notice in
 - Path: `src/plugins/nonebot_plugin_wordle/`
 - Source: <https://github.com/noneplugin/nonebot-plugin-wordle>
 - Package metadata: <https://pypi.org/project/nonebot-plugin-wordle/>
-- License reference: <https://data.safetycli.com/packages/pypi/nonebot-plugin-wordle/>
 - Copyright holder: noneplugin/nonebot-plugin-wordle contributors
-- License: MIT
+- Bundled MIT license with the 2022 MeetWq copyright notice.
+  [Local license](src/plugins/nonebot_plugin_wordle/LICENSE) · [Upstream license at `d6d7349`](https://github.com/noneplugin/nonebot-plugin-wordle/blob/d6d73494c943c519e28344bad5e929f07502fb2f/LICENSE)
 - Local changes: included as local plugin code.
 
 ### kanna_note
@@ -201,5 +207,13 @@ under Xiaomi's license.
 The [NoneBot QQ adapter](https://github.com/nonebot/adapter-qq) is installed
 from its [1.7.4 release](https://pypi.org/project/nonebot-adapter-qq/1.7.4/),
 which declares MIT. See the dependency manifests for the full installed set,
-including the matching plugin wheels listed above. Generate and ship a
-dependency license report when preparing release artifacts.
+including the matching plugin wheels listed above. The Bot image ships the
+generated report at `/usr/share/doc/dreamrain-bot/DEPENDENCY_LICENSES.json`.
+The following entries supplement packages that the report lists as `UNKNOWN`.
+
+| Locked dependency | License shipped in the Bot image | Matching source |
+| --- | --- | --- |
+| `aiocache 0.12.3` | BSD-3-Clause in the installed wheel | [0.12.3 source distribution](https://pypi.org/project/aiocache/0.12.3/#files) |
+| `arcade-helper 0.1.0` | [MIT](src/submodule/arcade-helper/LICENSE) in the editable source checkout | [Pinned submodule](https://github.com/Dream-Rainy/arcade-helper/tree/bd925222d659d5b38b591f9bb7a7d707d5a0c2f8) |
+| `bili-ticket-gt-python 0.3.2` | GNU AGPLv3 in the installed wheel | [Source archive matching the locked version](https://files.pythonhosted.org/packages/cc/0a/fd85c2f1728070457864b89e0cd23addd9585c456e3c83c6909504ef8ec5/bili_ticket_gt_python-0.3.2.tar.gz) |
+| `nonestorage 0.1.0` | MIT in the installed wheel | [0.1.0 source distribution](https://pypi.org/project/nonestorage/0.1.0/#files) |

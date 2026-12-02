@@ -130,6 +130,8 @@ CMD ["uv", "run", "bot.py"]
 # 将易变元数据放在最后，避免每次提交使依赖层缓存失效。
 ARG IMAGE_SOURCE=""
 ARG VCS_REF=""
+ENV IMAGE_SOURCE="${IMAGE_SOURCE}" \
+    VCS_REF="${VCS_REF}"
 LABEL org.opencontainers.image.source="${IMAGE_SOURCE}" \
       org.opencontainers.image.description="DreamRain-Bot NoneBot2 container image" \
       org.opencontainers.image.revision="${VCS_REF}"

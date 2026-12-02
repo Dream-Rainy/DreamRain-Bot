@@ -230,6 +230,10 @@ uv run python scripts/permissions.py export-v4 /path/to/current.v4.json
 
 官方路由群收到成员退群通知时，竞技场会按同一组群与成员 UUID 清理该成员发往本群的订阅。两端报告同一次退群时，订阅只删除一次。OneBot 在这些群里静默处理，好友私聊和发往其他群的订阅按原投递设置继续工作。
 
+### 竞技场源码
+
+在群聊或好友私聊发送 `/竞技场帮助`，可从帮助图前的文字复制当前镜像对应的源码链接。GHCR 发布会自动传入构建参数 `IMAGE_SOURCE` 和 `VCS_REF`。自行构建并提供给用户时，将两项分别设为发布源码的 GitHub 仓库地址和实际用于构建的提交号。
+
 ### 会战账号与 AutoPCR 升级
 
 Bot 镜像通过 HTTP 连接独立的 AutoPCR 服务。部署 AutoPCR 时，在与 Bot 对应的主仓版本检出固定的服务端源码，再与同版本的 [HTTP 桥接](../src/plugins/autopcr/_httpserver_asgi.py) 一起部署。
