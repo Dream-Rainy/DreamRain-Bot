@@ -115,7 +115,7 @@ PLUGIN_ADAPTERS={"whateat.eat":["qq"]}
 | `guess_song` | `/开字母`、`/猜曲绘`、`/听歌猜曲`、`/前三` | 各玩法复用原曲库、封面和音频。按群 UUID 开局、按用户 UUID 计入每日榜。15:00 和 23:57 按有成绩的群生成排行。 |
 | `wordle` | `猜单词`、`提示`、`结束猜单词` | 群内共用一局，好友私聊按用户 UUID 单独开局。进行中的对局保存在进程内。 |
 | `tarot` | `塔罗牌`、`占卜` | 官方 QQ 以图文发送牌面及说明。OneBot 群可使用原有合并转发。 |
-| `crazy_thursday`、`picstatus` | `疯狂星期四`、`运行状态` | 运行状态沿用 `PS_COMMAND` 和 `PS_ONLY_SU`。在官方 QQ 群，`状态` 用于会战。 |
+| `picstatus` | `运行状态` | 运行状态沿用 `PS_COMMAND` 和 `PS_ONLY_SU`。在官方 QQ 群，`状态` 用于会战。 |
 | `githubcard`、`bilibili` | GitHub 仓库链接、B 站链接、`搜视频 <标题>` | 全量群直接发链接即可。B 站沿用原有名单与 `analysis_enable_search` 设置。 |
 
 部署时在共享身份库执行 `scripts/orm.py upgrade`、`check` 和 `current`，确认修订 `be716e02a9dc` 已生效。各实例应使用同一身份库、群路由和聊天记录库，挂载原有 localstore、菜单和猜歌素材。表情与词云继续使用原有的 uninfo 会话表、使用记录和消息表。

@@ -30,7 +30,7 @@ PilotFeature = Literal[
     "mai.song", "chuni.song", "whateat.eat", "openid", "accounts", "events", "clanbattle",
     "arena", "autopcr", "calendar", "management", "aliases", "arcade.query", "fortune",
     "memes", "wordcloud", "guess_song", "wordle", "tarot", "picstatus",
-    "crazy_thursday", "githubcard", "bilibili", "permission_admin",
+    "githubcard", "bilibili", "permission_admin",
 ]
 ENTERTAINMENT_PLUGINS = {key: "nonebot_plugin_" + key for key in ("fortune", "memes", "wordcloud", "guess_song")}
 ENTERTAINMENT_PLUGINS["whateat.eat"] = "nonebot_plugin_whateat_pic"
@@ -43,7 +43,9 @@ SONG_LOOKUPS = {"mai.song", "chuni.song", "arcade.query"}
 class RoutingConfig(BaseModel):
     bot_adapters: list[Protocol] | None = Field(default=None, min_length=1)
     # Accept retired plugin keys from existing deployments.
-    plugin_adapters: dict[PilotFeature | Literal["repeater", "pokepoke"], set[Protocol]] = Field(default_factory=dict)
+    plugin_adapters: dict[
+        PilotFeature | Literal["repeater", "pokepoke", "crazy_thursday"], set[Protocol],
+    ] = Field(default_factory=dict)
 
     @field_validator("bot_adapters", "plugin_adapters", mode="before")
     @classmethod

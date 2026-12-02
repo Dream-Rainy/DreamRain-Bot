@@ -21,19 +21,6 @@ submodule revisions recorded there. The Bot image carries this notice in
 
 ## Included Third-Party Code
 
-### nonebot_plugin_crazy_thursday
-
-- Path: `src/plugins/nonebot_plugin_crazy_thursday/`
-- Source: <https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday>
-- Package metadata: <https://pypi.org/project/nonebot_plugin_crazy_thursday/>
-- Author: KafCoppelia
-- The upstream [MIT license](https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday/blob/4734a3a26/LICENSE) is bundled as [LICENSE](src/plugins/nonebot_plugin_crazy_thursday/LICENSE).
-- Local changes: included as local plugin code; may have project integration
-  changes.
-- The bundled `post.json` matches the [direct upstream copy](https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday/blob/4734a3a26/nonebot_plugin_crazy_thursday/post.json).
-  Upstream credits [Nicr0n's HoshinoBot plugin](https://github.com/Nicr0n/fucking_crazy_thursday/tree/c9b342951).
-  That earlier text collection also contains some of the bundled entries. Its redistribution terms remain unconfirmed.
-
 ### nonebot_plugin_fortune
 
 - Path: `src/plugins/nonebot_plugin_fortune/`

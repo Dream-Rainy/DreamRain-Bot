@@ -64,6 +64,7 @@ nonebot.init(
     db_engine="sqlite",
     db_url="data/test.sqlite3",
     permission_admin_path="data/test-permissions.json",
+    plugin_adapters='{{"crazy_thursday":["qq"]}}',
 )
 nonebot.get_driver().register_adapter(OnebotAdapter)
 nonebot.load_plugin("nonebot_plugin_saa")
@@ -72,6 +73,7 @@ nonebot.load_plugins("src/plugins")
 loaded_names = {{plugin.name for plugin in get_loaded_plugins()}}
 missing_local_plugins = {LOCAL_PLUGIN_DIRS!r} - loaded_names
 missing_core_plugins = {CORE_LOCAL_PLUGINS!r} - loaded_names
+assert "nonebot_plugin_crazy_thursday" not in loaded_names
 assert not missing_local_plugins, f"missing local plugins: {{sorted(missing_local_plugins)}}"
 assert not missing_core_plugins, f"missing core plugins: {{sorted(missing_core_plugins)}}"
 """
