@@ -148,7 +148,7 @@ docker logs dreamrain-bot --tail 40
 
 Docker Desktop on Windows maps bind-mounted host files through a file sharing layer where recursive `chmod` can be very slow. `docker-compose-dev.yml` therefore runs `dreamrain-bot` as root and overrides the production `entrypoint.sh`, starting the bot directly with `uv run bot.py`.
 
-Production images still use `entrypoint.sh` and the non-root `appuser` flow. Do not copy the dev compose root/entrypoint override into production compose files.
+The production Compose example builds and runs the Bot with the same numeric UID/GID and starts it with `tini`. Prepare bind-mounted paths as described in [the deployment guide](docs/deployment.md). Running the image directly uses `entrypoint.sh`.
 
 ## Architecture
 

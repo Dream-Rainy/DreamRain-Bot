@@ -95,8 +95,10 @@ ENV UID=${UID} \
     PYTHONIOENCODING=utf-8
 
 # 创建用户和组
-RUN groupadd -g ${GID} appuser && \
-    useradd -m -u ${UID} -g ${GID} -s /bin/bash appuser
+RUN if ! getent group "$GID" >/dev/null; then \
+        groupadd -g "$GID" appuser; \
+    fi && \
+    useradd -m -u "$UID" -g "$GID" -s /bin/bash appuser
 
 WORKDIR /app
 

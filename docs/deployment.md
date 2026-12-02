@@ -27,18 +27,23 @@ uv run python -c "import secrets; print(secrets.token_urlsafe(32))" > secrets/pr
 /priconne.validate <编号> <人工验证结果>
 ```
 
-5. 使用 `docker-compose.example.yml` 作为部署配置，首次构建并启动全部服务：
+5. 使用 `docker-compose.example.yml` 作为部署配置。在 Linux／WSL 上，以拥有运行数据的宿主用户执行以下命令。
 
-```powershell
+```bash
 cp docker-compose.example.yml docker-compose.yml
-docker compose --env-file .env.prod up --build
+mkdir -p runtime/data runtime/logs
+./scripts/docker-compose.sh --env-file .env.prod up --build
 ```
 
-生产环境：
+如果设置了 `APP_DATA_DIR` 或 `APP_LOG_DIR`，在宿主上创建相应目录。Bot 直接以宿主 UID/GID 启动，挂载的数据和日志须对该身份可写，`.env.prod` 和凭据密钥须可读。两个文件均为只读挂载。已有目录如果属主不同，可在 `.env.prod` 里指定该部署所用的 `UID` 和 `GID`，或在宿主侧调整访问权限。
 
-```powershell
-docker compose --env-file .env.prod -f docker-compose.yml pull --ignore-buildable
-docker compose --env-file .env.prod -f docker-compose.yml up -d --build
+脚本将当前 UID/GID 传给 Compose，环境变量或 `.env.prod` 的显式值优先。已有配置若沿用了旧模板的 `UID=1000` 和 `GID=1000`，可以在核对目录属主后删去这两行，启用自动识别。用 PowerShell 或 Portainer 直接运行 Compose 时，在部署配置中设置所需的 `UID` 和 `GID`，缺省值为 `1000:1000`。更改 UID/GID 时使用 `--build`，使镜像内可写目录和运行身份一致。
+
+更新生产环境时执行下面两条命令。
+
+```bash
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml pull --ignore-buildable
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml up -d --build
 ```
 
 > [!TIP]
@@ -50,11 +55,11 @@ docker compose --env-file .env.prod -f docker-compose.yml up -d --build
 
 先备份数据库，并确保迁移使用的是本次部署的新镜像。停止旧 Bot 后，依次执行以下命令；只有上一条成功退出后才执行下一条，迁移或检查失败时停止部署并查看日志：
 
-```powershell
-docker compose --env-file .env.prod -f docker-compose.yml stop dreamrain-bot
-docker compose --env-file .env.prod -f docker-compose.yml run --rm -T dreamrain-bot /app/.venv/bin/python scripts/orm.py upgrade
-docker compose --env-file .env.prod -f docker-compose.yml run --rm -T dreamrain-bot /app/.venv/bin/python scripts/orm.py check
-docker compose --env-file .env.prod -f docker-compose.yml up -d dreamrain-bot
+```bash
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml stop dreamrain-bot
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml run --rm -T dreamrain-bot /app/.venv/bin/python scripts/orm.py upgrade
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml run --rm -T dreamrain-bot /app/.venv/bin/python scripts/orm.py check
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml up -d dreamrain-bot
 ```
 
 `run --rm -T` 使用服务的环境配置、数据卷和容器入口创建一次性容器，并禁用伪终端。`scripts/orm.py upgrade` 在项目插件加载完成后直接执行 `nonebot-plugin-orm` 迁移，无需回答 Bot 启动时的确认提示。此操作只需在部署时执行一次；生产环境保留默认启动检查。
@@ -357,7 +362,7 @@ LXNS 账号按内部用户 UUID 归属。两端核验关联后，已有的游戏
 Linux NVIDIA 部署需先安装宿主 NVIDIA 驱动与 NVIDIA Container Toolkit，再启用设备覆盖：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 docker logs playwright --tail 30
 ```
 
