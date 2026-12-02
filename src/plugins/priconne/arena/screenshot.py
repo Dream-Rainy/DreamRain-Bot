@@ -3,20 +3,21 @@ from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from pickle import UnpicklingError
+import re
 from typing import Literal
 
 import cv2
 import httpx
 import numpy as np
+from nonebot import logger
 from PIL import Image, ImageOps
 
-from .. import chara, storage
-from .record import update_dic
+from .. import chara
 
 _MAX_IMAGE_BYTES = 16 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 12_000_000
 _LANCZOS = Image.Resampling.LANCZOS
+_ICON_NAME = re.compile(r"(?:icon_unit_)?([0-9]{6})\.(?:png|webp)", re.IGNORECASE)
 Box = tuple[int, int, int, int]
 Result = Literal["win", "loss", "unknown"]
 
@@ -63,17 +64,32 @@ class PortraitIndex:
 
 
 @lru_cache(maxsize=1)
-def _load_portrait_file(path: Path, modified_ns: int) -> PortraitIndex:
-    return PortraitIndex(np.load(path, allow_pickle=True).item())
+def _build_portrait_index(cache_revision: tuple[Path, int]) -> PortraitIndex:
+    directory, _ = cache_revision
+    icons = {}
+    for path in sorted(directory.iterdir()):
+        match = _ICON_NAME.fullmatch(path.name)
+        if match is None:
+            continue
+        icon_id = int(match[1])
+        if icon_id in icons or not 1000 <= icon_id // 100 < 1900:
+            continue
+        try:
+            with Image.open(path) as source:
+                icons[icon_id] = np.asarray(source.convert("RGB").resize((128, 128), _LANCZOS))
+        except OSError:
+            logger.warning(f"竞技场头像缓存无法读取，已跳过 {path.name}")
+    return PortraitIndex(icons)
 
 
 def load_portraits() -> PortraitIndex:
-    path = storage.ARENA_DIC_FILE
-    try:
-        return _load_portrait_file(path, path.stat().st_mtime_ns)
-    except (OSError, ValueError, EOFError, UnpicklingError):
-        update_dic()
-        return _load_portrait_file(path, path.stat().st_mtime_ns)
+    directory = chara.ICON_CACHE_DIR
+    return _build_portrait_index((directory, directory.stat().st_mtime_ns))
+
+
+def refresh_portraits() -> int:
+    _build_portrait_index.cache_clear()
+    return len(load_portraits().ids)
 
 
 async def download_battle_image(url: str) -> bytes:

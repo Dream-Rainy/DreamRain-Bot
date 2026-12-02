@@ -120,7 +120,11 @@ applies to the upstream-derived files listed in the three GPLv3 rows.
 | `clanbattle/__init__.py`, `clanbattle/base.py`, `clanbattle/bigfun.py`, `clanbattle/kpi.py`, `clanbattle/model.py`, `clanbattle/sql.py`, `login.py`, `pcrclient.py`, `bsgamesdk.py`, `playerpref.py`, `rsacr.py`, `safeservice.py`, `util/text2img.py`, `util/tools.py` | SonderXiaoming and KCR contributors. [KCR v1, `6fd3bc5`](https://github.com/SonderXiaoming/kanna_connection_redive/tree/6fd3bc51e6f1fb2a400088a687c92917fcfd2695) | Retained and adapted battle, login, client, and utility code. [GNU GPLv3](https://github.com/SonderXiaoming/kanna_connection_redive/blob/6fd3bc51e6f1fb2a400088a687c92917fcfd2695/LICENSE) |
 | `cherugo.py`, `compat/aiorequests.py`, `chara.py`, `pcr_data_updater.py` | HoshinoBot developers and contributors to the Ice9Coffee fork. [HoshinoBot, `781a902`](https://github.com/Ice9Coffee/HoshinoBot/tree/781a902a4d701162d87456bebb7254a8803a4e31) | Adapted Cheru language, HTTP utility, and character handling code. [GNU GPLv3](https://github.com/Ice9Coffee/HoshinoBot/blob/781a902a4d701162d87456bebb7254a8803a4e31/LICENSE) |
 | `_pcr_data.py` | Ice9Coffee and LandosolRoster contributors. [LandosolRoster, `6ac64ad`](https://github.com/Ice9Coffee/LandosolRoster/tree/6ac64addc8626ed48ab210fe8743f0e22a2483f2) | Upstream character names and aliases. [GNU GPLv3](https://github.com/Ice9Coffee/LandosolRoster/blob/6ac64addc8626ed48ab210fe8743f0e22a2483f2/LICENSE) |
-| `arena/.gitignore`, `arena/README.md`, `arena/__init__.py`, `arena/qq_context_requests.py`, `arena/record.py` | [watermellye/arena, `b1e1cea`](https://github.com/watermellye/arena/tree/b1e1ceafec5d0b8558c1a4b1549f51879ab018f0) | The port retains the portrait dictionary and commands adapted for local group records. The upstream README records source-use permission from the original author. Permission to redistribute the remaining port as public source and container images remains unconfirmed. |
+
+The current [arena homework module](src/plugins/priconne/arena/README.md) is
+a DreamRain-Bot implementation of group-scoped screenshot recording and
+lookup. Its command, follow-up, and portrait indexing code for this release
+uses the existing group homework database and runtime portrait cache.
 
 The current [clan battle calculator](src/plugins/priconne/clanbattle/calculator.py)
 is an independent implementation. It uses the compensation formula and the
@@ -141,10 +145,11 @@ GPLv3-derived files.
 - On 2026-11-30 the login and battle command paths gained clearer manual
   verification and pending-task messages. [Verification changes](https://github.com/Dream-Rainy/DreamRain-Bot/commit/22cf3d2)
 
-Thanks to SonderXiaoming and the KCR contributors, the HoshinoBot and
-LandosolRoster contributors, and ellye (watermellye) for the upstream code and
-data. The arena port also thanks 0皆无0 for the original 可可萝·Android bot
-and IceCoffee for the refactor. [Arena upstream credits](https://github.com/watermellye/arena/blob/b1e1ceafec5d0b8558c1a4b1549f51879ab018f0/README.md#L50)
+Thanks to SonderXiaoming, the KCR contributors, the HoshinoBot developers, and
+the LandosolRoster contributors for their code and data.
+Earlier revisions of the arena feature included the port by ellye
+(watermellye), based on the original 可可萝·Android bot by 0皆无0 and
+refactored by IceCoffee. [Arena upstream credits](https://github.com/watermellye/arena/blob/b1e1ceafec5d0b8558c1a4b1549f51879ab018f0/README.md#L50)
 
 Earlier revisions included character-guessing ports based on
 GWYOG-Hoshino-plugins, with credit to GWYOG and Ice9Coffee.

@@ -94,7 +94,6 @@ async def warmup_icons(
     force: bool = False,
     stars: tuple[int, ...] = (1, 3, 6),
     concurrency: int = 16,
-    rebuild_arena_dic: bool = True,
 ) -> dict:
     stars = tuple(sorted(set(stars)))
     unit_ids = sorted(
@@ -137,15 +136,9 @@ async def warmup_icons(
     tasks = [_worker(uid, star) for uid in unit_ids for star in stars]
     await asyncio.gather(*tasks)
 
-    arena_msg = ""
-    if rebuild_arena_dic:
-        try:
-            from .arena.record import update_dic
+    from .arena.screenshot import refresh_portraits
 
-            arena_msg = update_dic()
-        except Exception as e:
-            arena_msg = f"update_dic failed: {e}"
-            logger.error(arena_msg)
+    indexed = await asyncio.to_thread(refresh_portraits)
 
     new_state = {
         "completed": True,
@@ -156,7 +149,7 @@ async def warmup_icons(
         "attempted": expected_attempts,
         "success_count": success,
         "fail_count": failed,
-        "arena_rebuild_message": arena_msg,
+        "arena_rebuild_message": f"已索引 {indexed} 张竞技场头像。",
     }
     _save_warmup_state(new_state)
     logger.info(

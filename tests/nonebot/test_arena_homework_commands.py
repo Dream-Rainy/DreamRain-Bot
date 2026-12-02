@@ -30,7 +30,6 @@ def battle_screenshot(tmp_path, monkeypatch):
     icons.mkdir()
     image = Image.new("RGB", (880, 420), "white")
     draw = ImageDraw.Draw(image)
-    portraits = {}
     for ids, x0, color in ((LEFT, 60, (236, 171, 35)), (RIGHT, 430, (48, 146, 204))):
         draw.rectangle((x0 + 5, 137, x0 + 49, 157), fill=color)
         for col, unit in enumerate(ids):
@@ -40,11 +39,15 @@ def battle_screenshot(tmp_path, monkeypatch):
             draw.rectangle((x, 164, x+55, 219), fill=(107, 37, 65))
             image.paste(portrait, (x+2, 166))
             original = portrait.resize((128, 128), Image.Resampling.LANCZOS)
-            portraits[unit * 100 + 31] = np.array(original)
-            original.save(icons / f"{unit}31.webp")
-    dictionary = tmp_path / "dic.npy"
-    np.save(dictionary, portraits)
-    monkeypatch.setattr(storage, "ARENA_DIC_FILE", dictionary)
+            if col % 2:
+                original.save(icons / f"icon_unit_{unit}31.png")
+            else:
+                original.save(icons / f"{unit}31.webp", lossless=True)
+
+    # An empty index from an older installation must not hide the available portraits.
+    legacy_index = tmp_path / "dic.npy"
+    np.save(legacy_index, {})
+    monkeypatch.setattr(storage, "ARENA_DIC_FILE", legacy_index, raising=False)
     monkeypatch.setattr(chara, "ICON_CACHE_DIR", icons)
 
     def png(frame):
@@ -186,6 +189,34 @@ async def test_should_report_no_local_homework_on_a_group_miss(
     # Assert that another group's winning team is not returned.
     [reply] = official_replies(requests)
     assert "本群暂无匹配的进攻胜利战报。" in reply
+
+
+async def test_should_store_the_right_side_as_the_attacker_when_requested(
+    app, seeded_song_db, arena_storage, qq_transport, battle_screenshot, monkeypatch,
+):
+    from src.plugins.priconne import arena
+
+    # Arrange a full battle where the right side lost.
+    official, requests = qq_transport
+
+    async def download(self, request, **kwargs):
+        assert str(request.url) == IMAGE_URL
+        return httpx.Response(200, content=battle_screenshot[0], request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", download)
+
+    # Act through the public command with a quoted battle screenshot.
+    async with app.test_matcher(arena_matchers()) as ctx:
+        ctx.receive_event(official, official_image(official, "记一下 右攻", "right-attack", True))
+
+    # Assert the loss is recorded for the requested attacker.
+    [reply] = official_replies(requests)
+    assert "已录入 1 场" in reply and "进攻失败" in reply
+    async with arena_storage() as db:
+        [result] = (await db.execute(text(
+            "SELECT attack, defense, result FROM pcr_arena_homework"
+        ))).all()
+    assert result == ("".join(map(str, sorted(RIGHT))), "".join(map(str, sorted(LEFT))), "loss")
 
 
 @pytest.mark.parametrize("quoted", [False, True], ids=["defense-crop", "quoted-battle"])
