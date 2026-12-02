@@ -12,6 +12,7 @@ BATTLE_SECONDS = 90
 VICTORY_BONUS = 20
 _TARGET_MARGIN = Fraction(1, 100_000)
 _AMOUNT_PATTERN = re.compile(r"[0-9.+*/()-]+")
+_DAMAGE_LITERAL = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)[wW万]")
 _TIMED_ATTACK = re.compile(r"([0-9]+)\+([0-9]+)[sS秒]")
 _OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 _SYNTAX_ERROR = "合刀参数只接受数字、单位、括号和四则运算。"
@@ -85,14 +86,19 @@ def _parse_argument(text: str) -> _Attack | int:
         return _Attack(_damage(damage), remaining)
 
     unit = text[-1]
-    value = _amount(text[:-1] if unit in "wW万sS秒" else text)
-    if unit in "sS秒" or (unit not in "wW万" and value <= BATTLE_SECONDS):
-        if not 1 <= value <= BATTLE_SECONDS:
-            raise ValueError("剩余秒数应为 1 到 90。")
-        return value
-    if value <= 0:
+    if _DAMAGE_LITERAL.search(text[:-1]):
+        # A unit inside the expression belongs to its own operand, as in 1000w-300w.
+        damage = _amount(_DAMAGE_LITERAL.sub(r"(\1*10000)", text))
+    else:
+        value = _amount(text[:-1] if unit in "wW万sS秒" else text)
+        if unit in "sS秒" or (unit not in "wW万" and value <= BATTLE_SECONDS):
+            if not 1 <= value <= BATTLE_SECONDS:
+                raise ValueError("剩余秒数应为 1 到 90。")
+            return value
+        damage = value * 10_000 if unit in "wW万" else _damage(value)
+    if damage <= 0:
         raise ValueError("血量和伤害必须为正数。")
-    return _Attack(value * 10_000 if unit in "wW万" else _damage(value))
+    return _Attack(damage)
 
 
 def _hp_line(hp: int) -> str:

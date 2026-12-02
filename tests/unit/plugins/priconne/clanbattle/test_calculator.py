@@ -64,6 +64,20 @@ def test_calculator_contrasts_both_attack_orders_at_the_full_refund_boundary(app
     assert "若[6000000]先出，[5000000]后出，补偿90s" in result
 
 
+@pytest.mark.parametrize("boss_hp", ["1000w-300w", "(1000W-300万)", "1000-300w"])
+def test_calculator_should_accept_damage_units_in_arithmetic(app, boss_hp):
+    from src.plugins.priconne.clanbattle.calculator import calculate
+
+    result = calculate(f"{boss_hp} 700w")
+
+    assert result.splitlines() == [
+        "boss血量=700w",
+        "对boss伤害=700w",
+        "补偿20s",
+        "垫入5366668伤害可满补",
+    ]
+
+
 @pytest.mark.parametrize(("arguments", "error"), [
     ("700 91s", "剩余秒数应为 1 到 90"),
     ("700 1/0s", "除数不能为 0"),
