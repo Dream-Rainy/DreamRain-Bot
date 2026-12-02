@@ -3,13 +3,13 @@
 from collections import Counter, defaultdict
 from functools import lru_cache
 
-from .pcr_calculator import solve_equation
+from .calculator import refund_seconds
 from .carryover import analyse_day, game_day_start
 
 
 @lru_cache(maxsize=4096)
 def _extension(hp, damage, used):
-    return min(90, solve_equation("x", hp, damage, 90 - used))
+    return refund_seconds(hp, damage, 90 - used)
 
 
 def facts(record):

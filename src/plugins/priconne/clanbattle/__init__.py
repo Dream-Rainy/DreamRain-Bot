@@ -1,6 +1,5 @@
 import re
 import os
-import math
 import json
 import tempfile
 from pathlib import Path
@@ -45,7 +44,7 @@ from .model import ClanBattle
 from .kpi import kpi_report
 from .sql import (SubscribeDao, RecordDao, SLDao, TreeDao, ApplyDao, RegistrationConflict,
                   bind_registration_period, clear_group_data, _read_report_queues)
-from .pcr_calculator import calculator
+from .calculator import calculate, refund_seconds
 from .reports import (
     boss_snapshot, snapshot_bosses, daily_report, preference_report, report_status,
     control_report, parse_declaration_input, encode_declaration, declaration_text, member_roster, status_report,
@@ -286,8 +285,7 @@ def _tail_compensation_seconds(remaining_hp: float, full_dmg: float) -> int | No
     """
     if not full_dmg or remaining_hp <= full_dmg or remaining_hp > 2 * full_dmg:
         return None
-    e = 110 - 90 * (remaining_hp - full_dmg) / full_dmg
-    return max(0, min(90, math.ceil(e)))
+    return refund_seconds(remaining_hp - full_dmg, full_dmg)
 
 
 async def _monitor_address(group_id):
@@ -1868,11 +1866,7 @@ async def notify_offline_monitors(bot: Bot, event: Event, matcher: Matcher, grou
 
 @sv.on_rex(r"(?s)^(?:cal(?![A-Za-z_])|合刀|尾刀计算)\s*(.*)$", feature="clanbattle", stateless=True)
 async def pcr_calculator_interface(bot, ev):
-    msg = ev["match"][1]
-    if not msg:
-        await bot.send(ev, "什么都不发，你让我算啥呢？")
-        return
-    await bot.send(ev, calculator(msg).ToString(sep="\n\n"))
+    await bot.send(ev, calculate(ev["match"][1]))
 
 device_id_cmd = on_regex(
     command_pattern(r"(?:update_device_id|自动报刀换设备id|自动报刀更新设备id)" + CONFIRMATION_SUFFIX),

@@ -244,6 +244,6 @@ GitHub Actions 的 `Test` 默认并行。手动运行时，可将 `pytest_mode` 
 
 - `src/plugins/nonebot_plugin_pcrjjc/`：AGPL-3.0
 - `src/submodule/autopcr/` 采用 CC-BY-NC-SA-4.0，由主仓固定独立 AutoPCR 服务的源码版本。Bot 镜像中的日常插件通过 HTTP 调用该服务。 [部署说明](docs/deployment.md#会战账号与-autopcr-升级)
-- `src/plugins/priconne/` 含来自 KCR 一代、HoshinoBot 和 LandosolRoster 的 GPLv3 上游代码。竞技场与合刀计算器移植的分发许可待确认。[来源和致谢](THIRD_PARTY_NOTICES.md#priconne)
+- `src/plugins/priconne/` 含来自 KCR 一代、HoshinoBot 和 LandosolRoster 的 GPLv3 上游代码。竞技场移植的分发许可待确认。合刀计算器按公开公式独立实现。[来源和致谢](THIRD_PARTY_NOTICES.md#priconne)
 
 如果你计划分发本项目、发布 Docker 镜像，或部署为公开网络服务，请先核对上述第三方许可证义务，尤其是 GPL / AGPL 相关条款。

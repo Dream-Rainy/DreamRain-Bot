@@ -27,11 +27,12 @@ submodule revisions recorded there. The Bot image carries this notice in
 - Source: <https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday>
 - Package metadata: <https://pypi.org/project/nonebot_plugin_crazy_thursday/>
 - Author: KafCoppelia
-- License: MIT
+- The upstream [MIT license](https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday/blob/4734a3a26/LICENSE) is bundled as [LICENSE](src/plugins/nonebot_plugin_crazy_thursday/LICENSE).
 - Local changes: included as local plugin code; may have project integration
   changes.
-- Notes: upstream package description says this plugin is modified from
-  `HoshinoBot-fucking_crazy_thursday`.
+- The bundled `post.json` matches the [direct upstream copy](https://github.com/MinatoAquaCrews/nonebot_plugin_crazy_thursday/blob/4734a3a26/nonebot_plugin_crazy_thursday/post.json).
+  Upstream credits [Nicr0n's HoshinoBot plugin](https://github.com/Nicr0n/fucking_crazy_thursday/tree/c9b342951).
+  That earlier text collection also contains some of the bundled entries. Its redistribution terms remain unconfirmed.
 
 ### nonebot_plugin_fortune
 
@@ -48,8 +49,10 @@ submodule revisions recorded there. The Bot image carries this notice in
 - Source: <https://github.com/MinatoAquaCrews/nonebot_plugin_tarot>
 - Package metadata: <https://pypi.org/project/nonebot_plugin_tarot/>
 - Author: KafCoppelia
-- License: MIT
+- The upstream [MIT license](https://github.com/MinatoAquaCrews/nonebot_plugin_tarot/blob/5b8638f0e/LICENSE) is bundled as [LICENSE](src/plugins/nonebot_plugin_tarot/LICENSE).
 - Local changes: included as local plugin code with project-specific changes.
+- The bundled `tarot.json` matches the [direct upstream copy](https://github.com/MinatoAquaCrews/nonebot_plugin_tarot/blob/5b8638f0e/nonebot_plugin_tarot/tarot.json).
+  The upstream README [credits its interpretation references](https://github.com/MinatoAquaCrews/nonebot_plugin_tarot/blob/5b8638f0e/README.md#L86).
 
 ### nonebot_plugin_githubcard
 
@@ -118,7 +121,11 @@ applies to the upstream-derived files listed in the three GPLv3 rows.
 | `cherugo.py`, `compat/aiorequests.py`, `chara.py`, `pcr_data_updater.py` | HoshinoBot developers and contributors to the Ice9Coffee fork. [HoshinoBot, `781a902`](https://github.com/Ice9Coffee/HoshinoBot/tree/781a902a4d701162d87456bebb7254a8803a4e31) | Adapted Cheru language, HTTP utility, and character handling code. [GNU GPLv3](https://github.com/Ice9Coffee/HoshinoBot/blob/781a902a4d701162d87456bebb7254a8803a4e31/LICENSE) |
 | `_pcr_data.py` | Ice9Coffee and LandosolRoster contributors. [LandosolRoster, `6ac64ad`](https://github.com/Ice9Coffee/LandosolRoster/tree/6ac64addc8626ed48ab210fe8743f0e22a2483f2) | Upstream character names and aliases. [GNU GPLv3](https://github.com/Ice9Coffee/LandosolRoster/blob/6ac64addc8626ed48ab210fe8743f0e22a2483f2/LICENSE) |
 | `arena/.gitignore`, `arena/README.md`, `arena/__init__.py`, `arena/qq_context_requests.py`, `arena/record.py` | [watermellye/arena, `b1e1cea`](https://github.com/watermellye/arena/tree/b1e1ceafec5d0b8558c1a4b1549f51879ab018f0) | The port retains the portrait dictionary and commands adapted for local group records. The upstream README records source-use permission from the original author. Permission to redistribute the remaining port as public source and container images remains unconfirmed. |
-| `clanbattle/pcr_calculator.py`, `util/output.py`, `util/pack.py` | [watermellye/pcr_calculator_plus, `dbc9995`](https://github.com/watermellye/pcr_calculator_plus/tree/dbc9995fe5ad6049e4908fd64573a12c64cacaec) | An upstream license and permission for public redistribution remain unconfirmed. |
+
+The current [clan battle calculator](src/plugins/priconne/clanbattle/calculator.py)
+is an independent implementation. It uses the compensation formula and the
+command behavior documented by ellye in the
+[calculator reference](https://github.com/watermellye/pcr_calculator_plus/blob/dbc9995fe5ad6049e4908fd64573a12c64cacaec/README.md).
 
 DreamRain-Bot contributors made the following local adaptations to the
 GPLv3-derived files.
