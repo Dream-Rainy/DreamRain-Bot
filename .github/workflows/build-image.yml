@@ -108,7 +108,7 @@ jobs:
             type=gha,scope=dependency-licenses
           cache-to: type=gha,scope=image,mode=max
 
-      - name: Preview GHCR version retention
+      - name: Apply GHCR version retention
         timeout-minutes: 5
         if: success() && github.event_name != 'pull_request'
         env:
@@ -117,4 +117,5 @@ jobs:
         run: |
           python3 scripts/ghcr_retention.py \
             --repository "$GITHUB_REPOSITORY" \
-            --published-digest "$PUBLISHED_DIGEST"
+            --published-digest "$PUBLISHED_DIGEST" \
+            --apply
