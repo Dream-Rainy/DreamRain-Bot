@@ -39,12 +39,7 @@ mkdir -p runtime/data runtime/logs
 
 脚本将当前 UID/GID 传给 Compose，环境变量或 `.env.prod` 的显式值优先。已有配置若沿用了旧模板的 `UID=1000` 和 `GID=1000`，可以在核对目录属主后删去这两行，启用自动识别。用 PowerShell 或 Portainer 直接运行 Compose 时，在部署配置中设置所需的 `UID` 和 `GID`，缺省值为 `1000:1000`。更改 UID/GID 时使用 `--build`，使镜像内可写目录和运行身份一致。
 
-更新生产环境时执行下面两条命令。
-
-```bash
-./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml pull --ignore-buildable
-./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml up -d --build
-```
+已有 OneBot 实例接入官方 Bot 时，按 [迁移指南](qq-official-migration.md) 备份、升级并核验身份。日常生产更新也要先拉取或构建目标镜像，再停写、备份并迁移数据库。升级流程见 [生产环境数据库迁移](#生产环境数据库迁移)。
 
 > [!TIP]
 > 如果你使用浮动标签（`nightly` / `latest` / `master`），新镜像拉取后旧镜像可能变成 dangling（`<none>:<none>`）。需要清理时可执行 `docker image prune`。
@@ -61,20 +56,21 @@ mkdir -p runtime/data runtime/logs
 
 更新镜像或插件后，应在启动 Bot 前执行迁移。若日志出现 `目标数据库未更新到最新迁移, 是否更新? [y/N]`，说明数据库仍有未执行的迁移；后台容器无法回答确认提示，会因 `click.exceptions.Abort` 而启动失败。
 
-先备份数据库，并确保迁移使用的是本次部署的新镜像。停止旧 Bot 后，依次执行以下命令；只有上一条成功退出后才执行下一条，迁移或检查失败时停止部署并查看日志：
+提前按部署方式用 `build dreamrain-bot` 或 `pull dreamrain-bot` 准备新版镜像，并确认 PostgreSQL、Playwright 等依赖可用。沿用原数据库和挂载配置，在旧 Bot 和其他写入端停止后，备份数据库、运行文件和密钥。依次执行以下命令，每条成功后再继续。迁移和最终启动均使用已准备好的同一版镜像。
 
 ```bash
-./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml stop dreamrain-bot
-./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml run --rm -T dreamrain-bot /app/.venv/bin/python scripts/orm.py upgrade
-./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml run --rm -T dreamrain-bot /app/.venv/bin/python scripts/orm.py check
-./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml up -d dreamrain-bot
+compose=(./scripts/docker-compose.sh --env-file .env.prod -f docker-compose.yml)
+"${compose[@]}" run --rm -T --pull never dreamrain-bot /app/.venv/bin/python scripts/orm.py upgrade &&
+"${compose[@]}" run --rm -T --pull never dreamrain-bot /app/.venv/bin/python scripts/orm.py check &&
+"${compose[@]}" run --rm -T --pull never dreamrain-bot /app/.venv/bin/python scripts/orm.py current &&
+"${compose[@]}" up -d --no-build --pull never dreamrain-bot
 ```
 
 `run --rm -T` 使用服务的环境配置、数据卷和容器入口创建一次性容器，并禁用伪终端。`scripts/orm.py upgrade` 在项目插件加载完成后直接执行 `nonebot-plugin-orm` 迁移，无需回答 Bot 启动时的确认提示。此操作只需在部署时执行一次；生产环境保留默认启动检查。
 
 不要通过设置 `ALEMBIC_STARTUP_CHECK=false` 解决生产容器的交互问题：当前插件版本会在关闭检查后自动同步数据库结构，并非单纯跳过确认。
 
-可将容器命令中的 `upgrade` 替换为 `current`、`history` 查看迁移状态；本地环境可直接运行：
+可用 `heads` 核对 `current` 是否覆盖目标镜像的所有分支头，用 `history` 查看迁移历史。Chiffon 的 Tortoise 库在 Bot 首次启动时另行迁移。源码部署可直接运行以下检查命令。
 
 ```powershell
 uv run python scripts/orm.py check
@@ -168,12 +164,16 @@ QQ_BOTS=[{"id":"${appid}","secret":"${appsecret}","use_websocket":true,"intent":
 
 ### UUID 权限存储演练
 
-ORM 修订 `f2a7c840bd13` 在内部身份库中建立权限规则、命令等级和快照修订表。此阶段聊天守卫、`/perm` 和管理后台继续使用原 `permissions.json`。使用临时数据库和旧文件的副本可独立验证导入、合并与快照编辑。正式切换时应取旧写入端停止后的最终文件。
+ORM 修订 `f2a7c840bd13` 建立 UUID 权限规则、命令等级和快照修订表。当前聊天守卫仍读取 `permissions.json`，身份库可用时还会核对 UUID 规则。保留原 JSON，并在升级 ORM 后用停止旧写入端时的最终文件执行 `import-v3`。后续仅在需要手动编辑 v4 快照时使用 `reload-v4`，用 `export-v4` 可从数据库导出当前快照。
 
 ```bash
 uv run python scripts/orm.py upgrade
 uv run python scripts/permissions.py import-v3 /path/to/permissions.json
+
+# 仅在手动编辑 v4 快照后重载
 uv run python scripts/permissions.py reload-v4 /path/to/permissions.v4.json
+
+# 按需导出快照
 uv run python scripts/permissions.py export-v4 /path/to/current.v4.json
 ```
 
@@ -181,7 +181,7 @@ uv run python scripts/permissions.py export-v4 /path/to/current.v4.json
 
 ### OpenID 与旧绑定迁移
 
-升级前先停止所有可写的 Bot 实例、管理后台和出刀监控，再备份同一时点的身份与会战数据库、账号核验库、`data/priconne/account/` 和 `data/priconne/clanbattle/`，并核实加密密钥备份可读。按本页生产迁移流程执行 `scripts/orm.py upgrade`、`check`、`current`，确认会战修订到达 `a5169bcc704e` 后再启动新版。
+升级前先停止所有可写的 Bot 实例、管理后台和出刀监控，再备份同一时点的身份与会战数据库、账号核验库、`data/priconne/account/` 和 `data/priconne/clanbattle/`，并核实加密密钥备份可读。按 [迁移指南](qq-official-migration.md#3-迁移数据库并启动) 核对 ORM 各分支头，再启动新版。会战账号归属由修订 `a5169bcc704e` 引入。
 
 `d7b3e26c2410` 按旧群号迁移出刀流水，保留每笔出刀的主键、游戏 UID、出刀编号和人工结算引用。`a64c9f20e7d1` 接在 `f2a7c840bd13` 之后，将现场登记里的群号和 QQ 号分别回填为群 UUID 和用户 UUID。
 

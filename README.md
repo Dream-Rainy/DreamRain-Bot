@@ -47,11 +47,14 @@
 | 文档 | 内容 |
 | --- | --- |
 | [部署与配置](docs/deployment.md) | QQ 官方 Bot 与 OneBot 接入、Docker 部署、数据库迁移、Playwright 和环境变量 |
+| [从 OneBot 迁移到 QQ 官方 Bot](docs/qq-official-migration.md) | 现有实例的备份、升级、身份关联、切换与回退 |
 | [歌曲别名与审核](docs/aliases.md) | 别名提交、网页编辑器、管理员命令、作品关联与旧数据迁移 |
 | [通用管理后台](docs/management-web.md) | 临时管理入口、别名审批、公会战报表、群权限与独立中继部署 |
 | [查歌与搜索配置](docs/song-search.md) | 查询与选曲规则、embedding、reranker 和搜索维护 |
 
 ## 身份绑定与旧数据迁移
+
+已有 OneBot 实例请先按 [迁移指南](docs/qq-official-migration.md) 完成备份和数据库升级，再按下方命令关联账号与群。
 
 在官方 Bot 发 `/openid` 可查看当前 OpenID 和绑定标识，用 `/openid status` 核对关联状态。两端均可用 `/openid uuid` 查看内部用户 UUID，群内也会显示群 UUID。核验后的旧 QQ 号和官方 OpenID 共用用户 UUID，旧群号与 `group_openid` 共用群 UUID。
 
@@ -156,7 +159,7 @@ uv run bot.py
 
 双 Bot 群由选定端处理业务，新核验的群默认使用官方 Bot。对于首选官方端的已关联群，官方 Bot 离群后由 OneBot 接手回复和推送，重新入群后切回官方端。应用配置、WebSocket、Webhook 和订阅方式见 [双协议部署](docs/deployment.md#qq-官方-bot-与-onebot-双协议试点)。
 
-更新镜像或插件时，先备份数据库、停止旧 Bot，再执行迁移和检查，成功后启动。后台容器无法回答启动时的迁移确认提示，具体命令见[生产环境数据库迁移](docs/deployment.md#生产环境数据库迁移)。
+更新镜像或插件时，先准备新版镜像、停止旧 Bot 并备份，再执行迁移和检查，成功后启动。具体命令见 [生产环境数据库迁移](docs/deployment.md#生产环境数据库迁移)。
 
 ### 渲染字体
 
