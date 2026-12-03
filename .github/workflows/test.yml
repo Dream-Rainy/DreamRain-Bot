@@ -8,6 +8,18 @@ on:
     branches:
       - master
   workflow_dispatch:
+    inputs:
+      pytest_mode:
+        description: Pytest execution mode
+        type: choice
+        options:
+          - parallel
+          - serial
+        default: parallel
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pytest:
@@ -33,4 +45,12 @@ jobs:
         run: uv sync
 
       - name: Run pytest
-        run: uv run pytest tests/ -q
+        env:
+          DREAMRAIN_PYTEST_MODE: ${{ inputs.pytest_mode || 'parallel' }}
+          PYTEST_ADDOPTS: --durations=15 --durations-min=0.5
+        run: |
+          printf 'pytest mode %s, tree %s\n' "$DREAMRAIN_PYTEST_MODE" "$(git rev-parse 'HEAD^{tree}')"
+          if [ "$DREAMRAIN_PYTEST_MODE" = serial ]; then
+            exec .venv/bin/python -m pytest tests/ -q -rs
+          fi
+          exec .venv/bin/python scripts/pytest_parallel.py

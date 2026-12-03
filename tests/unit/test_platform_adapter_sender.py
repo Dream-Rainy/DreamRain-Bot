@@ -76,3 +76,34 @@ async def test_targeted_send_reports_missing_capability():
         await send_group(EventOnlyBot(), 123, "group")
 
     assert exc_info.value.capability == AdapterCapability.GROUP_SEND
+
+
+async def test_shared_sender_uploads_bytes_then_replies_to_the_same_qq_event(qq_transport):
+    from base64 import b64decode
+    from tests.fixtures.qq import qq_message
+
+    bot, requests = qq_transport
+    event = qq_message(True, "/chuni.song 1")
+
+    await send_to_event(bot, event, b"card-bytes")
+    await send_to_event(bot, event, "说明")
+
+    (upload_path, upload), (card_path, card), (text_path, reply) = requests
+    assert upload_path == "/v2/groups/group-007/files"
+    assert b64decode(upload["file_data"]) == b"card-bytes"
+    assert card_path == text_path == "/v2/groups/group-007/messages"
+    assert (card["msg_id"], card["msg_seq"], card["msg_type"]) == (event.id, 1, 7)
+    assert (reply["msg_id"], reply["msg_seq"], reply["content"]) == (event.id, 2, "说明")
+
+
+async def test_onebot_reference_cannot_be_sent_as_a_qq_openid_or_message_id(qq_transport):
+    from tests.fixtures.qq import qq_message
+
+    bot, requests = qq_transport
+    legacy_message = MessageSegment.reply(123) + MessageSegment.text("旧消息")
+
+    with pytest.raises(UnsupportedCapabilityError) as err:
+        await send_to_event(bot, qq_message(True, "/chuni.song 1"), legacy_message)
+
+    assert err.value.capability.value == "message_reference"
+    assert requests == []

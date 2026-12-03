@@ -1,13 +1,15 @@
 import os
 import time
 import json
+from collections import defaultdict
 from .bigfun import get_boss_info,get_record
 from ..compat.convert2img import grid2imgb64
 from .._pcr_data import CHARA_NAME
 from ..util.text2img import image_draw
 from ..util.tools import load_config, lap2stage, stage_dict, rate_score, DATA_PATH, boss_max
 from ..storage import RUNGROUP_FILE
-from .settlement import knife_weight, uncertain
+from .carryover import coverage_complete, game_day_start
+from .settlement import attack_counts, format_knife_count, knife_weight, uncertain
 try:
     from ..fendao.timeaxis import units2workid
 except:
@@ -92,7 +94,8 @@ def clanbattle_report(info, max_dao):
     for player in info:
         pcrid = str(player['pcrid'])
         if pcrid not in player_info:
-            player_info[pcrid] = {"pcrid":pcrid,"name":player['name'],"knife":0,"damage":0,"score":0,"pending":0,"damage_pending":0}
+            player_info[pcrid] = {"pcrid":pcrid,"name":player['name'],"knife":0,"damage":0,"score":0,"pending":0,"damage_pending":0,"records":[]}
+        player_info[pcrid]["records"].append(player)
         player_info[pcrid]["knife"] += knife_weight(player)
         player_info[pcrid]["pending"] += uncertain(player)
         damage = player.get("effective_damage")
@@ -104,71 +107,70 @@ def clanbattle_report(info, max_dao):
         boss_rate = rate_score[lap2stage(player['lap'])][int(player['boss'])-1]
         player_info[pcrid]["score"] += boss_rate * damage
         all_score += boss_rate * damage
-    players = [(player["pcrid"],player["name"],float2int(player["knife"]),player["damage"],int(player["score"]),player["pending"],player["damage_pending"]) for player in player_info.values()]
+    players = []
+    for player in player_info.values():
+        counts = attack_counts(player["records"])
+        players.append((player["pcrid"], player["name"], float2int(player["knife"]), player["damage"],
+                        int(player["score"]), player["pending"], player["damage_pending"],
+                        counts["equivalent"] if counts else None))
     players.sort(key = lambda x:x[4],reverse=True)
     return players, all_damage, int(all_score)
 
 def day_report(info):
-    player_info = {}
-    for player in info:
-        pcrid = str(player['pcrid'])
-        if pcrid not in player_info:
-            player_info[pcrid] = {"pcrid":pcrid,"name":player['name'],"knife":0,"pending":0}
-        player_info[pcrid]["knife"] += knife_weight(player)
-        player_info[pcrid]["pending"] += uncertain(player)
-    players = [(player["pcrid"],player["name"],float2int(player["knife"]),player["pending"]) for player in player_info.values()]
-    return players
+    from .reports import daily_members
+
+    return [(p["pcrid"], p["name"], float2int(p["knife"]), p["pending"], p["knife_bounds"])
+            for p in daily_members(info, {})]
 
 async def get_stat(data,group_id):
+    from .reports import member_roster
+
     config_file = os.path.join(clan_path, f'{group_id}',"clanbattle.json")
     config = await load_config(config_file)
-    member_dao = []
-    pending = []
-    stat = {3: [], 2.5: [], 2: [], 1.5: [], 1: [], 0.5: [], 0: []}
-    reply = []
-    reply.append("以下是出刀次数统计：\n")
-    total = 0
-    for member in data:
-        name = member[1]
-        member_dao.append(name)
-        if len(member) > 3 and member[3]:
-            pending.append(name)
-            continue
-        dao = member[2]
-        stat.setdefault(dao, []).append(name)
-        total += dao
-    reply.append(f'总计出刀：{total}')
-    stat[0] = list(set(list(config["member"])) - set(member_dao))
-    if pending:
-        reply.append("\n刀型待核验：" + "|".join(pending))
-    for k, v in stat.items():
-        if len(v) > 0:
-            reply.append(f"\n----------\n以下是出了{k}刀的成员：")
-            reply.append('|'.join(v))
-    msg = "".join(reply)
-    img = image_draw(msg)
-    return img
+    roster = member_roster(config)
+    groups = defaultdict(list)
+    for uid, name, _, _, bounds in data:
+        groups[format_knife_count(bounds)].append(roster.get(uid, name))
+    recorded = {player[0] for player in data}
+    missing = [name for uid, name in roster.items() if uid not in recorded]
+    if missing:
+        groups["暂无记录"] = missing
+    bounds = [member[4] for member in data]
+    total = (sum(pair[0] for pair in bounds), sum(pair[1] for pair in bounds)) if all(bounds) else None
+    sections = [f"总计出刀 {format_knife_count(total)}"]
+    sections.extend(f"{label}\n" + " | ".join(names) for label, names in groups.items())
+    return image_draw("\n\n".join(sections))
 
 async def cuidao(data,group_id):
+    from .reports import member_roster
+
     config_file = os.path.join(clan_path, f'{group_id}',"clanbattle.json")
     config = await load_config(config_file)
-    member_dao = []
-    for member in data:
-        if member[2] >= 3 and not (len(member) > 3 and member[3]):
-            member_dao.append(member[1])
-    member = list(set(list(config["member"])) - set(member_dao))
-    if member:
-        msg = "以下是还没满三刀的人：\n" + "\n".join(member)
-        img = image_draw(msg)
-    else:
-        img = "今天所有刀都出啦。下班下班。"
-    return img
+    roster = member_roster(config)
+    if not roster:
+        return "本期名册缺失，请刷新出刀监控。"
+    recorded = {uid: bounds for uid, _, _, _, bounds in data}
+    day = game_day_start(time.time())
+    complete = coverage_complete(config.get("record_coverage"), config.get("clan_battle_id"), day, day)
+    unfinished, pending = [], []
+    for uid, name in roster.items():
+        bounds = recorded.get(uid, (0, 0) if complete else None)
+        if bounds is None or bounds[0] < 3 <= bounds[1]:
+            pending.append(f"{name}（{format_knife_count(bounds)}）")
+        elif bounds[1] < 3:
+            unfinished.append(name)
+    sections = []
+    if unfinished:
+        sections.append("按已同步战绩不足三刀\n" + "\n".join(unfinished))
+    if pending:
+        sections.append("需确认三刀进度\n" + "\n".join(pending))
+    return image_draw("\n\n".join(sections)) if sections else "今天所有刀都出啦。下班下班。"
 
 async def get_cbreport(data,total_damage,total_score):
     reply = []
     for index,member in enumerate(data):
         name = member[1]
-        knife = str(member[2]) + (f"（{member[5]}条待核验）" if len(member) > 5 and member[5] else "")
+        knife = format_knife_count(member[7], suffix="")
         damage = member[3]
         score = member[4]
         rate_damage = f"{member[3]/total_damage*100:.2f}%" if total_damage else "—"
@@ -182,16 +184,22 @@ async def get_kpireport(data):
 
 async def get_plyerreport(data):
     reply = []
-    knife = 0
+    days = defaultdict(list)
+    for dao in data:
+        days[str(dao["pcrid"]), game_day_start(dao["time"])].append(dao)
+    labels = {}
+    for key, records in days.items():
+        counts = attack_counts(records)
+        labels[key] = format_knife_count(counts["equivalent"] if counts else None)
     for dao in data:
         time_str = time.strftime("%Y/%m/%d-%H:%M:%S" ,time.localtime(dao["time"]))
-        knife += knife_weight(dao)
+        knife = labels[str(dao["pcrid"]), game_day_start(dao["time"])]
         item = {0: "完整刀", 1: "尾刀", .5: "补偿"}.get(dao['flag'], "待核验")
         if uncertain(dao) and item != "待核验":
             item += "（待核验）"
         score = int(rate_score[lap2stage(dao['lap'])][int(dao['boss'])-1] * dao['damage'])
-        reply.append([time_str, str(knife), f"{dao['damage']}", f"{dao['lap']}周目{dao['boss']}王", str(score), item, str(dao["history_id"])])
-    img = grid2imgb64(reply[::-1],["日期","出刀次数","造成伤害","BOSS", "得分", "类型", "出刀编号"])
+        reply.append([time_str, knife, f"{dao['damage']}", f"{dao['lap']}周目{dao['boss']}王", str(score), item, str(dao["history_id"])])
+    img = grid2imgb64(reply[::-1],["日期","当日等效刀数","造成伤害","BOSS", "得分", "类型", "出刀编号"])
     return img
 
 async def bigfun_fix(group_id, db):

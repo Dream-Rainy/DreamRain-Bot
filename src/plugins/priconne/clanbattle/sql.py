@@ -1,8 +1,11 @@
 """clanbattle 数据访问 - 基于 nonebot-plugin-orm"""
 
 import os
+import time
 import asyncio
 from collections import defaultdict
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import wraps
 from hashlib import sha256
 import json
@@ -11,13 +14,17 @@ from time import perf_counter
 
 from nonebot import logger
 
-from sqlalchemy import select, delete, update, func
+from sqlalchemy import select, delete, update, func, literal
 from sqlalchemy.dialects.postgresql import insert
 
+from src.game_account_models import GameMonitor
+from src.request_timing import timed_stage
+
 from ..orm import get_session
-from ..orm.models import SL, Subscribe, Tree, Apply, Record
-from ..util.tools import load_config, lap2stage
+from ..orm.models import SL, Subscribe, Tree, Apply, Record, BattleReminder
+from ..util.tools import load_config
 from .base import clan_path
+from . import ownership
 from .period import get_period
 from .settlement import analyse_records, facts, _order, _ordered
 from .carryover import coverage_complete, game_day_start
@@ -117,45 +124,120 @@ def _prepare_correction(period, binding, raw, record_id, flag, source, reason):
     return result, fingerprint, meta, previous
 
 
-async def clear_period_registrations(group_id: int) -> None:
-    async with get_session() as sess:
+class RegistrationConflict(ValueError):
+    """The registration cannot be changed without resolving its owner or period."""
+
+
+async def bind_registration_period(group_id, period, *, manual=False):
+    """Bind the active group and rotate its queues under the same database lock."""
+    from ..storage import CLANBATTLE_DATA_DIR
+
+    async with get_session() as session, session.begin():
+        room = await ownership.queue_owner(session, "group", group_id)
+        profile = await session.get(ownership.BattleProfile, room)
+        if ownership.is_onebot_number(group_id) and (not profile or profile.imported_number != str(group_id)):
+            await ownership.import_group(session, group_id, CLANBATTLE_DATA_DIR)
+            profile = await session.get(ownership.BattleProfile, room)
+        config = dict(profile.config) if profile else {}
+        now = datetime.now().timestamp()
+        if manual and not period.active(now):
+            raise RegistrationConflict(period.label(now) + "\n当前不在出刀活动时间内。")
+        previous = config.get("clan_battle_id")
+        bounds = {"battle_start": period.start, "battle_end": period.end - 1}
+        if previous == period.id:
+            if any(config.get(key) != value for key, value in bounds.items()):
+                config.update(bounds)
+                profile.config = config
+            return config, False
+
+        known = type(previous) is int and previous > 0
+        if known:
+            start = config.get("battle_start")
+            older = period.start <= start if type(start) is int else period.id < previous
+            if older:
+                raise RegistrationConflict("群已绑定更新的期次，已保留当前登记。")
         for model in (Subscribe, Tree, Apply):
-            await sess.execute(delete(model).where(model.group_id == group_id))
-        await sess.commit()
+            if known:
+                await session.execute(delete(model).where(model.group_uuid == room))
+            elif await session.scalar(select(model.id).where(model.group_uuid == room).limit(1)) is not None:
+                raise RegistrationConflict("原登记的会战期次不明，请核对旧群配置后重试。")
+
+        config.pop("record_coverage", None)
+        config.update(clan_battle_id=period.id, **bounds)
+        if profile is None:
+            session.add(ownership.BattleProfile(owner=room, config=config))
+        else:
+            profile.config = config
+        return config, True
 
 
-async def clear_group_data(group_id: int) -> None:
-    """清空指定群的所有会战数据（肃正协议）"""
-    async with get_session() as sess:
-        await sess.execute(delete(SL).where(SL.group_id == group_id))
-        await sess.execute(delete(Subscribe).where(Subscribe.group_id == group_id))
-        await sess.execute(delete(Tree).where(Tree.group_id == group_id))
-        await sess.execute(delete(Apply).where(Apply.group_id == group_id))
-        await sess.execute(delete(Record).where(Record.group_id == group_id))
-        await sess.commit()
+@dataclass(frozen=True)
+class CleanupPreview:
+    room: str
+    records: int
+    registrations: int
+    reminders: int
+    version: str
+
+
+async def clear_group_data(group_id, *, app_id=None, expected: CleanupPreview | None = None) -> CleanupPreview:
+    """Preview an explicit UUID, or atomically delete only the confirmed group's data."""
+    async with get_session() as session, session.begin():
+        room = await ownership.active(session, group_id, "group")
+        aliases = list(await session.execute(select(
+            ownership.ProviderAlias.provider, ownership.ProviderAlias.scope, ownership.ProviderAlias.external,
+        ).filter_by(kind="group", subject=room)))
+        if app_id is not None:
+            app_scope = ownership.ProviderKey.official_group_scope(app_id)
+            if not any(provider == "qq" and scope == app_scope for provider, scope, _ in aliases):
+                raise ValueError("当前 QQ 应用未关联该群。")
+        monitor = await session.get(GameMonitor, room, with_for_update=True)
+        if monitor is not None and monitor.wanted:
+            raise ValueError("该群出刀监控仍处于启用状态。请先停止监控再预览。")
+
+        group_ids = [room, *(external for provider, _, external in aliases if provider == "onebot")]
+        scopes = [(Record, Record.group_id.in_(group_ids))]
+        scopes.extend((model, model.group_uuid == room) for model in (*ownership.QUEUE_MODELS, BattleReminder))
+        ids = [list(await session.scalars(select(model.id).where(where).order_by(model.id)))
+               for model, where in scopes]
+        preview = CleanupPreview(room, len(ids[0]), sum(map(len, ids[1:-1])),
+                                 len(ids[-1]), data_version(ids))
+        if expected is not None:
+            if expected != preview:
+                raise ValueError("会战数据范围已变化，请重新预览。")
+            for model, where in scopes:
+                await session.execute(delete(model).where(where))
+        return preview
+
+
+async def _registration_rows(session, model, room, orders, *, use_numbers, lap=None):
+    value = model.lap if model is Subscribe else model.time
+    number = ownership.ProviderAlias.external if use_numbers else literal(None)
+    query = select(model.boss, model.user_uuid, number, value, model.text).where(
+        model.group_uuid == room, model.boss.in_(orders))
+    if use_numbers:
+        query = query.outerjoin(ownership.ProviderAlias, ownership.queue_user_alias(model))
+    if lap is not None:
+        query = query.where(model.lap <= lap)
+    rows = await session.execute(query.order_by(model.id))
+    return list(dict.fromkeys((boss, int(qq) if qq is not None else user, value, text)
+                              for boss, user, qq, value, text in rows))
 
 
 async def _read_report_queues(group_id, orders, *, subscribers=False):
     queues = {order: {"apply": [], "subscribe": [], "tree": []} for order in orders}
     if not queues:
         return queues
-    sources = [("apply", Apply, Apply.time), ("tree", Tree, Tree.time)]
+    sources = [("apply", Apply), ("tree", Tree)]
     if subscribers:
-        sources.append(("subscribe", Subscribe, Subscribe.lap))
+        sources.append(("subscribe", Subscribe))
     async with get_session() as session:
-        for kind, model, field in sources:
-            query = select(model.boss, model.uid, field, model.text).where(
-                model.group_id == group_id, model.boss.in_(queues))
-            if kind == "subscribe":
-                query = query.where(Subscribe.lap <= 999)
-            result = await session.execute(query.order_by(model.id))
-            seen = set()
-            for row in result:
-                entry = tuple(row)
-                if entry not in seen:
-                    seen.add(entry)
-                    order, uid, value, text = entry
-                    queues[order][kind].append((uid, value, text))
+        room = await ownership.queue_read_group(session, group_id)
+        for kind, model in sources:
+            rows = await _registration_rows(session, model, room, queues, use_numbers=ownership.is_onebot_number(group_id),
+                                            lap=999 if model is Subscribe else None)
+            for boss, user, value, text in rows:
+                queues[boss][kind].append((user, value, text))
     return queues
 
 
@@ -167,301 +249,154 @@ def pcr_date(timeStamp: int):
 
 
 class SLDao:
-    def __init__(self, group_id: int):
+    def __init__(self, group_id):
         self.group_id = group_id
 
-    async def add_sl(self, uid: int) -> int:
-        """0 记录成功, 1 当天已有SL, 2 其它错误"""
-        time_ts = int(pcr_date(datetime.now().timestamp()).timestamp())
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(SL.uid, SL.last_sl).where(
-                    SL.group_id == self.group_id, SL.uid == uid
-                )
-            )
-            row = r.fetchone()
-            if not row:
-                sess.add(SL(group_id=self.group_id, uid=uid, last_sl=time_ts))
-                await sess.commit()
-                return 0
-            last_sl = row[1]
-            if last_sl == time_ts:
+    async def add_sl(self, uid) -> int:
+        async with get_session() as session, session.begin():
+            room = await ownership.queue_owner(session, "group", self.group_id)
+            user = await ownership.queue_owner(session, "user", uid)
+            day = int(pcr_date(datetime.now().timestamp()).timestamp())
+            row = await session.scalar(select(SL).filter_by(group_uuid=room, user_uuid=user))
+            if row is None:
+                session.add(SL(group_uuid=room, user_uuid=user, last_sl=day))
+            elif row.last_sl == day:
                 return 1
-            await sess.execute(
-                update(SL).where(
-                    SL.group_id == self.group_id, SL.uid == uid
-                ).values(last_sl=time_ts)
-            )
-            await sess.commit()
+            else:
+                row.last_sl = day
             return 0
 
-    async def check_sl(self, uid: int) -> int:
-        """0 没有SL, 1 有SL, 2 Error"""
-        time_ts = int(pcr_date(datetime.now().timestamp()).timestamp())
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(SL.uid, SL.last_sl).where(
-                    SL.group_id == self.group_id, SL.uid == uid
-                )
-            )
-            row = r.fetchone()
-            if not row:
-                return 0
-            return 1 if row[1] == time_ts else 0
+    async def check_sl(self, uid) -> int:
+        async with get_session() as session, session.begin():
+            room = await ownership.queue_owner(session, "group", self.group_id)
+            user = await ownership.queue_owner(session, "user", uid)
+            last = await session.scalar(select(SL.last_sl).filter_by(group_uuid=room, user_uuid=user))
+            return int(last == int(pcr_date(datetime.now().timestamp()).timestamp()))
 
     async def refresh(self):
-        time_ts = int(pcr_date(datetime.now().timestamp()).timestamp())
-        async with get_session() as sess:
-            await sess.execute(
-                delete(SL).where(
-                    SL.group_id == self.group_id, SL.last_sl != time_ts
-                )
-            )
-            await sess.commit()
+        async with get_session() as session, session.begin():
+            room = await ownership.queue_owner(session, "group", self.group_id)
+            day = int(pcr_date(datetime.now().timestamp()).timestamp())
+            await session.execute(delete(SL).where(SL.group_uuid == room, SL.last_sl != day))
 
 
-class SubscribeDao:
-    def __init__(self, group_id: int):
+class _RegistrationDao:
+    def __init__(self, group_id):
         self.group_id = group_id
 
-    async def refresh(self):
-        await self.clear_subscriber()
+    async def _entries(self, boss, *, lap=None):
+        async with get_session() as session:
+            room = await ownership.queue_read_group(session, self.group_id)
+            rows = await _registration_rows(session, self.model, room, [boss], lap=lap,
+                                            use_numbers=ownership.is_onebot_number(self.group_id))
+            return [(user, value, text) for _, user, value, text in rows]
 
-    async def get_subscriber(self, boss: int, lap: int | None = None) -> list[tuple[int, int, str]]:
-        lap_val = lap if lap else 999
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(Subscribe.uid, Subscribe.lap, Subscribe.text)
-                .where(
-                    Subscribe.group_id == self.group_id,
-                    Subscribe.boss == boss,
-                    Subscribe.lap <= lap_val,
-                )
-                .distinct()
-            )
-            return [(row[0], row[1], row[2]) for row in r.fetchall()]
+    def _delete_query(self, room, boss=None, lap=None):
+        query = delete(self.model).where(self.model.group_uuid == room)
+        if boss is not None:
+            query = query.where(self.model.boss == boss)
+        if lap is not None:
+            query = query.where(self.model.lap <= lap)
+        return query
+
+    async def _clear(self, boss=None, lap=None):
+        async with get_session() as session, session.begin():
+            room = await ownership.queue_owner(session, "group", self.group_id)
+            await session.execute(self._delete_query(room, boss, lap))
+        return 1
+
+    async def refresh(self):
+        await self._clear()
+
+    @locked_group_write
+    async def _cancel(self, uid, boss=None):
+        async with get_session() as session, session.begin():
+            room = await ownership.queue_owner(session, "group", self.group_id)
+            user = await ownership.queue_owner(session, "user", uid)
+            await session.execute(self._delete_query(room, boss).where(self.model.user_uuid == user))
+        return 1
+
+    @locked_group_write
+    async def _save(self, uid, boss, text, *, lap=None, period=None):
+        async with get_session() as session, session.begin():
+            room = await ownership.queue_owner(session, "group", self.group_id)
+            user = await ownership.queue_owner(session, "user", uid)
+            if period is not None:
+                config = await session.scalar(select(ownership.BattleProfile.config).filter_by(owner=room))
+                if not period.active(datetime.now().timestamp()) or not config or config.get("clan_battle_id") != period.id:
+                    raise RegistrationConflict("活动期次或群登记状态已变化，请群管理员核对后开启本期登记。")
+            key = dict(group_uuid=room, user_uuid=user, boss=int(boss))
+            rows = (await session.scalars(select(self.model).filter_by(**key))).all()
+            if len(rows) > 1 and self.model is Subscribe:
+                candidates = [r for r in rows if r.lap == lap]
+                if len(candidates) == 1:
+                    rows = candidates
+            if len(rows) > 1:
+                raise RegistrationConflict(self.conflict)
+            changed_at_us = time.time_ns() // 1000
+            changes = {"changed_at_us": changed_at_us}
+            if self.model is Subscribe:
+                changes["lap"] = lap
+            elif self.model is Apply or not rows:
+                changes["time"] = changed_at_us // 10**6  # 挂树改留言时保留原上树时间。
+            if rows:
+                rows[0].text = text
+                for field, value in changes.items():
+                    setattr(rows[0], field, value)
+            else:
+                session.add(self.model(**key, text=text, **changes))
+        return 1
+
+
+class SubscribeDao(_RegistrationDao):
+    model = Subscribe
+    conflict = "该王有多条预约，请指定唯一周目，或取消该王预约后重新登记。"
+
+    async def get_subscriber(self, boss: int, lap: int | None = None):
+        return await self._entries(boss, lap=lap or 999)
 
     async def clear_subscriber(self, boss: int | None = None, lap: int | None = None) -> int:
-        async with get_session() as sess:
-            q = delete(Subscribe).where(Subscribe.group_id == self.group_id)
-            if boss is not None:
-                q = q.where(Subscribe.boss == boss)
-            if lap is not None:
-                q = q.where(Subscribe.lap <= lap)
-            await sess.execute(q)
-            await sess.commit()
-            return 1
+        return await self._clear(boss, lap)
 
-    @locked_group_write
-    async def delete_subscriber(self, uid: int, boss: int) -> int:
-        async with get_session() as sess:
-            await sess.execute(
-                delete(Subscribe).where(
-                    Subscribe.group_id == self.group_id,
-                    Subscribe.boss == boss,
-                    Subscribe.uid == uid,
-                )
-            )
-            await sess.commit()
-            return 1
+    async def delete_subscriber(self, uid, boss: int) -> int:
+        return await self._cancel(uid, boss)
 
-    @locked_group_write
-    async def add_subscribe(self, uid: int, boss: int, lap: int, text: str) -> int:
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(Subscribe.uid, Subscribe.lap).where(
-                    Subscribe.group_id == self.group_id,
-                    Subscribe.boss == boss,
-                    Subscribe.uid == uid,
-                )
-            )
-            row = r.fetchone()
-            if not row:
-                sess.add(
-                    Subscribe(
-                        group_id=self.group_id,
-                        uid=uid,
-                        boss=boss,
-                        lap=lap,
-                        text=text,
-                    )
-                )
-            else:
-                await sess.execute(
-                    update(Subscribe)
-                    .where(
-                        Subscribe.group_id == self.group_id,
-                        Subscribe.boss == boss,
-                        Subscribe.uid == uid,
-                    )
-                    .values(text=text, lap=lap)
-                )
-            await sess.commit()
-            return 1
-
-    async def notify_subscribe(self, boss: int, lap: int, clan_lap: int) -> str:
-        if (
-            lap - clan_lap >= 2
-            or lap2stage(lap) != lap2stage(clan_lap)
-            or not (info := await self.get_subscriber(boss, lap))
-        ):
-            return ""
-        await self.clear_subscriber(boss, lap)
-        return " ".join([f"[CQ:at,qq={qq}]" for qq, _, _ in info]) + f"\n你们预约的{boss}王出现了"
+    async def add_subscribe(self, uid, boss: int, lap: int, text: str, *, period=None) -> int:
+        return await self._save(uid, boss, text, lap=lap, period=period)
 
 
-class TreeDao:
-    def __init__(self, group_id: int):
-        self.group_id = group_id
+class TreeDao(_RegistrationDao):
+    model = Tree
+    conflict = "同一王有多条挂树登记，请先下树或按条清理后重登。"
 
-    async def refresh(self):
-        await self.clear_tree()
-
-    async def get_tree(self, boss: int) -> list[tuple[int, int, str]]:
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(Tree.uid, Tree.time, Tree.text).where(
-                    Tree.group_id == self.group_id, Tree.boss == boss
-                ).distinct()
-            )
-            return [(row[0], row[1], row[2]) for row in r.fetchall()]
+    async def get_tree(self, boss: int):
+        return await self._entries(boss)
 
     async def clear_tree(self, boss: int | None = None) -> int:
-        async with get_session() as sess:
-            q = delete(Tree).where(Tree.group_id == self.group_id)
-            if boss is not None:
-                q = q.where(Tree.boss == boss)
-            await sess.execute(q)
-            await sess.commit()
-            return 1
+        return await self._clear(boss)
 
-    @locked_group_write
-    async def delete_tree(self, uid: int) -> int:
-        async with get_session() as sess:
-            await sess.execute(
-                delete(Tree).where(
-                    Tree.group_id == self.group_id, Tree.uid == uid
-                )
-            )
-            await sess.commit()
-            return 1
+    async def delete_tree(self, uid) -> int:
+        return await self._cancel(uid)
 
-    @locked_group_write
-    async def add_tree(self, uid: int, boss: int | str, text: str) -> int:
-        boss_int = int(boss) if isinstance(boss, str) else boss
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(Tree.uid).where(
-                    Tree.group_id == self.group_id,
-                    Tree.boss == boss_int,
-                    Tree.uid == uid,
-                )
-            )
-            row = r.fetchone()
-            t = int(datetime.now().timestamp())
-            if not row:
-                sess.add(
-                    Tree(
-                        group_id=self.group_id,
-                        uid=uid,
-                        boss=boss_int,
-                        time=t,
-                        text=text,
-                    )
-                )
-            else:
-                await sess.execute(
-                    update(Tree)
-                    .where(
-                        Tree.group_id == self.group_id,
-                        Tree.boss == boss_int,
-                        Tree.uid == uid,
-                    )
-                    .values(text=text)
-                )
-            await sess.commit()
-            return 1
-
-    async def notify_tree(self, boss: int) -> str:
-        if not (info := await self.get_tree(boss)):
-            return ""
-        await self.clear_tree(boss)
-        return "以下成员将自动下树：\n" + " ".join(
-            [f"[CQ:at,qq={qq}]" for qq, _, _ in info]
-        )
+    async def add_tree(self, uid, boss: int | str, text: str, *, period=None) -> int:
+        return await self._save(uid, boss, text, period=period)
 
 
-class ApplyDao:
-    def __init__(self, group_id: int):
-        self.group_id = group_id
+class ApplyDao(_RegistrationDao):
+    model = Apply
+    conflict = "同一王有多条出刀申请，请先取消申请或按条清理后重登。"
 
-    async def refresh(self):
-        await self.clear_apply()
-
-    async def get_apply(self, boss: int) -> list[tuple[int, int, str]]:
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(Apply.uid, Apply.time, Apply.text).where(
-                    Apply.group_id == self.group_id, Apply.boss == boss
-                ).distinct()
-            )
-            return [(row[0], row[1], row[2]) for row in r.fetchall()]
+    async def get_apply(self, boss: int):
+        return await self._entries(boss)
 
     async def clear_apply(self, boss: int | None = None) -> int:
-        async with get_session() as sess:
-            q = delete(Apply).where(Apply.group_id == self.group_id)
-            if boss is not None:
-                q = q.where(Apply.boss == boss)
-            await sess.execute(q)
-            await sess.commit()
-            return 1
+        return await self._clear(boss)
 
-    @locked_group_write
-    async def delete_apply(self, uid: int) -> int:
-        async with get_session() as sess:
-            await sess.execute(
-                delete(Apply).where(
-                    Apply.group_id == self.group_id, Apply.uid == uid
-                )
-            )
-            await sess.commit()
-            return 1
+    async def delete_apply(self, uid) -> int:
+        return await self._cancel(uid)
 
-    @locked_group_write
-    async def add_apply(self, uid: int, boss: int | str, text: str) -> int:
-        boss_int = int(boss) if isinstance(boss, str) else boss
-        async with get_session() as sess:
-            r = await sess.execute(
-                select(Apply.uid).where(
-                    Apply.group_id == self.group_id,
-                    Apply.boss == boss_int,
-                    Apply.uid == uid,
-                )
-            )
-            row = r.fetchone()
-            t = int(datetime.now().timestamp())
-            if not row:
-                sess.add(
-                    Apply(
-                        group_id=self.group_id,
-                        uid=uid,
-                        boss=boss_int,
-                        time=t,
-                        text=text,
-                    )
-                )
-            else:
-                await sess.execute(
-                    update(Apply)
-                    .where(
-                        Apply.group_id == self.group_id,
-                        Apply.boss == boss_int,
-                        Apply.uid == uid,
-                    )
-                    .values(text=text, time=t)
-                )
-            await sess.commit()
-            return 1
+    async def add_apply(self, uid, boss: int | str, text: str, *, period=None) -> int:
+        return await self._save(uid, boss, text, period=period)
 
 
 def _row_to_record(d: tuple) -> Record:
@@ -512,9 +447,23 @@ def _row_to_record(d: tuple) -> Record:
 
 
 class RecordDao:
-    def __init__(self, group_id: int, period=None):
+    def __init__(self, group_id: int | str, period=None):
         self.group_id = group_id
         self.period = period
+
+    @asynccontextmanager
+    async def _session(self):
+        async with get_session() as session, session.begin():
+            with timed_stage("records_owner"):
+                owner = await ownership.record_group(session, self.group_id)
+            yield session, owner
+
+    async def _config(self, session, owner):
+        if not str(self.group_id).isdecimal():
+            profile = ownership.BattleProfile
+            return await session.scalar(select(profile.config).where(profile.owner == owner)) or {}
+        path = os.path.join(clan_path, str(self.group_id), "clanbattle.json")
+        return await load_config(path, session=session) or {}
 
     async def _bounds(self):
         if self.period is None:
@@ -534,26 +483,30 @@ class RecordDao:
                 context_start = self.period.start
         rows = await self.get_settlement_records(context_start, end_ts)
         started = perf_counter()
-        analysed = await asyncio.to_thread(analyse_records, rows)
+        with timed_stage("settlement"):
+            analysed = await asyncio.to_thread(analyse_records, rows)
         logger.debug("Clanbattle stage=analysis rows={} seconds={:.4f}", len(rows), perf_counter()-started)
         return [row for row in analysed if start_ts <= row["time"] < end_ts]
 
     async def get_settlement_records(self, start_ts, end_ts):
         started = perf_counter()
-        async with get_session() as sess:
-            result = await sess.execute(
-                select(
-                    Record.id, Record.pcrid, Record.name, Record.time, Record.lap,
-                    Record.boss, Record.flag, Record.battle_log_id, Record.damage,
-                    Record.remain_time, Record.battle_time, Record.settlement,
-                ).where(
-                    Record.group_id == self.group_id,
-                    Record.time >= start_ts,
-                    Record.time < end_ts,
-                ).order_by(Record.time, Record.id)
-            )
-            rows = [dict(row) for row in result.mappings()]
-        config = await load_config(os.path.join(clan_path, str(self.group_id), "clanbattle.json")) or {}
+        with timed_stage("records_db"):
+            async with self._session() as (sess, owner):
+                with timed_stage("records_query"):
+                    result = await sess.execute(
+                        select(
+                            Record.id, Record.pcrid, Record.name, Record.time, Record.lap,
+                            Record.boss, Record.flag, Record.battle_log_id, Record.damage,
+                            Record.remain_time, Record.battle_time, Record.settlement,
+                        ).where(
+                            Record.group_id == owner,
+                            Record.time >= start_ts,
+                            Record.time < end_ts,
+                        ).order_by(Record.time, Record.id)
+                    )
+                    rows = [dict(row) for row in result.mappings()]
+                with timed_stage("records_coverage"):
+                    config = await self._config(sess, owner)
         coverage = config.get("record_coverage") if isinstance(config, dict) else None
         for row in rows:
             event_id = facts(row).get("event_id") or (self.period.id if self.period is not None else None)
@@ -564,10 +517,10 @@ class RecordDao:
 
     @locked_group_write
     async def save_settlement_facts(self, records):
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             for row in records:
                 result = await sess.execute(select(Record).where(
-                    Record.id == row["id"], Record.group_id == self.group_id,
+                    Record.id == row["id"], Record.group_id == owner,
                     *(await self._bounds()),
                 ).with_for_update())
                 stored = result.scalar_one_or_none()
@@ -578,21 +531,36 @@ class RecordDao:
                             meta[key] = stored.settlement[key]
                     stored.settlement = meta
                     row["settlement"] = meta
-            await sess.commit()
 
     @locked_group_write
     async def add_record(self, dao_list: list[tuple]):
         if not dao_list:
             return
-        async with get_session() as sess:
-            for row in dao_list:
-                rec = _row_to_record(row)
-                rec.group_id = self.group_id
-                sess.add(rec)
-            await sess.commit()
+        batch = [_row_to_record(row) for row in dao_list]
+        logs = {row.battle_log_id for row in batch if row.battle_log_id}
+        async with self._session() as (sess, owner):
+            known = defaultdict(list)
+            if logs:
+                query = select(Record).where(Record.group_id == owner, Record.battle_log_id.in_(logs))
+                for stored in await sess.scalars(query):
+                    known[ownership.combat_key(stored)].append(stored)
+            # Collected facts and display names can be enriched after capture.
+            # Replays leave those updates, especially manual corrections, with their original row.
+            raw_fields = [col.name for col in Record.__table__.columns
+                          if col.name not in {"id", "group_id", "name", "settlement"}]
+            for row in batch:
+                key = ownership.combat_key(row)
+                if row.battle_log_id and known[key]:
+                    if any(getattr(other, field) != getattr(row, field)
+                           for other in known[key] for field in raw_fields):
+                        raise ownership.IdentityConflict("重复战绩的采集数据不同，请核对后重试")
+                    continue
+                row.group_id = owner
+                sess.add(row)
+                known[key].append(row)
 
     async def get_history(self, battle_log_id: int):
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             r = await sess.execute(
                 select(
                     Record.lap,
@@ -629,7 +597,7 @@ class RecordDao:
                     Record.unit4_unique_equip,
                     Record.unit5_unique_equip,
                 ).where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                     Record.battle_log_id == battle_log_id,
                 )
@@ -666,11 +634,11 @@ class RecordDao:
         latest_time = await self.get_latest_time()
         if not latest_time:
             return None
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             r = await sess.execute(
                 select(Record.lap, Record.boss, func.sum(Record.damage))
                 .where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                     Record.time <= latest_time,
                 )
@@ -689,11 +657,11 @@ class RecordDao:
 
     async def get_latest_records(self, pcrid: int, time_val: int):
         start_day = pcr_date(time_val)
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             r = await sess.execute(
                 select(Record.flag)
                 .where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                     Record.pcrid == pcrid,
                     Record.time >= start_day.timestamp(),
@@ -712,10 +680,10 @@ class RecordDao:
 
     async def get_past_damage(self, lap: int, boss: int | str, pcrid: int) -> int:
         boss_str = str(boss)
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             r = await sess.execute(
                 select(func.sum(Record.damage)).where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                     Record.lap == lap,
                     Record.boss == boss_str,
@@ -730,10 +698,10 @@ class RecordDao:
         return
 
     async def get_latest_time(self) -> int | float:
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             r = await sess.execute(
                 select(func.max(Record.time)).where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                 )
             )
@@ -741,9 +709,9 @@ class RecordDao:
             return v if v is not None else 0
 
     async def correct_dao(self, battle_log_id: int, item: float, *, actor="QQ", reason="QQ群指令修正") -> int:
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             result = await sess.execute(select(Record.id).where(
-                Record.group_id == self.group_id, *(await self._bounds()), Record.battle_log_id == int(battle_log_id)))
+                Record.group_id == owner, *(await self._bounds()), Record.battle_log_id == int(battle_log_id)))
             ids = list(result.scalars())
         if not ids:
             return 0
@@ -753,13 +721,13 @@ class RecordDao:
         await self.correct_record(ids[0], item, actor=actor, reason=reason, expected=preview["version"], commit=True)
         return 1
 
-    async def _correction_rows(self, session, *, lock=False):
+    async def _correction_rows(self, session, owner, *, lock=False):
         await self._bounds()
-        config = await load_config(os.path.join(clan_path, str(self.group_id), "clanbattle.json")) or {}
+        config = await self._config(session, owner)
         binding = config.get("clan_battle_id")
         if binding not in (None, self.period.id):
             raise ValueError("会战期次已变化，请刷新")
-        query = select(*Record.__table__.columns).where(Record.group_id == self.group_id, *(await self._bounds()))
+        query = select(*Record.__table__.columns).where(Record.group_id == owner, *(await self._bounds()))
         query = query.order_by(Record.time, Record.id)
         if lock:
             query = query.with_for_update()
@@ -780,8 +748,8 @@ class RecordDao:
         if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 200:
             raise ValueError("请填写1至200字的修正原因")
         async with group_write_lock(self.group_id):
-            async with get_session() as sess:
-                raw, binding = await self._correction_rows(sess)
+            async with self._session() as (sess, owner):
+                raw, binding = await self._correction_rows(sess, owner)
                 target = next((r for r in raw if r["id"] == record_id), None)
                 if target is None or target["time"] > datetime.now().timestamp() or facts(target).get("event_id") not in (None, self.period.id):
                     raise KeyError("未找到本群本期的记录")
@@ -792,8 +760,8 @@ class RecordDao:
         if not isinstance(expected, str) or expected != result["version"]:
             raise ValueError("采集或人工记录已发生变化，请重新预览")
         async with group_write_lock(self.group_id):
-            async with get_session() as sess:
-                current_rows, current_binding = await self._correction_rows(sess, lock=True)
+            async with self._session() as (sess, owner):
+                current_rows, current_binding = await self._correction_rows(sess, owner, lock=True)
                 current_fingerprint = await asyncio.to_thread(_correction_fingerprint, self.period, current_binding, current_rows)
                 if fingerprint != current_fingerprint:
                     raise ValueError("采集或人工记录已发生变化，请重新预览")
@@ -803,20 +771,19 @@ class RecordDao:
                 history.append(dict(revision=revision, actor=str(actor), time=int(datetime.now().timestamp()),
                                     reason=reason.strip(), before=previous, after=current))
                 meta.update(correction_revision=revision, correction_history=history)
-                await sess.execute(update(Record).where(Record.id == record_id, Record.group_id == self.group_id,
+                await sess.execute(update(Record).where(Record.id == record_id, Record.group_id == owner,
                                    *(await self._bounds())).values(settlement=meta))
-                await sess.commit()
         result["saved"] = True
         return result
 
     @locked_group_write
     async def bigfun_check(self, records: list) -> None:
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             for record in records:
                 for member in record:
                     for damage in member["damage_list"]:
                         result = await sess.execute(select(Record).where(
-                            Record.group_id == self.group_id, *(await self._bounds()),
+                            Record.group_id == owner, *(await self._bounds()),
                             Record.time == damage["datetime"],
                         ).with_for_update())
                         matches = result.scalars().all()
@@ -829,24 +796,23 @@ class RecordDao:
                         # 旧工具的扣血只作为结算依据，保留原始 total_damage。
                         meta.update(history_damage=damage["damage"], killed=bool(damage.get("kill")))
                         row.settlement = meta
-            await sess.commit()
 
     async def member_check(self) -> None:
         config = await load_config(
             os.path.join(clan_path, str(self.group_id), "clanbattle.json")
         )
         member_dict = config.get("member", {})
-        async with get_session() as sess:
+        async with self._session() as (sess, owner):
             r = await sess.execute(
                 select(func.max(Record.time)).where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                 )
             )
             latest_time = r.scalar_one_or_none() or 0
             r2 = await sess.execute(
                 select(Record.pcrid, Record.name).where(
-                    Record.group_id == self.group_id,
+                    Record.group_id == owner,
                     *(await self._bounds()),
                     Record.time <= latest_time,
                 )
@@ -859,11 +825,10 @@ class RecordDao:
                             await sess.execute(
                                 update(Record)
                                 .where(
-                                    Record.group_id == self.group_id,
+                                    Record.group_id == owner,
                                     *(await self._bounds()),
                                     Record.pcrid == pcrid,
                                 )
                                 .values(name=nm)
                             )
                             break
-            await sess.commit()

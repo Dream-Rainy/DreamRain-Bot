@@ -1,4 +1,11 @@
 # Copy this file to docker-compose.yml or docker-compose-dev.yml and adjust values for your host.
+x-app-data: &app-data
+  type: bind
+  source: "${APP_DATA_DIR:-./runtime/data}"
+  target: /app/data
+  bind:
+    create_host_path: false
+
 services:
   napcat:
     hostname: dreamrain
@@ -6,8 +13,8 @@ services:
     image: mlikiowa/napcat-docker:latest
     container_name: napcat
     environment:
-      NAPCAT_UID: "${UID:-1000}"
-      NAPCAT_GID: "${GID:-1000}"
+      NAPCAT_UID: &runtime-uid "${UID:-${DREAMRAIN_HOST_UID:-1000}}"
+      NAPCAT_GID: &runtime-gid "${GID:-${DREAMRAIN_HOST_GID:-1000}}"
       TZ: "${TZ:-Asia/Shanghai}"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
@@ -16,7 +23,7 @@ services:
     volumes:
       - "${NAPCAT_CONFIG_DIR:-./runtime/napcat/config}:/app/napcat/config"
       - "${QQ_CONFIG_DIR:-./runtime/qq-config}:/app/.config/QQ"
-      - "${APP_DATA_DIR:-./runtime/data}:/app/data"
+      - *app-data
     networks:
       - qq
 
@@ -24,11 +31,14 @@ services:
     hostname: dreamrain-bot
     container_name: dreamrain-bot
     image: "${BOT_IMAGE:-dreamrain-bot:latest}"
+    user: "${UID:-${DREAMRAIN_HOST_UID:-1000}}:${GID:-${DREAMRAIN_HOST_GID:-1000}}"
+    entrypoint: ["/usr/bin/tini", "--"]
+    command: ["/app/.venv/bin/python", "bot.py"]
     build:
       context: .
       args:
-        UID: "${UID:-1000}"
-        GID: "${GID:-1000}"
+        UID: *runtime-uid
+        GID: *runtime-gid
       dockerfile: Dockerfile
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
@@ -43,9 +53,18 @@ services:
       playwright:
         condition: service_healthy
     volumes:
-      - "./.env.prod:/app/.env.prod:ro"
-      - "${APP_DATA_DIR:-./runtime/data}:/app/data"
-      - "${APP_LOG_DIR:-./runtime/logs}:/app/logs"
+      - type: bind
+        source: ./.env.prod
+        target: /app/.env.prod
+        read_only: true
+        bind:
+          create_host_path: false
+      - *app-data
+      - type: bind
+        source: "${APP_LOG_DIR:-./runtime/logs}"
+        target: /app/logs
+        bind:
+          create_host_path: false
     networks:
       - qq
 
@@ -68,7 +87,8 @@ services:
       timeout: 5s
       retries: 5
     volumes:
-      - "${APP_DATA_DIR:-./runtime/data}:/app/data:ro"
+      - <<: *app-data
+        read_only: true
     networks:
       - qq
 

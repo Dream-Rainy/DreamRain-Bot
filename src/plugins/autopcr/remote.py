@@ -12,10 +12,15 @@ from urllib.parse import quote
 import httpx
 
 from .config import Config
+from . import operations
 
 
 class AutopcrRemoteError(RuntimeError):
     """Raised when the remote autopcr bridge rejects or fails a request."""
+
+
+class RemoteJobFailed(AutopcrRemoteError):
+    """The server returned a terminal failure for the identified job."""
 
 
 _JOB_POLL_INTERVAL_SECONDS = 3.0
@@ -158,8 +163,44 @@ class AutopcrRemoteClient:
         return payload
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> RemoteResult:
-        response = await self._send(method, path, **kwargs)
-        return await self._result_from_response(response)
+        if method != "POST" or not kwargs.get("json", {}).get("async") or operations.current.get() is None:
+            response = await self._send(method, path, **kwargs)
+            return await self._result_from_response(response)
+
+        identifier, action, job = await operations.begin(path, kwargs.get("json", {}))
+        if action == "done":
+            return RemoteResult([RemoteMessage(kind="text", text="该条指令已处理。")])
+        if action == "uncertain":
+            raise AutopcrRemoteError(f"提交回执待核对，请先在 AutoPCR 核对原任务。本地回执号 {identifier}")
+        if action == "submit":
+            try:
+                response = await self._send(method, path, **kwargs)
+            except AutopcrRemoteError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (400, 401, 403, 404, 422, 429):
+                    await operations.record(identifier, "done")
+                    raise
+                raise AutopcrRemoteError(f"提交回执待核对，请先在 AutoPCR 核对原任务。本地回执号 {identifier}") from exc
+            if response.status_code != 202:
+                result = await self._result_from_response(response)
+                await operations.record(identifier, "done")
+                return result
+            try:
+                job = response.json()["job_id"]
+            except (KeyError, TypeError, ValueError):
+                job = None
+            if not isinstance(job, str) or not job:
+                raise AutopcrRemoteError(f"远端已接单但缺少任务编号，请核对原任务。本地回执号 {identifier}")
+            await operations.record(identifier, "accepted", job)
+        try:
+            result = await self._wait_for_job(job)
+        except RemoteJobFailed:
+            await operations.record(identifier, "done", job)
+            raise
+        except AutopcrRemoteError as exc:
+            raise AutopcrRemoteError(f"{exc}。请用相同指令核对原任务 {job}。") from exc
+        await operations.record(identifier, "done", job)
+        return result
 
     async def _request_json(self, method: str, path: str, **kwargs: Any) -> Any:
         response = await self._send(method, path, **kwargs)
@@ -186,6 +227,8 @@ class AutopcrRemoteClient:
                 return await self._result_from_response(response)
             if status in {"failed", "timeout"}:
                 detail = str(payload.get("error") or f"远端 autopcr job {status}")
+                if status == "failed":
+                    raise RemoteJobFailed(detail)
                 raise AutopcrRemoteError(detail)
             if time.monotonic() >= deadline:
                 raise AutopcrRemoteError(f"远端 autopcr job 等待超时: {job_id}")

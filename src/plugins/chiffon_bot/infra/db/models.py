@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 from tortoise import fields
 from tortoise.models import Model
+from src.qq_mail import EmailChallenge, EmailLimit
+from src.qq_identity import BindingRequest, GroupBinding, LxnsDefaultChoice, UserBinding  # Tortoise discovers the bot-owned tables here.
 
 if TYPE_CHECKING:
     from arcade_helper.storage.tortoise.models import User

@@ -143,3 +143,39 @@ async def test_chuni_song_info_render_uses_chuni_data_asset_root(
     assert await chuni_bg_draw.render_chuni_song_info_img(changed) == b'Updated title'
     assert captured['templates']['bg_image_url'] == initial_background.replace('916', '1084')
     assert captured["pages"]["viewport"] == {"width": 1100, "height": 1084}
+
+
+async def test_should_render_catalog_details_without_a_cover_and_keep_a_same_number_native_card(
+    loaded_chiffon_bot, tmp_path, monkeypatch,
+):
+    from diskcache import Cache
+    import re
+    from html import unescape
+    from arcade_helper.core.song import SongData, SongSheet
+    from src.plugins.chiffon_bot.domains.chunithm.views import chuni_bg_draw
+    from src.plugins.chiffon_bot.infra import html_render
+
+    # Arrange two distinct songs with the same numeric identifier.
+    native = SongData(id=17511, title="本地同号曲")
+    catalog = SongData(id=17511, title="1", artist="MOB CHOIR", category="POPS & ANIME",
+                       bpm=168, catalog_only=True, difficulties={"standard": [
+                           SongSheet(type="standard", difficulty="master", level="13", internalLevelValue=13.2),
+                       ]})
+    async def browser(*, html, **kwargs):
+        return html.encode()
+
+    with Cache(tmp_path / "cards") as cache:
+        monkeypatch.setattr(chuni_bg_draw, "_chuni_song_info_img_cache", cache)
+        monkeypatch.setattr(html_render, "html_to_pic", browser)
+        # Act through the real template and card cache, substituting only the browser.
+        native_card = await chuni_bg_draw.render_chuni_song_info_img(native)
+        catalog_card = await chuni_bg_draw.render_chuni_song_info_img(catalog)
+        native_again = await chuni_bg_draw.render_chuni_song_info_img(native)
+
+    # Assert the identifiers, available difficulty and explicit missing cover on the displayed card.
+    html = catalog_card.decode()
+    visible = unescape(re.sub(r"<[^>]*>", " ", html))
+    assert native_card == native_again and "本地同号曲" in native_card.decode()
+    assert "catalog:17511" in visible and "#17511" not in visible
+    assert "MOB CHOIR" in visible and "13.2" in visible and "暂无原生 ID" in visible
+    assert "暂无封面" in visible and not re.search(r'<img\b[^>]*class="song-jacket"[^>]*src=""', html)

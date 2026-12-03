@@ -9,6 +9,9 @@ from nonebot.params import CommandArg
 
 from arcade_helper.search import MatchType, SongQueryResult
 
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.context import get_message_id
+
 from ...integrations.lxns.client import lxns_client
 from ...shared.bot_response import BotResponse
 from ...shared.handlers.song_text import format_song_text_detail, load_song_jacket_bytes
@@ -164,18 +167,18 @@ def register_arcade_commands(group) -> None:
                 "别名查询：/arcade.alias <游戏> <歌曲名或ID>\n"
                 "跨游戏查询：/arcade.games <歌曲名>\n"
                 "账号管理：/acc help\n"
-                "活动功能：/event.help\n\n"
+                "赛事已暂停：/event.help\n\n"
                 "其他音游需先导入曲库；管理员（SUPERUSER）使用\n"
                 "/admin.alias sync <游戏>。"
             ),
-            reply_to=event.message_id,
+            reply_to=get_message_id(event),
         ))
 
     list_cmd = group.command("list")
 
     @list_cmd.handle()
     async def _list(event: Event):
-        await finish_with(await query_arcade_game_list(event.message_id))
+        await finish_with(await query_arcade_game_list(get_message_id(event)))
 
     song_cmd = group.command("song", force_whitespace=True)
 
@@ -185,7 +188,7 @@ def register_arcade_commands(group) -> None:
         if parsed is None:
             await song_cmd.finish("用法：/arcade.song <game_code> <歌曲名/ID>")
         game_code, query = parsed
-        await finish_with(await query_arcade_song(game_code, query, event.message_id))
+        await finish_with(await query_arcade_song(game_code, query, get_message_id(event)))
 
     games_cmd = group.command("games", force_whitespace=True)
 
@@ -194,7 +197,7 @@ def register_arcade_commands(group) -> None:
         query = args.extract_plain_text().strip()
         if not query:
             await games_cmd.finish("用法：/arcade.games <歌曲名>")
-        await finish_with(await query_arcade_song_games(query, event.message_id))
+        await finish_with(await query_arcade_song_games(query, get_message_id(event)))
 
     artist_cmd = group.command("artist", force_whitespace=True)
 
@@ -204,7 +207,10 @@ def register_arcade_commands(group) -> None:
         if parsed is None:
             await artist_cmd.finish("用法：/arcade.artist <game_code> <曲师名>")
         game_code, artist = parsed
-        await finish_with(await query_arcade_artist(game_code, artist, event.message_id))
+        await finish_with(await query_arcade_artist(game_code, artist, get_message_id(event)))
+
+    for matcher in (help_cmd, list_cmd, song_cmd, games_cmd, artist_cmd):
+        register_feature(matcher, "arcade.query", stateless=True)
 
 
 def _get_text(obj: Any, attr: str) -> str:

@@ -123,8 +123,11 @@ class AliasPortal:
                         scheme, _, key = request.headers.get("authorization", "").partition(" ")
                         request.state.alias_member = portal.sessions.member(key if scheme == "Bearer" else None)
                         from src.plugins.management.portal import context_allowed
-                        if not context_allowed("chiffon_bot", request.state.alias_member):
+                        member = request.state.alias_member
+                        if not await context_allowed("chiffon_bot", member):
                             raise HTTPException(403, "别名工作台访问已被禁用")
+                        if member.subject:
+                            member.user_id = await member.arcade_user()
                         if write:
                             chunks, size = [], 0
                             async for chunk in request.stream():
@@ -133,7 +136,12 @@ class AliasPortal:
                                     raise HTTPException(413, "内容太长，请缩短提交")
                                 chunks.append(chunk)
                             request._body = b"".join(chunks)
-                        response = await original(request)
+                        if member.subject and write:
+                            from src.qq_identity import arcade_actor_write
+                            async with arcade_actor_write(member.user_id):
+                                response = await original(request)
+                        else:
+                            response = await original(request)
                     except HTTPException as exc:
                         response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
                     except AliasPermissionError as exc:

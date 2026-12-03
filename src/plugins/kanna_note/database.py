@@ -92,6 +92,7 @@ from sqlalchemy import (
     case,
     cast,
     Integer,
+    String,
     func,
     literal,
     text,
@@ -1087,6 +1088,7 @@ class PCRDatabase:
             ).label("original_event_id"),
             HatsuneSchedule.start_time,
             HatsuneSchedule.end_time,
+            literal("hatsune").label("source_table"),
         )
 
         shiori_sub = select(
@@ -1094,6 +1096,7 @@ class PCRDatabase:
             ShioriEventList.original_event_id,
             ShioriEventList.start_time,
             ShioriEventList.end_time,
+            literal("shiori").label("source_table"),
         )
 
         seven_sub = select(
@@ -1103,6 +1106,7 @@ class PCRDatabase:
             ),  # seven没有original_event_id，使用event_id
             SevenSchedule.start_time,
             SevenSchedule.end_time,
+            literal("seven").label("source_table"),
         )
 
         event_union = union_all(hatsune_sub, shiori_sub, seven_sub).subquery("event")
@@ -1130,6 +1134,7 @@ class PCRDatabase:
                     "title"
                 ),
                 func.coalesce(detail_sub.c.unit_ids, "").label("unit_ids"),
+                event_union.c.source_table,
             )
             .outerjoin(
                 EventStoryData,
@@ -1189,6 +1194,7 @@ class PCRDatabase:
                 CampaignSchedule.value,
                 CampaignSchedule.start_time,
                 CampaignSchedule.end_time,
+                (literal("drop/") + cast(func.min(CampaignSchedule.id), String)).label("source_id"),
             )
             .where(
                 CampaignSchedule.campaign_category.in_(
@@ -1223,6 +1229,7 @@ class PCRDatabase:
                 (MissionRewardData.reward_num * 10).label("value"),
                 DailyMissionData.start_time,
                 DailyMissionData.end_time,
+                (literal("mission/") + cast(DailyMissionData.daily_mission_id, String)).label("source_id"),
             )
             .outerjoin(
                 MissionRewardData,
@@ -1254,6 +1261,7 @@ class PCRDatabase:
                 func.sum(LoginBonusDetail.reward_num).label("value"),
                 LoginBonusData.start_time,
                 LoginBonusData.end_time,
+                (literal("login/") + cast(func.min(LoginBonusData.login_bonus_id), String)).label("source_id"),
             )
             .outerjoin(
                 LoginBonusDetail,
@@ -1286,6 +1294,7 @@ class PCRDatabase:
                 literal(0).label("value"),
                 CharaFortuneSchedule.start_time,
                 CharaFortuneSchedule.end_time,
+                (literal("fortune/") + cast(CharaFortuneSchedule.fortune_id, String)).label("source_id"),
             )
             .order_by(CharaFortuneSchedule.fortune_id.desc())
             .limit(limit)
@@ -1309,6 +1318,7 @@ class PCRDatabase:
                 literal(0).label("value"),
                 TowerSchedule.start_time,
                 TowerSchedule.end_time,
+                (literal("tower/") + cast(TowerSchedule.tower_schedule_id, String)).label("source_id"),
             )
             .order_by(TowerSchedule.tower_schedule_id.desc())
             .limit(limit)
@@ -1332,6 +1342,7 @@ class PCRDatabase:
                 literal(0).label("value"),
                 SecretDungeonSchedule.start_time,
                 SecretDungeonSchedule.end_time,
+                (literal("dungeon/") + cast(SecretDungeonSchedule.dungeon_area_id, String)).label("source_id"),
             )
             .order_by(SecretDungeonSchedule.dungeon_area_id.desc())
             .limit(limit)
@@ -1355,6 +1366,7 @@ class PCRDatabase:
                 literal(0).label("value"),
                 TdfSchedule.start_time,
                 TdfSchedule.end_time,
+                (literal("fault/") + cast(TdfSchedule.schedule_id, String)).label("source_id"),
             )
             .order_by(TdfSchedule.schedule_id.desc())
             .limit(limit)
@@ -1378,6 +1390,7 @@ class PCRDatabase:
                 AbyssSchedule.talent_id.label("value"),
                 AbyssSchedule.start_time,
                 AbyssSchedule.end_time,
+                (literal("abyss/") + cast(AbyssSchedule.abyss_id, String)).label("source_id"),
             )
             .order_by(AbyssSchedule.abyss_id.desc())
             .limit(limit)
@@ -1431,6 +1444,7 @@ class PCRDatabase:
                     literal(0).label("value"),
                     DomeScheduleData.start_time,
                     DomeScheduleData.end_time,
+                    (literal("dome/") + cast(DomeScheduleData.schedule_id, String)).label("source_id"),
                 )
                 .order_by(DomeScheduleData.schedule_id.desc())
                 .limit(limit)
@@ -1444,6 +1458,7 @@ class PCRDatabase:
                     literal(0).label("value"),
                     ColosseumScheduleData.start_time,
                     ColosseumScheduleData.end_time,
+                    (literal("colosseum/") + cast(ColosseumScheduleData.schedule_id, String)).label("source_id"),
                 )
                 .order_by(ColosseumScheduleData.schedule_id.desc())
                 .limit(limit)

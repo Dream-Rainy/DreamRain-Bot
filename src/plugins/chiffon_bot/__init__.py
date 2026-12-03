@@ -24,7 +24,7 @@ from .app.commands.alias import register_alias_commands
 from .app.web import register_alias_web
 from .app.commands.maimai import register_maimai_commands
 from .app.commands.chunithm import register_chunithm_commands
-from .app.commands.event import register_event_commands, register_event_rank_matcher
+from .app.commands.event import register_suspended_event_commands
 from .app.commands.natural_language import register_natural_language_commands
 from .integrations.lxns.client import lxns_client
 from .shared.search import timing as _timing  # noqa: F401
@@ -64,8 +64,7 @@ register_alias_commands(arcade_group, admin_group)
 alias_portal = register_alias_web(arcade_group, plugin_config)
 
 event_group = CommandGroup("event", prefix_aliases=True, priority=5)
-register_event_commands(event_group)
-register_event_rank_matcher()
+register_suspended_event_commands(event_group)
 
 register_natural_language_commands()
 driver = get_driver()

@@ -1,10 +1,17 @@
 from enum import Enum
 from io import BytesIO
+from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from PIL.Image import Image as IMG
 
-from .utils import legal_word, load_font, save_png
+from .utils import legal_word, save_png
+
+
+_INTER_FONT = (
+    Path(__file__).resolve().parents[1]
+    / "chiffon_bot/shared/render_templates/fonts/Inter-VariableFont_opsz,wght.ttf"
+)
 
 
 class GuessResult(Enum):
@@ -29,7 +36,8 @@ class Wordle:
         self.padding = (20, 20)  # 边界间距
         self.border_width = 2  # 边框宽度
         self.font_size = 20  # 字体大小
-        self.font = load_font("KarnakPro-Bold.ttf", self.font_size)
+        self.font = ImageFont.truetype(_INTER_FONT, self.font_size)
+        self.font.set_variation_by_name("Bold")
 
         self.correct_color = (134, 163, 115)  # 存在且位置正确时的颜色
         self.exist_color = (198, 182, 109)  # 存在但位置不正确时的颜色
@@ -60,9 +68,9 @@ class Wordle:
         if letter:
             letter = letter.upper()
             draw = ImageDraw.Draw(block)
-            bbox = self.font.getbbox(letter)
-            x = (self.block_size[0] - bbox[2]) / 2
-            y = (self.block_size[1] - bbox[3]) / 2
+            left, top, right, bottom = self.font.getbbox(letter)
+            x = (block.width - (right - left)) / 2 - left
+            y = (block.height - (bottom - top)) / 2 - top
             draw.text((x, y), letter, font=self.font, fill=self.font_color)
         return block
 

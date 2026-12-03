@@ -198,6 +198,7 @@ class EventData:
     end_time: str
     title: str
     unit_ids: Optional[str]
+    source_table: str = "event"
 
 
 @dataclass
@@ -214,6 +215,7 @@ class CalendarEvent:
     value: int = 0
     start_time: str = ""
     end_time: str = ""
+    source_id: str = ""
 
     def get_event_list(self) -> List[CalendarEventData]:
         events = []

@@ -1,28 +1,50 @@
 import re
 import os
-import math
+import json
+import tempfile
+from pathlib import Path
 import traceback
 import time
 import asyncio
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import timedelta
+from hashlib import sha256
+from secrets import token_urlsafe
 
 from zoneinfo import ZoneInfo
 
-from nonebot import get_bot, get_driver, logger
+from nonebot import get_bot, get_bots, get_driver, logger, on_regex
+from nonebot.adapters import Bot, Event
+from nonebot.adapters.onebot.v11 import Bot as OneBot
+from nonebot.adapters.qq import Bot as QQBot
+from nonebot.matcher import Matcher
+from nonebot.params import RegexGroup
 from nonebot.permission import SUPERUSER
-from src.plugins.platform_adapter.sender import send_group
 
-from ..captcha import CaptchaContext
-from ..compat import Service, priv, on_startup, MessageSegment
-from ..compat.typing import NoticeSession
-from ..credentials import build_stored_account, should_update_stored_account
+from src.command_syntax import command_pattern
+from src.plugin_adapters.context import PRIVATE_BOT_ADMIN
+from src.plugin_adapters.maintenance import CONFIRMATION_SUFFIX, consume_confirmation, preview_confirmation
+from src.plugin_routing import register_feature
+from src.qq_identity import GroupBinding, OfficialIdentity, group_by_number, native_group, official_superuser, store_ready
+from src.platform_identity import IdentityConflict
+from src.plugins.platform_adapter import identity
+from src.plugins.platform_adapter.identity import registration_target
+from src.plugins.platform_adapter.sender import check_push_protocol, connected_onebots, group_address, group_destination, send_bound_group, send_group
+from src.request_timing import timed_stage, timed_to_thread
+
+from ..captcha import CaptchaContext, private_scope
+from ..compat import LegacyBot, Service, priv, on_startup, Message, MessageSegment
+from .. import monitor_accounts as accounts, pcrclient, storage
 from ..login import query
 from ..util.tools import load_config, write_config, safe_send, check_client, DATA_PATH, stage_dict
+from . import ownership, reminders, sql
 from .base import *
 from .model import ClanBattle
 from .kpi import kpi_report
-from .sql import SubscribeDao, RecordDao, SLDao, TreeDao, ApplyDao, clear_group_data, _read_report_queues
-from .pcr_calculator import calculator
+from .sql import (SubscribeDao, RecordDao, SLDao, TreeDao, ApplyDao, RegistrationConflict,
+                  bind_registration_period, clear_group_data, _read_report_queues)
+from .calculator import calculate, refund_seconds
 from .reports import (
     boss_snapshot, snapshot_bosses, daily_report, preference_report, report_status,
     control_report, parse_declaration_input, encode_declaration, declaration_text, member_roster, status_report,
@@ -30,6 +52,7 @@ from .reports import (
 )
 from .sql import pcr_date
 from .period import get_period
+from .service import monitor_context, monitor_group, recheck_scene, report_member_links
 from .dispatch import build_dispatch, activity_report, coordination_reports
 from .review import build_review, render_review, REVIEW_PAGES
 from .summary import send_summary, summary_due
@@ -39,28 +62,29 @@ from .rankline import get_rank_lines, parse_ranks, valid_rank, final_rankline_du
 _push_settings = None
 _push_lock = asyncio.Lock()
 
-from ..pcrclient import init_device_id, ApiException, RETRYABLE_SERVER_ERROR_STATUS, _is_network_error as _client_network_error
+from ..pcrclient import ApiException, RETRYABLE_SERVER_ERROR_STATUS, _is_network_error as _client_network_error
 
 help_text = '''
 查看进度
-【状态】监控人、五王血条、现场人数与当前提示
+【状态】监控人、五王血条、现场人数与剩余补偿提示
 【boss状态】状态图及申请、挂树明细
 【今日刀表 / 今日出刀】按刀数分组查看成员与人数
 【剩余补偿 / 查补偿】查看今日补偿库存；【我的补偿】【查补偿 @成员】查看个人
-【会战指挥台 / BOSS推进参考】排刀、合刀候选与时段规划
+【会战指挥台 / BOSS推进参考】排刀、合刀候选与时段规划；同一成员的冲突申报列为待核验
 【出刀时段】习惯时段与本期可能活跃成员
 【查档线 [名次...] / 档线 / 分数线】本期档线与采集时间
 【催刀】按已保存记录提醒，需核验实际可用刀
 
 出刀登记（示例中的空格需保留）
+【开启本期登记】活动期内群主或管理员开启；离线可预约、挂树、留言申请
 【申请出刀 3 完整 1000万】申报预计伤害，可追加留言
 【申请出刀 3 补偿60秒 450万】申报补偿刀；血量变化后重新申请
 【申请出刀 3 留言】【取消申请】普通申请与取消
-【预约 3 [周目] [留言]】周目、留言可省略
-【预约表】【取消预约 王号】查看与取消预约
-【挂树 3】【查树】【下树】登记、查看与取消挂树
+【预约 3 [周目] [留言]】省略周目默认约该王下一轮。没有可用进度时请指定周目
+【预约表】【取消预约 王号】查看与取消预约；监控到王时由本群选定的 Bot 提醒
+【挂树 3】【查树】【下树】登记、查看与取消挂树；监控确认击破后自动下树
 【sl】【sl?】记录与查询今日SL
-【登记会战成员 游戏ID】【取消会战成员登记】关联QQ与游戏ID；管理员可@成员代操作
+【登记会战成员 游戏ID】【取消会战成员登记】关联当前成员与游戏ID；管理员可@成员代操作
 
 战报与复盘
 【会战复盘 / 会战总结】本期五张复盘图
@@ -75,12 +99,17 @@ help_text = '''
 【开启播报 / 关闭播报】管理员控制普通监控消息，采集继续
 【订阅档线 / 取消档线订阅】管理员订阅当期最后一天23:55档线；监控群默认收到
 【清空预约 王号】管理员清理预约
+【清空KPI】管理员或群主先查看本群修正条数，再发送确认命令
 【修正出刀 编号 完整刀/尾刀/补偿】修正刀型
-【启用肃正协议】危险操作：清空群会战数据
+【启用肃正协议 群 UUID】超管好友私聊预览，确认后清理指定群会战数据
 '''.strip()
 
 clanbattle_info = {}
 run_group = {}
+_current_monitor = ContextVar("current_clan_monitor", default=None)
+_workers = {}
+_import_lock = asyncio.Lock()
+_imported_registry = False
 semaphore = asyncio.Semaphore(40)
 
 sv = Service(
@@ -90,25 +119,33 @@ sv = Service(
     help_=help_text,  # 帮助说明
 )
 
-@sv.on_fullmatch('自动报刀帮助')
+@sv.on_fullmatch('自动报刀帮助', feature="clanbattle", stateless=True)
 async def query_help(bot, ev):
     await bot.send(ev, help_text)
 
 
-async def _load_push_settings():
+async def _load_push_settings(*, refresh=False):
     global _push_settings
+    path = os.path.join(clan_path, "push_settings.json")
+    if refresh and os.path.isfile(path):
+        saved = await load_config(path)
+        if not isinstance(saved, dict):
+            raise ValueError("无法读取会战推送设置。")
+        return saved
     if _push_settings is None:
-        saved = await load_config(os.path.join(clan_path, "push_settings.json"))
+        saved = await load_config(path)
         _push_settings = saved if isinstance(saved, dict) else {}
     return _push_settings
 
 
 async def _monitor_broadcast(bot, ev, group_id, msg):
-    if msg and (await _load_push_settings()).get(str(group_id), {}).get("broadcast", True):
+    from .service import push_settings
+    if msg and (await push_settings(group_id))["broadcast"]:
         await _loop_send(bot, ev, group_id, msg)
 
 
-@sv.on_fullmatch('开启播报', '关闭播报', '订阅档线', '取消档线订阅')
+@sv.on_fullmatch('开启播报', '关闭播报', '订阅档线', '取消档线订阅',
+                 feature="clanbattle", uuid_scope="qq", group_only=True)
 async def manage_broadcast(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在群内设置。")
@@ -128,7 +165,7 @@ async def manage_broadcast(bot, ev):
                         "订阅档线": "已订阅期末23:55档线。", "取消档线订阅": "已取消订阅；开启出刀监控的群仍会收到。"}[command])
 
 
-@sv.on_prefix('查档线', '档线', '分数线')
+@sv.on_prefix('查档线', '档线', '分数线', feature="clanbattle", uuid_scope="qq", group_only=True)
 async def query_rankline(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在群内查询档线。")
@@ -137,12 +174,12 @@ async def query_rankline(bot, ev):
         ranks = parse_ranks(ev.message.extract_plain_text().strip())
         period = await get_period(now=int(time.time()))
         data = await get_rank_lines(os.path.join(clan_path, "rankline_cache.json"), period,
-                                    ranks, clanbattle_info, ev.group_id)
+                                    ranks, clanbattle_info, await monitor_group(ev.group_id))
         image = await asyncio.to_thread(rankline_report, data, int(time.time()))
     except ValueError as error:
         await bot.send(ev, str(error))
         return
-    await bot.send(ev, image)
+    await _send_report(bot, ev, image)
 
 
 @sv.scheduled_job("cron", hour="23", minute="55-59", timezone=ZoneInfo("Asia/Shanghai"), max_instances=1, coalesce=True)
@@ -158,8 +195,9 @@ async def final_rankline_broadcast():
 
     blocked = (get_permission_manager().get_snapshot("priconne") or {}).get("blocked_groups", [])
     settings = await _load_push_settings()
-    targets = {int(gid): profile.get("self_id") for gid, profile in settings.items() if profile.get("rankline")}
-    targets.update({gid: info.get("self_id") for gid, info in run_group.items() if info.get("qq_id")})
+    targets = {int(gid) if gid.isdecimal() else gid: profile.get("self_id") for gid, profile in settings.items()
+               if profile.get("rankline")}
+    targets.update(await accounts.broadcast_targets(period.id))
     for group_id, self_id in targets.items():
         if group_id in blocked or not final_rankline_due(period, time.time()):
             continue
@@ -172,8 +210,12 @@ async def final_rankline_broadcast():
             image = await asyncio.to_thread(rankline_report, data, int(time.time()))
             if not final_rankline_due(period, time.time()):
                 continue
-            bot = get_bot(str(self_id)) if self_id is not None else get_bot()
-            await send_group(bot, group_id, f"第{period.id}期 · 23:55档线（非最终排名）\n" + image)
+            bot = await _push_bot(group_id, self_id)
+            msg = _report_message(image, intro=f"第{period.id}期 · 23:55档线（非最终排名）")
+            if str(group_id).isdecimal():
+                await send_group(bot, group_id, msg)
+            else:
+                await send_bound_group(await _monitor_address(group_id), msg, preferred=bot, feature="clanbattle")
             async with _push_lock:
                 latest = await _load_push_settings()
                 updated = {**latest, str(group_id): {**latest.get(str(group_id), {}), "rankline_sent": period.id}}
@@ -185,58 +227,21 @@ async def final_rankline_broadcast():
             logger.warning(f"期末档线发送失败，结束前重试，group={group_id}: {error}")
 
 
-@sv.on_fullmatch('出刀监控')
+@sv.on_fullmatch('出刀监控', feature="clanbattle", uuid_scope="both", group_only=True, member_target=True)
 async def add_monitor(bot, ev):
-    qq_id = ev.user_id
-
-    for m in ev.message:
-        if m.type == 'at' and m.data.get('qq') != 'all':
-            if not priv.check_priv(ev, priv.ADMIN):
-                await bot.send(ev, '权限不足')
-                return
-            qq_id = int(m.data['qq'])
-            break
-
-    group_id = ev.group_id
-    account_file = os.path.join(DATA_PATH, 'account', f'{qq_id}.json')
-    acccountinfo = await load_config(account_file)
-
-    if not acccountinfo:
-        await bot.send(ev, "你没有绑定账号")
-        return
-
-    account_info = acccountinfo[0]
-    account = account_info.get("account") or account_info.get("viewer_id")
-    account_mask = f"{account[:3]}******{account[-3:]}" if account else "未知账号"
-    await bot.send(ev, f"正在登录账号，请耐心等待，当前监控账号为{account_info.get('user_name') or account_mask}")
-    
     try:
-        captcha_context = CaptchaContext(bot=bot, user_id=qq_id, group_id=group_id)
-        client = await query(acccountinfo, captcha_context=captcha_context)
-        if not await check_client(client):
-            raise Exception("登录异常，请重试")
-        if should_update_stored_account(account_info, client.uid, client.access_key):
-            try:
-                acccountinfo[0] = build_stored_account(account_info, client.uid, client.access_key)
-                await write_config(account_file, acccountinfo)
-            except Exception as e:
-                logger.warning(f"priconne account credential migration failed: {e}")
-        # 初始化
-        if group_id not in clanbattle_info:
-            clanbattle_info[group_id] = ClanBattle(group_id)
-        clan_info: ClanBattle = clanbattle_info[group_id]
-        await clan_info.init(client, qq_id)
-    except Exception as e:
-        await bot.send(ev, str(e))
+        owner = await registration_target(bot._bot, ev._event, ev.user_id, admin_required=True)
+        if isinstance(bot._bot, QQBot) and store_ready():
+            await native_group(OfficialIdentity.from_event(bot._bot, ev._event))
+        period = await get_period()
+        if not period.active(time.time()):
+            raise ValueError("当前不在会战期内。")
+        await _import_registry(period.id)
+        started = await _start_worker(ev.group_id, period.id, bot._bot, owner=owner)
+    except ValueError as exc:
+        await bot.send(ev, str(exc))
         return
-
-    await _store_user_name(account_file, acccountinfo, clan_info.user_name)
-    _set_monitor_registered(group_id, ev.self_id, qq_id)
-    await _save_run_group()
-    loop_num = clan_info.loop_num
-    clan_info.loop_check = time.time()
-    await bot.send(ev, f"开始监控中, 可以发送【取消出刀监控】或者顶号退出\n当前监控账号：{clan_info.user_name or account_mask}\n#监控编号HN000{loop_num}")
-    await _monitor_loop(bot, ev, group_id, qq_id, account_file, ev.self_id, loop_num)
+    await bot.send(ev, "正在登录本期监控账号。" if started else "本群本期监控已在运行。")
 
 
 # 服务端 server_error.status 映射到 NetworkUI.eServerErrorAct 枚举。
@@ -280,26 +285,73 @@ def _tail_compensation_seconds(remaining_hp: float, full_dmg: float) -> int | No
     """
     if not full_dmg or remaining_hp <= full_dmg or remaining_hp > 2 * full_dmg:
         return None
-    e = 110 - 90 * (remaining_hp - full_dmg) / full_dmg
-    return max(0, min(90, math.ceil(e)))
+    return refund_seconds(remaining_hp - full_dmg, full_dmg)
+
+
+async def _monitor_address(group_id):
+    if str(group_id).isdecimal():
+        return group_id
+    async with identity.get_session() as db:
+        return await group_address(db, group_id)
+
+
+async def _push_bot(group_id, original_id):
+    if not str(group_id).isdecimal():
+        destination = await group_destination(await _monitor_address(group_id), preferred=original_id, feature="clanbattle")
+        return destination.bot
+    route = await group_by_number(group_id) if store_ready() else None
+    if route:
+        destination = await group_destination(route, preferred=original_id, feature="clanbattle")
+        return destination.bot
+    check_push_protocol("clanbattle", "onebot.v11")
+    return get_bot(str(original_id)) if original_id is not None else get_bot()
 
 
 async def _loop_send(bot, ev, group_id, msg):
-    """监控循环内发送消息；ev 为空（bot 重启恢复）时直接发群消息。"""
-    if ev is not None:
-        await safe_send(bot, ev, msg)
-    else:
-        try:
-            await bot.send_group_msg(group_id=group_id, message=msg)
-        except Exception as e:
-            logger.warning(f"priconne monitor send failed, group={group_id}: {e}")
-
-
-async def _save_run_group():
-    temp_path = f"{run_path}.tmp"
+    if not msg:
+        return
     try:
-        await write_config(temp_path, run_group)
-        os.replace(temp_path, run_path)
+        current = _current_monitor.get()
+        if current or not str(group_id).isdecimal():
+            addr = await _monitor_address(current.room if current else group_id)
+            await send_bound_group(addr, msg, preferred=bot._bot if isinstance(bot, LegacyBot) else bot, feature="clanbattle")
+        elif store_ready() and await group_by_number(group_id):
+            await send_bound_group(group_id, msg, preferred=bot._bot if isinstance(bot, LegacyBot) else bot, feature="clanbattle")
+        elif ev is not None:
+            await safe_send(bot, ev, msg)
+        else:
+            await bot.send_group_msg(group_id=group_id, message=msg)
+    except Exception as exc:
+        logger.warning(f"priconne monitor send failed, group={group_id}: {exc}")
+
+
+def _write_monitor_export(path, records):
+    output = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, suffix=".tmp", encoding="utf-8", delete=False)
+    try:
+        with output:
+            json.dump(records, output, ensure_ascii=False)
+        os.replace(output.name, path)
+    finally:
+        Path(output.name).unlink(missing_ok=True)
+
+
+async def _export_monitor_snapshots() -> int:
+    path = Path(run_path).with_name("rungroup-uuid.json")
+    records = await accounts.export_monitors()
+    await asyncio.to_thread(_write_monitor_export, path, records)
+    return len(records)
+
+
+async def _save_run_group(*, stopped_reason="监控已结束。"):
+    lease = _current_monitor.get()
+    if lease:
+        runtime_key = await monitor_group(lease.room)
+        info = run_group.get(runtime_key, {})
+        if not info.get("qq_id"):
+            return await accounts.mark(lease, stopped_reason, stop=True)
+        return await accounts.checkpoint(lease, info.get("snapshot", {}), summary=info.get("summary"))
+    try:
+        await _export_monitor_snapshots()
         return True
     except Exception as e:
         logger.warning(f"priconne save run_group failed: {e}")
@@ -426,6 +478,8 @@ async def _is_superuser(bot, ev):
     """在 legacy 兼容层中复用 NoneBot 原生 SUPERUSER 权限规则。"""
     raw_bot = getattr(bot, "_bot", bot)
     raw_event = getattr(ev, "_event", ev)
+    if isinstance(raw_bot, QQBot):
+        return official_superuser(raw_bot, raw_event)
     return await SUPERUSER(raw_bot, raw_event)
 
 
@@ -452,44 +506,35 @@ async def _resume_monitor_if_current(
         return False
     clan_info.loop_check = time.time()
     _set_monitor_registered(group_id, self_id, qq_id)
-    await _save_run_group()
     return True
 
 
-async def _store_user_name(account_file, acccountinfo, user_name):
-    """登录成功后把游戏内昵称写回账号配置，下次预登录提示可直接显示昵称。"""
-    if not user_name:
-        return
+async def _reconnect_once(group_id, lease, bot):
+    clan_info = clanbattle_info[group_id]
     try:
-        acccountinfo[0] = {**acccountinfo[0], "user_name": user_name}
-        await write_config(account_file, acccountinfo)
-    except Exception as e:
-        logger.warning(f"priconne store user_name failed: {e}")
-
-
-async def _reconnect_once(group_id, qq_id, account_file):
-    """用绑定账号重新登录并替换监控 client；成功返回 True。"""
-    clan_info = clanbattle_info.get(group_id)
-    if clan_info is None:
-        return False
-    try:
-        acccountinfo = await load_config(account_file)
-        if not acccountinfo:
+        data = await accounts.login_data(lease.ref)
+        client = await query([data], is_force=True, captcha_context=_monitor_login_context(lease, bot))
+        if not await accounts.renew(lease):
             return False
-        captcha_context = CaptchaContext(user_id=qq_id, group_id=group_id)
-        client = await query(acccountinfo, is_force=True, captcha_context=captcha_context)
         if not await check_client(client):
             return False
         await clan_info.rebind_client(client)
+        await accounts.refresh(lease.ref, client.uid, client.access_key, clan_info.user_name, lease=lease)
         return True
     except Exception as e:
         logger.warning(f"priconne reconnect failed, group={group_id}: {e}")
         return False
 
 
-async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_num):
+@sv.scheduled_job("interval", seconds=15, max_instances=1, coalesce=True)
+async def deliver_battle_reminders():
+    await reminders.deliver_pending()
+
+
+async def _monitor_loop(bot, ev, group_id, qq_id, self_id, loop_num):
     """出刀监控主循环；掉线后按错误类型自动重连（顶号不重试，其他错误退避重连）。"""
     clan_info = clanbattle_info[group_id]
+    lease = _current_monitor.get()
     while True:
         async with semaphore:
             try:
@@ -498,19 +543,31 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                     raise CancleError
 
                 clan_info.loop_check = time.time()
-                # 初始化
+                observed_us = time.time_ns() // 1000
                 clan_battle_top = await clan_info.get_clanbattle_top()
+                if loop_num != clan_info.loop_num:
+                    raise CancleError
+                if lease:
+                    if not await accounts.renew(lease):
+                        return
+                    if clan_battle_top["clan_battle_id"] != lease.period or not clan_info.event.active(time.time()):
+                        await accounts.mark(lease, "本期会战已结束。", stop=True)
+                        return
                 state_updated_at = int(time.time())
                 changed_event = clan_info.event is None or clan_info.event.id != clan_battle_top["clan_battle_id"]
                 await clan_info.bind_period(clan_battle_top["clan_battle_id"])
+                if loop_num != clan_info.loop_num:
+                    raise CancleError
                 if changed_event:
                     await clan_info.save_member(os.path.join(clan_path, str(group_id), "clanbattle.json"))
                     _set_monitor_registered(group_id, self_id, qq_id)
-                    await _save_run_group()
                 if not clan_info.event.active(state_updated_at):
                     clan_info.loop_check = False
                     await asyncio.sleep(30)
                     continue
+                queued_room = await reminders.observe(group_id, clan_info.event, clan_battle_top, observed_us)
+                if queued_room is not None:
+                    await reminders.deliver_pending(group=queued_room, preferred=self_id)
                 clan_info.lap_num = clan_battle_top["lap_num"]
                 previous_rank = run_group.get(group_id, {}).get("snapshot", {})
                 if not clan_info.rank and previous_rank.get("clan_battle_id") == clan_info.event.id:
@@ -527,10 +584,6 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                 for i, boss in enumerate(clan_info.boss):
                     current_boss = clan_battle_top["boss_info"][i]
                     current_hp, order, max_hp, lap_num = current_boss["current_hp"], current_boss["order_num"], current_boss["max_hp"], current_boss["lap_num"]
-                    # 通知预约
-                    if current_hp and (subscribe_text := await clan_info.subscribe.notify_subscribe(int(order), int(lap_num), clan_info.lap_num)):
-                        clan_info.notice_subscribe.append(subscribe_text)
-
                     # 查看当前出刀人数
                     if fighter_num := await clan_info.refresh_fighter_num(lap_num, order):
                         clan_info.notice_fighter.append(f"{i+1}王当前有{fighter_num}人出刀")
@@ -558,10 +611,8 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                         change = True
                         boss.refresh(current_hp, lap_num, order, max_hp)
 
-                await _loop_send(bot, ev, group_id, "\n".join(clan_info.notice_subscribe))
                 await _monitor_broadcast(bot, ev, group_id, "\n".join(clan_info.notice_fighter))
                 await _monitor_broadcast(bot, ev, group_id, "\n".join(clan_info.notice_coop))
-                clan_info.notice_subscribe.clear()
                 clan_info.notice_fighter.clear()
                 clan_info.notice_coop.clear()
 
@@ -575,33 +626,17 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                         if history["create_time"] > clan_info.latest_time:
                             key = (str(history.get("viewer_id")), history["lap_num"], str(history["order_num"]), history["create_time"])
                             clan_info.notice_dao.append(battle_notice(history, clan_info.settlements.get(key)))
-                            # 通知挂树，清空申请出刀
                             if history["kill"]:
                                 boss_order = int(history["order_num"])
                                 boss = clan_info.boss[boss_order - 1]
                                 boss.last_kill_name = history["name"]
                                 boss.last_kill_time = history["create_time"]
                                 notice_progress.append(clan_info.general_boss())
-                                try:
-                                    if offtree_text := await clan_info.tree.notify_tree(boss_order):
-                                        clan_info.notice_tree.append(offtree_text)
-                                except Exception as e:
-                                    logger.opt(exception=e).warning(
-                                        f"通知下树失败，group_id={group_id}, boss={boss_order}"
-                                    )
-                                try:
-                                    await clan_info.apply.clear_apply(boss_order)
-                                except Exception as e:
-                                    logger.opt(exception=e).warning(
-                                        f"清空申请出刀失败，group_id={group_id}, boss={boss_order}"
-                                    )
 
                     clan_info.refresh_latest_time(clan_battle_top)
                     await _monitor_broadcast(bot, ev, group_id, "\n".join(clan_info.notice_dao[::-1]))
                     clan_info.notice_dao.clear()
                     await _monitor_broadcast(bot, ev, group_id, "\n".join(notice_progress))
-                    await _monitor_broadcast(bot, ev, group_id, "\n".join(clan_info.notice_tree))
-                    clan_info.notice_tree.clear()
 
                 bosses = boss_snapshot(clan_info, time.time())
                 clan_info.error_count = 0
@@ -629,7 +664,8 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                         "battle_end": clan_info.event.end - 1,
                         "records_synced_at": records_synced_at,
                         "record_sync_ok": record_sync_ok is True,
-                        "monitor_qq_id": qq_id,
+                        **({"monitor_owner_uuid": lease.owner, "monitor_name": clan_info.user_name}
+                           if lease else {"monitor_qq_id": qq_id}),
                     },
                 ):
                     await _save_run_group()
@@ -641,7 +677,8 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                     return
                 # 临时异常期间保留运行字段，使进程或容器重启后仍可自动恢复。
                 _set_monitor_registered(group_id, self_id, qq_id)
-                await _save_run_group()
+                if lease and not await accounts.mark(lease, "采集暂时中断，等待恢复。"):
+                    return
 
                 # 探测旧会话，区分顶号/终止态、本地网络波动与普通错误
                 reachable, status, message = await clan_info.probe_session()
@@ -655,7 +692,10 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                 reason = _terminal_status_reason(original_status, str(e))
                 if reason or (not reachable and (reason := _terminal_status_reason(status, message))):
                     _set_monitor_stopped(group_id)
-                    await _save_run_group()
+                    if lease:
+                        await _save_run_group(stopped_reason=reason)
+                    else:
+                        await _save_run_group()
                     await _loop_send(bot, ev, group_id, reason)
                     return
 
@@ -679,8 +719,12 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                 if clan_info.error_count >= MAX_RETRY:
                     clan_info.error_count = 0
                     _set_monitor_stopped(group_id)
-                    await _save_run_group()
-                    await _loop_send(bot, ev, group_id, "超过最大重试次数，监控已退出")
+                    reason = "超过最大重试次数，监控已退出"
+                    if lease:
+                        await _save_run_group(stopped_reason=reason)
+                    else:
+                        await _save_run_group()
+                    await _loop_send(bot, ev, group_id, reason)
                     return
 
                 clan_info.error_count += 1
@@ -690,7 +734,7 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
                     if await _stop_if_loop_invalid(bot, ev, group_id, clan_info, loop_num):
                         return
                 else:
-                    if await _reconnect_once(group_id, qq_id, account_file):
+                    if await _reconnect_once(group_id, lease, bot):
                         if await _stop_if_loop_invalid(bot, ev, group_id, clan_info, loop_num):
                             return
                         clan_info.error_count = 0
@@ -713,20 +757,77 @@ async def _monitor_loop(bot, ev, group_id, qq_id, account_file, self_id, loop_nu
         await asyncio.sleep(1)
 
 
-@sv.on_fullmatch('取消出刀监控')
+@sv.on_fullmatch('取消出刀监控', feature="clanbattle", uuid_scope="both", group_only=True)
 async def delete_monitor(bot, ev):
-    group_id = ev.group_id
-    qq_id = ev.user_id
-    if group_id in clanbattle_info:
-        clan_info: ClanBattle = clanbattle_info[group_id]
-        if qq_id == clan_info.qq_id or priv.check_priv(ev, priv.ADMIN):
-            _invalidate_monitor_loop(group_id)
-            _set_monitor_stopped(group_id)
-            await _save_run_group()
-        else:
-            await bot.send(ev, "你不是监控人或者管理")
-    else:
-        await bot.send(ev, "本群未曾开过出刀监控")
+    try:
+        await accounts.cancel(ev.group_id, ev.user_id, admin=priv.check_priv(ev, priv.ADMIN))
+    except ValueError as exc:
+        await bot.send(ev, str(exc))
+        return
+    runtime_key = await monitor_group(ev.group_id)
+    _invalidate_monitor_loop(runtime_key)
+    _set_monitor_stopped(runtime_key)
+    if task := _workers.get(ev.group_id):
+        if not task.cancelling():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    await bot.send(ev, "本群出刀监控已取消。")
+
+
+def _report_message(rendered, *, intro="", details=""):
+    # Recognize only complete image lines from our renderers. Keep player notes literal.
+    message = Message()
+    if intro:
+        message.append(MessageSegment.text(intro + "\n"))
+    parts = re.split(r"(?m)^\[CQ:image,file=base64://([A-Za-z0-9+/=]+)\]$", rendered)
+    for index, part in enumerate(parts):
+        if index % 2:
+            message.append(MessageSegment.image("base64://" + part))
+        elif part.strip():
+            message.append(MessageSegment.text(part.strip()))
+    if details:
+        message.append(MessageSegment.text("\n" + details))
+    return message
+
+
+async def _send_report(bot, ev, rendered, *, intro="", details=""):
+    if getattr(ev, "platform", None) == "qq":
+        message = _report_message(rendered, intro=intro, details=details)
+        if message:
+            await bot.send(ev, message)
+        return
+    if intro:
+        await bot.send(ev, MessageSegment.text(intro))
+    if rendered:
+        await bot.send(ev, rendered)
+    if details:
+        await bot.send(ev, MessageSegment.text(details))
+
+
+async def _status_records(group_id, period, now):
+    try:
+        with timed_stage("records"):
+            return await RecordDao(group_id, period).get_report_records(period.start, min(period.end, now + 1))
+    except Exception as error:
+        logger.opt(exception=error).warning(f"状态图伤害样本读取失败，group={group_id}")
+        return []
+
+
+async def _status_member_names(bot, ev, users, config, fallbacks):
+    if ev.platform != "qq":
+        links = await report_member_links(ev.group_id)
+        return await _chat_member_names(bot, ev, users, config, links, fallbacks=fallbacks)
+
+    from src.plugins.platform_adapter.identity import official_group_member_names
+
+    names = await official_group_member_names(bot._bot, ev._event, users, fallbacks=dict.fromkeys(users))
+    missing = [user for user, name in names.items() if not name]
+    if missing:
+        links = await report_member_links(ev.group_id)
+        roster = member_roster(config)
+        for user in missing:
+            names[user] = roster.get(str(links.get(str(user)))) or fallbacks.get(user) or "群成员"
+    return names
 
 
 async def _send_battle_status(bot, ev, details=False):
@@ -737,81 +838,127 @@ async def _send_battle_status(bot, ev, details=False):
     if period is None:
         return
     now = int(time.time())
-    snapshot, online = await _report_context(ev.group_id, now, period)
+    with timed_stage("monitor"):
+        monitor_id = await monitor_group(ev.group_id)
+        snapshot, online = await monitor_context(monitor_id, now, period)
     bosses = snapshot_bosses(snapshot)
-    queues, names, records = {}, {}, []
-    clan = clanbattle_info.get(ev.group_id)
-    if online and bosses and getattr(getattr(clan, "event", None), "id", None) == period.id:
-        config = await load_config(os.path.join(clan_path, str(ev.group_id), "clanbattle.json")) or {}
-        if config.get("clan_battle_id") == period.id:
-            queues, names = await _report_queues(bot, ev.group_id, bosses, member_names=details)
-            try:
-                records = await RecordDao(ev.group_id).get_report_records(period.start, min(period.end, now + 1))
-            except Exception as error:
-                logger.opt(exception=error).warning(f"状态图伤害样本读取失败，group={ev.group_id}")
+    names, config = {}, {}
+    clan = clanbattle_info.get(monitor_id)
+    if online and bosses and snapshot.get("clan_battle_id", getattr(getattr(clan, "event", None), "id", None)) == period.id:
+        with timed_stage("roster"):
+            config = await load_config(os.path.join(clan_path, str(ev.group_id), "clanbattle.json")) or {}
     qq = getattr(clan, "qq_id", None) if getattr(getattr(clan, "event", None), "id", None) == period.id else None
     qq = qq or snapshot.get("monitor_qq_id")
-    monitor_name = None
-    if type(qq) is int and qq > 0:
-        try:
-            member = await bot.get_group_member_info(group_id=ev.group_id, user_id=qq)
-            name = member.get("card") or member.get("nickname")
-            monitor_name = f"{name} (QQ {qq})" if name else f"QQ {qq}"
-        except Exception:
-            monitor_name = f"QQ {qq}"
-    now = int(time.time())
-    snapshot, online = await _report_context(ev.group_id, now, period)
-    if not online or clan is not clanbattle_info.get(ev.group_id):
+    owner = snapshot.get("monitor_owner_uuid")
+    legacy_monitor = type(qq) is int and qq > 0 and isinstance(monitor_id, int)
+    monitor_name = snapshot.get("monitor_name") if owner else None
+    record_task = queue_task = None
+    async with asyncio.TaskGroup() as tasks:
+        if config.get("clan_battle_id") == period.id:
+            record_task = tasks.create_task(_status_records(ev.group_id, period, now))
+            queue_task = tasks.create_task(_period_queues(ev.group_id, bosses, period, now))
+        users = _queue_users(await queue_task) if details and queue_task is not None else set()
+        with timed_stage("members"):
+            if owner and getattr(ev, "platform", None) and not legacy_monitor:
+                users.add(owner)
+            if users:
+                names = await _status_member_names(bot, ev, users, config, {owner: monitor_name})
+                monitor_name = names.get(owner) or monitor_name
+            if legacy_monitor:
+                try:
+                    member = await bot.get_group_member_info(group_id=monitor_id, user_id=qq)
+                    name = member.get("card") or member.get("nickname")
+                    monitor_name = f"{name} (QQ {qq})" if name else f"QQ {qq}"
+                except Exception:
+                    monitor_name = f"QQ {qq}"
+    queues = queue_task.result() if queue_task is not None else {}
+    records = record_task.result() if record_task is not None else []
+    with timed_stage("monitor"):
+        now, snapshot, online, bound = await recheck_scene(ev.group_id, monitor_id, clan, period)
+    if not online or not bound:
         queues, names = {}, {}
-    if clan is not clanbattle_info.get(ev.group_id):
+    if (not snapshot or clan is not clanbattle_info.get(monitor_id) or snapshot.get("monitor_qq_id", qq) != qq
+            or snapshot.get("monitor_owner_uuid") != owner):
         monitor_name = None
-    image = await asyncio.to_thread(status_report, snapshot, online, now, period, ev.group_id,
-                                    queues, names, details, records, monitor_name)
-    await bot.send(ev, image)
+    image = await timed_to_thread("render", status_report, snapshot, online, now, period, ev.group_id,
+                                  queues, names, details, records, monitor_name, config if bound else None)
+    await _send_report(bot, ev, image)
 
 
-@sv.on_fullmatch('状态')
+@sv.on_fullmatch('状态', feature="clanbattle", uuid_scope="both", group_only=True, report_timing="状态")
 async def daostate(bot, ev):
     await _send_battle_status(bot, ev)
 
 
-@sv.on_fullmatch('boss状态')
+@sv.on_fullmatch('boss状态', feature="clanbattle", uuid_scope="both", group_only=True, report_timing="boss状态")
 async def bosstate(bot, ev):
     await _send_battle_status(bot, ev, details=True)
 
 
-@sv.on_rex(r'^预约\s?(\d)(\s\d+)?(\s\S*)?$')
+@sv.on_fullmatch('开启本期登记', feature="clanbattle", uuid_scope="both", group_only=True)
+async def open_registrations(bot, ev):
+    if not priv.check_priv(ev, priv.ADMIN):
+        await bot.send(ev, "开启本期登记需要群主或群管理员权限。")
+        return
+    try:
+        period = await get_period(include_upcoming=True)
+        _, changed = await bind_registration_period(ev.group_id, period, manual=True)
+    except ValueError as exc:
+        await bot.send(ev, str(exc))
+        return
+    if isinstance(bot._bot, QQBot) and store_ready():
+        await native_group(OfficialIdentity.from_event(bot._bot, ev._event))
+    state = "已开启" if changed else "已经开启"
+    await bot.send(ev, f"本群第{period.id}期会战登记{state}，可预约、挂树和留言申请。伤害申报需要最新监控状态。")
+
+
+@sv.on_rex(r'^预约\s?(\d)(\s\d+)?(\s\S*)?$', feature="clanbattle", uuid_scope="both", group_only=True)
 async def subscirbe(bot, ev):
-    if await _registration_period(bot, ev) is None:
+    period = await _registration_period(bot, ev)
+    if period is None:
         return
     group_id = ev.group_id
     uid = ev.user_id
     match = ev['match']
     boss = int(match.group(1))
-    lap = int(match.group(2)[1:]) if match.group(2) else 0
 
     if boss > 5 or boss < 1:
         await bot.send(ev, "不约，滚")
         return
 
+    if lap_arg := match.group(2):
+        lap = int(lap_arg)
+    else:
+        snapshot, online = await _report_context(group_id, int(time.time()), period)
+        bosses = snapshot_bosses(snapshot) if online else None
+        if not bosses or bosses[boss - 1]["lap_num"] < 1:
+            await bot.send(ev, f"暂无本期有效进度，请指定周目，例如【预约 {boss} 42】。", at_sender=True)
+            return
+        lap = bosses[boss - 1]["lap_num"] + 1
+
     subDao = SubscribeDao(group_id)
     if text := match.group(3):
         text = text[1:]
 
-    if await subDao.add_subscribe(uid, boss, lap, text if text else " "):
-        await bot.send(ev, '预约成功', at_sender=True)
+    try:
+        saved = await subDao.add_subscribe(uid, boss, lap, text or " ", period=period)
+    except RegistrationConflict as exc:
+        await bot.send(ev, str(exc), at_sender=True)
+        return
+    if saved:
+        target = f"{lap}周目{boss}王" if lap else f"{boss}王（不限周目）"
+        await bot.send(ev, f"预约成功，目标 {target}。", at_sender=True)
     else:
         await bot.send(ev, '预约失败', at_sender=True)
 
 
-@sv.on_fullmatch('预约表', only_to_me=False)
+@sv.on_fullmatch('预约表', only_to_me=False, feature="clanbattle", uuid_scope="both", group_only=True)
 async def formsubscribe(bot, ev):
     await _send_registration_list(bot, ev, "subscribe")
 
 
-@sv.on_rex(r'^取消预约\s?(\d)$')
+@sv.on_rex(r'^取消预约\s?(\d)$', feature="clanbattle", uuid_scope="both", group_only=True, member_target=True)
 async def cancelsubscirbe(bot, ev):
-    uid = ev.user_id
     group_id = ev.group_id
     match = ev['match']
     boss = int(match.group(1))
@@ -820,20 +967,18 @@ async def cancelsubscirbe(bot, ev):
         await bot.send(ev, "爬爬")
         return
 
-    for m in ev['message']:
-        if m.type == 'at' and m.data['qq'] != 'all':
-            if not priv.check_priv(ev, priv.ADMIN):
-                await bot.send(ev, '权限不足')
-                return
-            else:
-                uid = int(m.data['qq'])
+    try:
+        uid = await registration_target(bot._bot, ev._event, ev.user_id, admin_required=True)
+    except IdentityConflict as exc:
+        await bot.send(ev, str(exc))
+        return
     subDao = SubscribeDao(group_id)
-    await subDao.delete_subscriber(int(uid), boss)
+    await subDao.delete_subscriber(uid, boss)
 
     await bot.send(ev, '取消成功', at_sender=True)
 
 
-@sv.on_rex(r'^清空预约\s?(\d)$')
+@sv.on_rex(r'^清空预约\s?(\d)$', feature="clanbattle", uuid_scope="both", group_only=True)
 async def cleansubscirbe(bot, ev):
     group_id = ev.group_id
     if not priv.check_priv(ev, priv.ADMIN):
@@ -849,7 +994,7 @@ async def cleansubscirbe(bot, ev):
         await bot.send(ev, '清除成功', at_sender=True)
 
 
-@sv.on_fullmatch(('sl', 'SL', "Sl"))
+@sv.on_fullmatch(('sl', 'SL', "Sl"), feature="clanbattle", uuid_scope="both", group_only=True)
 async def addsl(bot, ev):
     group_id = ev.group_id
     sl_dao = SLDao(group_id)
@@ -862,7 +1007,7 @@ async def addsl(bot, ev):
         await bot.send(ev, '数据库错误 请查看log')
 
 
-@sv.on_fullmatch(('sl?', 'SL?', 'sl？', 'SL？'))
+@sv.on_fullmatch(('sl?', 'SL?', 'sl？', 'SL？'), feature="clanbattle", uuid_scope="both", group_only=True)
 async def issl(bot, ev):
     group_id = ev.group_id
     sl_dao = SLDao(group_id)
@@ -875,27 +1020,40 @@ async def issl(bot, ev):
         await bot.send(ev, '数据库错误 请查看log')
 
 
-@sv.on_rex(r"^(上|挂)树\s?(\d)\s?(.+)?$")
+@sv.on_rex(r"^(上|挂)树\s?(\d)\s?(.+)?$", feature="clanbattle", uuid_scope="both", group_only=True)
 async def climbtree(bot, ev):
-    if await _registration_period(bot, ev) is None:
+    period = await _registration_period(bot, ev)
+    if period is None:
         return
     group_id = ev.group_id
     uid = ev.user_id
     match = ev['match']
-    boss = match.group(2)
+    boss = int(match.group(2))
+    if not 1 <= boss <= 5:
+        await bot.send(ev, "BOSS编号须为1–5。")
+        return
     text = match.group(3)
 
     treeDao = TreeDao(group_id)
 
-    if await treeDao.add_tree(uid, boss, text if text else " "):
+    try:
+        saved = await treeDao.add_tree(uid, boss, text or " ", period=period)
+    except RegistrationConflict as exc:
+        await bot.send(ev, str(exc), at_sender=True)
+        return
+    if saved:
         await bot.send(ev, '上树成功', at_sender=True)
     else:
         await bot.send(ev, '上树失败', at_sender=True)
 
 
-@sv.on_fullmatch('下树')
+@sv.on_fullmatch('下树', feature="clanbattle", uuid_scope="both", group_only=True, member_target=True)
 async def offtree(bot, ev):
-    uid = ev.user_id
+    try:
+        uid = await registration_target(bot._bot, ev._event, ev.user_id, admin_required=True)
+    except IdentityConflict as exc:
+        await bot.send(ev, str(exc))
+        return
     group_id = ev.group_id
 
     treeDao = TreeDao(group_id)
@@ -904,7 +1062,7 @@ async def offtree(bot, ev):
     await bot.send(ev, '下树成功', at_sender=True)
 
 
-@sv.on_fullmatch('查树')
+@sv.on_fullmatch('查树', feature="clanbattle", uuid_scope="both", group_only=True)
 async def tree_list(bot, ev):
     await _send_registration_list(bot, ev, "tree")
 
@@ -926,12 +1084,9 @@ async def _send_registration_list(bot, ev, kind):
         for order in range(1, 6):
             rows = await (dao.get_subscriber(order) if kind == "subscribe" else dao.get_tree(order))
             entries[order] = [row for row in rows if kind == "subscribe" or period.start <= row[1] <= now]
-        for uid in {row[0] for rows in entries.values() for row in rows}:
-            try:
-                member = await bot.get_group_member_info(group_id=group_id, user_id=uid)
-                names[uid] = member.get("card") or member.get("nickname") or f"QQ {uid}"
-            except Exception:
-                names[uid] = f"QQ {uid}"
+        users = {row[0] for rows in entries.values() for row in rows}
+        links = await report_member_links(group_id)
+        names = await _chat_member_names(bot, ev, users, config, links)
         # 名称查询期间可能换期，展示前重新核验绑定与活动边界。
         now = int(time.time())
         config = await load_config(path) or {}
@@ -941,17 +1096,15 @@ async def _send_registration_list(bot, ev, kind):
     snapshot, online = await _report_context(group_id, now, period)
     image = await asyncio.to_thread(registration_report, kind, entries, names, now, period,
                                     group_id, snapshot, online, bound)
-    await bot.send(ev, image)
+    await _send_report(bot, ev, image)
 
 
-@sv.on_rex(r'^(?:申请出刀|进|打)\s*(\d)\s*(.*)$')
+@sv.on_rex(r'^(?:申请出刀|进|打)\s*(\d)\s*(.*)$', feature="clanbattle", uuid_scope="both", group_only=True, member_target=True)
 async def apply(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中申请出刀。")
         return
     group_id = ev.group_id
-    at = re.search(r'\[CQ:at,qq=(\d*)]', str(ev.message))
-    uid = int(at.group(1)) if at else ev.user_id
     match = ev['match']
 
     applyDao = ApplyDao(group_id)
@@ -965,18 +1118,20 @@ async def apply(bot, ev):
     except ValueError as error:
         await bot.send(ev, str(error))
         return
+    period = await _registration_period(bot, ev)
+    if period is None:
+        return
+    try:
+        uid = await registration_target(bot._bot, ev._event, ev.user_id, admin_required=bool(declared))
+    except IdentityConflict as exc:
+        await bot.send(ev, str(exc))
+        return
     if declared:
-        if uid != ev.user_id and not priv.check_priv(ev, priv.ADMIN):
-            await bot.send(ev, "代他人申报伤害需要管理员权限。")
-            return
         now = int(time.time())
-        period = await _event_period(bot, ev)
-        if period is None:
-            return
         snapshot, online = await _report_context(group_id, now, period)
         bosses = snapshot_bosses(snapshot)
         event = snapshot.get("clan_battle_id")
-        if not online or bosses is None or type(event) is not int or event <= 0:
+        if not online or bosses is None or event != period.id:
             await bot.send(ev, "伤害申报需要最新会战状态，请开启出刀监控并等待刷新。普通留言申请仍可使用。")
             return
         target = bosses[boss - 1]
@@ -986,10 +1141,12 @@ async def apply(bot, ev):
         declared.update(event=event, lap=target["lap_num"], hp=target["current_hp"])
         text = encode_declaration(declared)
 
-    period = await _registration_period(bot, ev)
-    if period is None:
+    try:
+        saved = await applyDao.add_apply(uid, boss, text or " ", period=period)
+    except RegistrationConflict as exc:
+        await bot.send(ev, str(exc), at_sender=True)
         return
-    if await applyDao.add_apply(uid, boss, text if text else " "):
+    if saved:
         response = "申请成功"
         if declared:
             response += f"｜{boss}王 {declaration_text(text)}\n血量变化或超过30分钟后请重新申请；多王申报需取消后确定目标。"
@@ -998,25 +1155,25 @@ async def apply(bot, ev):
         await bot.send(ev, "申请失败", at_sender=True)
 
 
-@sv.on_rex(r"^(?:取消申请|不进了|不打了)$")
+@sv.on_rex(r"^(?:取消申请|不进了|不打了)$", feature="clanbattle", uuid_scope="both", group_only=True, member_target=True)
 async def checktree(bot, ev):
     group_id = ev.group_id
-    uid = ev.user_id
-    if at := re.search(r'\[CQ:at,qq=(\d*)]', str(ev.message)):
-        if not priv.check_priv(ev, priv.ADMIN):
-            await bot.send(ev, '权限不足')
-            return
-        uid = at.group(1)
+    try:
+        uid = await registration_target(bot._bot, ev._event, ev.user_id, admin_required=True)
+    except IdentityConflict as exc:
+        await bot.send(ev, str(exc))
+        return
 
     applyDao = ApplyDao(group_id)
-    await applyDao.delete_apply(int(uid))
+    await applyDao.delete_apply(uid)
 
     await bot.send(ev, '取消成功', at_sender=True)
 
 
 async def _event_period(bot, ev):
     try:
-        return await get_period()
+        with timed_stage("period"):
+            return await get_period()
     except ValueError as error:
         await bot.send(ev, str(error))
         return None
@@ -1031,7 +1188,7 @@ async def _registration_period(bot, ev):
         return None
     config = await load_config(os.path.join(clan_path, str(ev.group_id), "clanbattle.json"))
     if not config or config.get("clan_battle_id") != period.id:
-        await bot.send(ev, "登记尚未绑定本期会战，请开启出刀监控刷新；上一期登记不参与调度。")
+        await bot.send(ev, "登记尚未绑定本期会战，请群主或管理员发送【开启本期登记】，也可开启出刀监控刷新。")
         return None
     return period
 
@@ -1041,28 +1198,52 @@ async def _report_context(group_id, now, period=None):
     return await report_context(group_id, now, period)
 
 
-async def _report_queues(bot, group_id, bosses, subscribers=False, member_names=True):
-    queues = await _read_report_queues(group_id, [boss["order"] for boss in bosses], subscribers=subscribers)
-    names = await _report_member_names(bot, group_id, queues) if member_names else {}
-    return queues, names
+async def _period_queues(group_id, bosses, period, now, *, subscribers=False):
+    with timed_stage("queues"):
+        queues = await _read_report_queues(group_id, [boss["order"] for boss in bosses], subscribers=subscribers)
+    return {order: {kind: [row for row in rows if kind == "subscribe" or period.start <= row[1] <= now]
+                    for kind, rows in queue.items()} for order, queue in queues.items()}
 
 
-async def _report_member_names(bot, group_id, queues):
-    uids = {entry[0] for queue in queues.values() for entries in queue.values() for entry in entries}
-    names = {}
-    for uid in uids:
-        try:
-            member = await bot.get_group_member_info(group_id=group_id, user_id=uid)
-            names[uid] = member.get("card") or member.get("nickname") or f"QQ {uid}"
-        except Exception:
-            names[uid] = f"QQ {uid}"
-    return names
+def _queue_users(queues):
+    return {entry[0] for queue in queues.values() for entries in queue.values() for entry in entries}
 
 
-@sv.on_prefix('登记会战成员', '取消会战成员登记')
+async def _chat_member_names(bot, ev, users, config, links, *, fallbacks=None):
+    from .service import member_display_names, user_numbers
+    if ev.platform == "qq":
+        return await member_display_names(bot, None, users, links, config, {}, event=ev._event, fallbacks=fallbacks)
+    numbers = await user_numbers(users)
+    names = await member_display_names(bot, ev._event.group_id, users, links, config, numbers, fallbacks=fallbacks)
+    return {user: f"{name} (QQ {numbers[user]})" if user in numbers and isinstance(user, str) else name
+            for user, name in names.items()}
+
+
+@sv.on_prefix('登记会战成员', '取消会战成员登记', feature="clanbattle", uuid_scope="qq")
 async def member_registration(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中登记成员身份。")
+        return
+    if ev.subjects is not None:
+        from src.platform_identity import IdentityConflict
+        from src.plugins.platform_adapter.identity import official_member_mentions
+        from . import ownership, sql
+        argument = ev.message.extract_plain_text().strip()
+        cancel = ev.prefix == "取消会战成员登记"
+        if (cancel and argument) or (not cancel and not re.fullmatch(r"[1-9][0-9]*", argument)):
+            await bot.send(ev, "格式：【登记会战成员 游戏ID】或【取消会战成员登记】。")
+            return
+        try:
+            others = await official_member_mentions(bot._bot, ev._event, admin_required=True)
+            target = others[0] if others else ev.user_id
+            if target != ev.user_id and not priv.check_priv(ev, priv.ADMIN):
+                raise IdentityConflict("代他人操作会战成员登记需要群管理员权限。")
+            period = await get_period()
+            async with sql.get_session() as session, session.begin():
+                result = await ownership.register_game_member(session,ev.group_id,target,None if cancel else argument,period.id)
+        except ValueError as exc:
+            result = str(exc)
+        await bot.send(ev, result)
         return
     mentions = [segment.data.get("qq") for segment in ev.message if segment.type == "at"]
     if len(mentions) > 1 or any(not re.fullmatch(r'[1-9][0-9]{0,19}', str(qq)) for qq in mentions):
@@ -1095,14 +1276,24 @@ def _dispatch_ready(snapshot, online, now, period):
                 and 0 <= now - synced <= 120)
 
 
-@sv.on_prefix('剩余补偿', '查补偿', '我的补偿')
+@sv.on_prefix('剩余补偿', '查补偿', '我的补偿', feature="clanbattle", uuid_scope="qq", report_timing="剩余补偿")
 async def query_carry_inventory(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中查询补偿库存。")
         return
-    mentions = [segment.data.get("qq") for segment in ev.message if segment.type == "at"]
+    if ev.subjects is not None:
+        from src.platform_identity import IdentityConflict
+        from src.plugins.platform_adapter.identity import official_member_mentions
+        try:
+            with timed_stage("members"):
+                mentions = await official_member_mentions(bot._bot,ev._event)
+        except IdentityConflict as exc:
+            await bot.send(ev,str(exc))
+            return
+    else:
+        mentions = [segment.data.get("qq") for segment in ev.message if segment.type == "at"]
     argument = "".join(segment.data.get("text", "") for segment in ev.message if segment.type == "text").strip()
-    if argument or len(mentions) > 1 or any(not re.fullmatch(r'[1-9][0-9]{0,19}', str(qq)) for qq in mentions):
+    if argument or len(mentions) > 1 or (ev.subjects is None and any(not re.fullmatch(r'[1-9][0-9]{0,19}', str(qq)) for qq in mentions)):
         await bot.send(ev, "格式：【剩余补偿】【我的补偿】或【查补偿 @成员】，不能@全体。")
         return
     if mentions and ev.prefix == '我的补偿':
@@ -1115,45 +1306,58 @@ async def query_carry_inventory(bot, ev):
     if not period.active(now):
         await bot.send(ev, period.label(now) + "\n当前没有本期可用补偿。")
         return
-    config = await load_config(os.path.join(clan_path, str(group_id), "clanbattle.json"))
+    with timed_stage("roster"):
+        config = await load_config(os.path.join(clan_path, str(group_id), "clanbattle.json"))
     if not isinstance(config, dict) or config.get("clan_battle_id") != period.id:
         await bot.send(ev, "名册尚未绑定本期会战，请让监控人发送【出刀监控】刷新。")
         return
     player_id = None
     if mentions or ev.prefix == '我的补偿':
         qq = str(mentions[0]) if mentions else str(ev.user_id)
-        links = await load_config(os.path.join(clan_path, str(group_id), "member_links.json"))
+        with timed_stage("members"):
+            links = await load_config(os.path.join(clan_path, str(group_id), "member_links.json"))
         player_id = links.get(qq) if isinstance(links, dict) else None
         if str(player_id) not in member_roster(config):
             await bot.send(ev, "该成员尚未关联本期游戏ID，请使用【登记会战成员 游戏ID】；管理员可@成员代登记。")
             return
-    records = await RecordDao(group_id, period).get_report_records(max(period.start, int(pcr_date(now).timestamp())), min(now + 1, period.end))
-    snapshot, online = await _report_context(group_id, now, period)
+    with timed_stage("records"):
+        records = await RecordDao(group_id, period).get_report_records(max(period.start, int(pcr_date(now).timestamp())), min(now + 1, period.end))
+    with timed_stage("monitor"):
+        snapshot, online = await _report_context(group_id, now, period)
     hint = "" if _dispatch_ready(snapshot, online, now, period) else "监控离线，记录待核验。" if not online else "战绩同步待核验。"
-    message = carryover_report(records, config, now, period, player_id=player_id, status_hint=hint)
-    await bot.send(ev, MessageSegment.text(message) if player_id is not None else message)
+    with timed_stage("render"):
+        message = carryover_report(records, config, now, period, player_id=player_id, status_hint=hint)
+    if player_id is not None:
+        await bot.send(ev, MessageSegment.text(message))
+    else:
+        await _send_report(bot, ev, message)
 
 
-@sv.on_fullmatch('今日出刀', '今日刀表')
+@sv.on_fullmatch('今日出刀', '今日刀表', feature="clanbattle", uuid_scope="both", report_timing="今日刀表")
 async def today_state(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中查询报表。")
         return
     group_id = ev.group_id
     now = int(time.time())
-    config = await load_config(os.path.join(clan_path, str(group_id), "clanbattle.json"))
+    with timed_stage("roster"):
+        config = await load_config(os.path.join(clan_path, str(group_id), "clanbattle.json"))
     period = await _event_period(bot, ev)
     if period is None:
         return
-    data = await RecordDao(group_id).get_report_records(
-        max(period.start, int(pcr_date(now).timestamp())), min(period.end, now + 1)
-    ) if period.active(now) else []
-    snapshot, online = await _report_context(group_id, now, period)
+    with timed_stage("records"):
+        data = await RecordDao(group_id).get_report_records(
+            max(period.start, int(pcr_date(now).timestamp())), min(period.end, now + 1)
+        ) if period.active(now) else []
+    with timed_stage("monitor"):
+        snapshot, online = await _report_context(group_id, now, period)
     hint = "" if _dispatch_ready(snapshot, online, now, period) else "战绩同步待核验。" if online else "监控离线，记录待核验。"
-    await bot.send(ev, daily_report(data, config, now, period, hint))
+    with timed_stage("render"):
+        image = daily_report(data, config, now, period, hint)
+    await _send_report(bot, ev, image)
 
 
-@sv.on_fullmatch('出刀时段')
+@sv.on_fullmatch('出刀时段', feature="clanbattle", uuid_scope="both")
 async def time_preference(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中查询报表。")
@@ -1166,21 +1370,26 @@ async def time_preference(bot, ev):
         period = await get_period()
     except ValueError:
         period = None
-    snapshot, online = await _report_context(group_id, now, period)
+    monitor_id = await monitor_group(group_id)
+    monitor = clanbattle_info.get(monitor_id)
+    snapshot, online = await monitor_context(monitor_id, now, period)
     bosses = snapshot_bosses(snapshot)
-    queues_ready = period and period.active(now) and config and config.get("clan_battle_id") == period.id
-    queues, _ = await _report_queues(bot, group_id, bosses, subscribers=True, member_names=False) if queues_ready and bosses else ({}, {})
-    links = await load_config(os.path.join(clan_path, str(group_id), "member_links.json"))
-    now = int(time.time())
-    snapshot, online = await _report_context(group_id, now, period)
+    queues_ready = online and period and period.active(now) and config and config.get("clan_battle_id") == period.id
+    queues = await _period_queues(group_id, bosses, period, now, subscribers=True) if queues_ready and bosses else {}
+    links = await report_member_links(group_id)
+    names = await _chat_member_names(bot, ev, _queue_users(queues), config, links)
+    if period:
+        now, snapshot, online, bound = await recheck_scene(group_id, monitor_id, monitor, period)
+        if not online or not bound:
+            queues, names = {}, {}
     bosses = snapshot_bosses(snapshot)
     dispatch = build_dispatch(data, config, now, period, links, bosses, queues,
-                              _dispatch_ready(snapshot, online, now, period))
-    await bot.send(ev, report_status(snapshot, online, now) + "\n"
+                              _dispatch_ready(snapshot, online, now, period), names)
+    await _send_report(bot, ev, report_status(snapshot, online, now) + "\n"
                    + preference_report(data, config, now, activity_report(dispatch, group_id)))
 
 
-@sv.on_fullmatch('会战指挥台', 'BOSS推进参考', 'boss推进参考')
+@sv.on_fullmatch('会战指挥台', 'BOSS推进参考', 'boss推进参考', feature="clanbattle", uuid_scope="both")
 async def command_center(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中查询报表。")
@@ -1190,42 +1399,38 @@ async def command_center(bot, ev):
     period = await _event_period(bot, ev)
     if period is None:
         return
-    snapshot, online = await _report_context(group_id, now, period)
-    header = "会战指挥台\n" + period.label(now) + "\n" + report_status(snapshot, online, now)
+    monitor_id = await monitor_group(group_id)
+    monitor = clanbattle_info.get(monitor_id)
+    snapshot, online = await monitor_context(monitor_id, now, period)
     bosses = snapshot_bosses(snapshot)
     records = await RecordDao(group_id).get_report_records(period.start, min(period.end, now + 1))
-    config = await load_config(os.path.join(clan_path, str(group_id), "clanbattle.json"))
-    links = await load_config(os.path.join(clan_path, str(group_id), "member_links.json"))
-    if bosses is None:
+    config = await load_config(os.path.join(clan_path, str(group_id), "clanbattle.json")) or {}
+    links = await report_member_links(group_id)
+    queues_ready = online and bosses and period.active(now) and config.get("clan_battle_id") == period.id
+    queues = await _period_queues(group_id, bosses, period, now, subscribers=True) if queues_ready else {}
+    names = await _chat_member_names(bot, ev, _queue_users(queues), config, links)
+    now, snapshot, online, bound = await recheck_scene(group_id, monitor_id, monitor, period)
+    bosses = snapshot_bosses(snapshot)
+    if not online or not bound or not bosses:
+        queues, names = {}, {}
+    header = "会战指挥台\n" + period.label(now) + "\n" + report_status(snapshot, online, now)
+    if not bound:
+        config, links = {}, {}
+    dispatch = build_dispatch(records, config, now, period, links, bosses, queues,
+                              _dispatch_ready(snapshot, online, now, period), names)
+    if not bosses:
         boss_text = snapshot.get("boss")
         if not isinstance(boss_text, str):
             boss_text = "暂无历史进度。"
-        await bot.send(ev, MessageSegment.text(
-            header + "\n" + boss_text
-            + "\n缺少结构化状态，请开启出刀监控刷新；当前队列有效性未知。"
-        ))
-        dispatch = build_dispatch(records, config, now, period, links)
-        if dispatch["active"] and dispatch["members"]:
-            await bot.send(ev, coordination_reports(dispatch, group_id))
+        intro = header + "\n" + boss_text + "\n缺少结构化状态，请开启出刀监控刷新；当前队列有效性未知。"
+        pages = coordination_reports(dispatch, group_id) if dispatch["active"] and dispatch["members"] else ""
+        await _send_report(bot, ev, pages, intro=intro)
         return
-    queues_ready = period.active(now) and config and config.get("clan_battle_id") == period.id
-    queues, names = await _report_queues(bot, group_id, bosses, subscribers=True) if queues_ready else ({}, {})
-    now = int(time.time())
-    snapshot, online = await _report_context(group_id, now, period)
-    latest_bosses = snapshot_bosses(snapshot)
-    online = online and latest_bosses is not None
-    bosses = latest_bosses or bosses
-    header = "会战指挥台\n" + period.label(now) + "\n" + report_status(snapshot, online, now)
-    if not queues_ready:
-        header += "\n本期登记未就绪或活动已结束，现场队列待确认。"
-    dispatch = build_dispatch(records, config, now, period, links, bosses, queues,
-                              _dispatch_ready(snapshot, online, now, period))
-    table, details = control_report(
-        bosses, records, queues, names, now, online, period.id, coordination_reports(dispatch, group_id)
-    )
-    await bot.send(ev, header + "\n完整刀参考仅使用本期同王同阶段已保存战绩。\n" + table)
-    # 登记留言作为纯文本发送，避免被解析成 CQ 图片或 @。
-    await bot.send(ev, MessageSegment.text(details))
+    if not queues:
+        header += "\n现场队列待确认；本期登记可通过【预约表】【查树】查看。"
+    table, details = control_report(bosses, records, queues, names, now, online, period.id,
+                                    coordination_reports(dispatch, group_id))
+    await _send_report(bot, ev, header + "\n完整刀参考仅使用本期同王同阶段已保存战绩。\n" + table, details=details)
 
 
 async def _review_payload(group_id, period, now, final=False):
@@ -1248,7 +1453,7 @@ async def _review_payload(group_id, period, now, final=False):
                 sync_ok=sync_ok, synced_at=synced_at)
 
 
-@sv.on_fullmatch("会战复盘", "会战总结", "刀伤分布", "刀伤分档")
+@sv.on_fullmatch("会战复盘", "会战总结", "刀伤分布", "刀伤分档", feature="clanbattle", uuid_scope="both")
 async def battle_review(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群中查询报表。")
@@ -1263,7 +1468,7 @@ async def battle_review(bot, ev):
     pages = ("distribution",) if command == "刀伤分布" else (("ranges",) if command == "刀伤分档" else REVIEW_PAGES)
     for index, page in enumerate(pages):
         image = await asyncio.to_thread(render_review, data, page)
-        await bot.send(ev, (f"第{period.id}期会战复盘｜已保存战绩\n" if index == 0 else "") + image)
+        await _send_report(bot, ev, (f"第{period.id}期会战复盘｜已保存战绩\n" if index == 0 else "") + image)
 
 
 async def _send_event_summary(bot, group_id, period, now):
@@ -1281,7 +1486,11 @@ async def _send_event_summary(bot, group_id, period, now):
         return image
 
     async def send(page, message):
-        await send_group(bot, group_id, message)
+        message = _report_message(message)
+        if str(group_id).isdecimal():
+            await send_group(bot, group_id, message)
+        else:
+            await send_bound_group(await _monitor_address(group_id), message, preferred=bot, feature="clanbattle")
 
     return await send_summary(os.path.join(clan_path, str(group_id), "summary_send.json"),
                               period, now, prepare, render, send)
@@ -1299,18 +1508,18 @@ async def final_summary_broadcast():
     from src.plugins.permission_admin.core import get_permission_manager
 
     blocked = (get_permission_manager().get_snapshot("priconne") or {}).get("blocked_groups", [])
-    for group_id, info in list(run_group.items()):
-        profile = info.get("summary") if isinstance(info, dict) else None
-        if not profile or profile.get("period_id") != period.id or group_id in blocked:
+    recipients = await accounts.broadcast_targets(period.id, summary=True)
+    for group_id, sender in recipients.items():
+        if group_id in blocked:
             continue
         try:
-            bot = get_bot(profile["self_id"])
+            bot = await _push_bot(group_id, sender)
             await _send_event_summary(bot, group_id, period, now)
         except Exception as e:
             logger.opt(exception=e).warning(f"会战总结发送失败，将重试，group={group_id}, period={period.id}")
 
 
-@sv.on_fullmatch('昨日出刀')
+@sv.on_fullmatch('昨日出刀', feature="clanbattle", uuid_scope="both")
 async def yesterday_state(bot, ev):
     group_id = ev.group_id
     period = await _event_period(bot, ev)
@@ -1323,7 +1532,7 @@ async def yesterday_state(bot, ev):
         return
     players = day_report(data)
     result = await get_stat(players, group_id)
-    await bot.send(ev, result)
+    await _send_report(bot, ev, result)
 
 
 @sv.on_fullmatch('回归性原理')
@@ -1335,14 +1544,34 @@ async def bigfun_check(bot, ev):
     await bot.send(ev, msg)
 
 
-@sv.on_fullmatch('启用肃正协议')
-async def kill_all(bot, ev):
-    group_id = ev.group_id
-    await clear_group_data(group_id)
-    await bot.send(ev, "[WARNING]肃正协议将清理一切事物（不分敌我），期间出现任何报错均为正常现象，事后请重新开启出刀监控")
+cleanup_cmd = on_regex(
+    command_pattern(rf"启用肃正协议(?:\s+([0-9a-fA-F-]{{36}}))?{CONFIRMATION_SUFFIX}"),
+    permission=PRIVATE_BOT_ADMIN,
+)
+register_feature(cleanup_cmd, "management", stateless=True)
 
 
-@sv.on_fullmatch('当前战报')
+@cleanup_cmd.handle()
+async def kill_all(bot: Bot, event: Event, matcher: Matcher, group: tuple = RegexGroup()):
+    room, code = group
+    if room is None:
+        await matcher.finish("请在超管好友私聊发送 启用肃正协议 <群 UUID>，查看待清理范围。")
+    command = f"启用肃正协议 {room}"
+    try:
+        expected = consume_confirmation(bot, event, command, code) if code else None
+        preview = await clear_group_data(room, app_id=bot.self_id if isinstance(bot, QQBot) else None, expected=expected)
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    if code:
+        await matcher.finish("已清理指定群的会战数据。")
+    if not (preview.records or preview.registrations or preview.reminders):
+        await matcher.finish("该群没有可清理的会战数据。")
+    summary = (f"群 {preview.room} 将清理战绩 {preview.records} 条，"
+               f"登记与 SL {preview.registrations} 条，提醒 {preview.reminders} 条。")
+    await matcher.finish(preview_confirmation(bot, event, command, preview, summary))
+
+
+@sv.on_fullmatch('当前战报', feature="clanbattle", uuid_scope="both")
 async def get_report(bot, ev):
     group_id = ev.group_id
     period = await _event_period(bot, ev)
@@ -1358,10 +1587,10 @@ async def get_report(bot, ev):
     img = await get_cbreport(players, all_damage, all_score)
     pending = sum(row.get("effective_damage") is None for row in data)
     coverage = f"{pending}条实际扣血待核验，排名与占比仅按已核验部分计算。" if pending else "按实际扣血计伤害与分数。"
-    await bot.send(ev, period.label(time.time()) + "\n" + coverage + "刀型按默认配对推断。\n" + img)
+    await _send_report(bot, ev, period.label(time.time()) + "\n" + coverage + "刀型按默认配对推断。\n" + img)
 
 
-@sv.on_prefix('今日战报', '昨日战报', "我的战报")
+@sv.on_prefix('今日战报', '昨日战报', "我的战报", feature="clanbattle", uuid_scope="both")
 async def player_report(bot, ev):
     name = ev.message.extract_plain_text().strip()
     if (preid := ev.prefix[:2]) == "今日":
@@ -1380,10 +1609,10 @@ async def player_report(bot, ev):
         await bot.send(ev, "数据库为空，请确保开启出刀监控或使用正确的角色名")
         return
     img = await get_plyerreport(data)
-    await bot.send(ev, period.label(time.time()) + "\n" + img)
+    await _send_report(bot, ev, period.label(time.time()) + "\n" + img)
 
 
-@sv.on_prefix('出刀详情')
+@sv.on_prefix('出刀详情', feature="clanbattle", uuid_scope="both")
 async def player_report(bot, ev):
     if id := ev.message.extract_plain_text().strip():
         if not id.isdigit():
@@ -1399,7 +1628,8 @@ async def player_report(bot, ev):
             else:
                 await bot.send(ev, "请检查你的出刀编号是否正确。")
 
-@sv.on_rex(r'修正出刀\s?(\d+)\s?(完整刀|尾刀|补偿)?')
+@sv.on_rex(r'^修正出刀\s*(\d+)(?:\s*(完整刀|尾刀|补偿))?$',
+           feature="clanbattle", uuid_scope="qq", group_only=True)
 async def correct_dao(bot, ev):
     if not getattr(ev, "group_id", None):
         await bot.send(ev, "请在公会群内修正出刀。")
@@ -1428,7 +1658,7 @@ async def correct_dao(bot, ev):
     else:
         await bot.send(ev, "请检查你输入了正确的出刀编号")
     
-@sv.on_fullmatch('催刀')
+@sv.on_fullmatch('催刀', feature="clanbattle", uuid_scope="both", group_only=True)
 async def nei_gui(bot, ev):
     group_id = ev.group_id
     period = await _event_period(bot, ev)
@@ -1444,9 +1674,9 @@ async def nei_gui(bot, ev):
     else:
         players = day_report(data)
         result = await cuidao(players, group_id)
-        await bot.send(ev, result)
+        await _send_report(bot, ev, result)
 
-@sv.on_fullmatch('会战KPI', '会战kpi')
+@sv.on_fullmatch('会战KPI', '会战kpi', feature="clanbattle", uuid_scope="both", group_only=True)
 async def get_kpi(bot, ev):
     group_id = ev.group_id
     period = await _event_period(bot, ev)
@@ -1461,10 +1691,10 @@ async def get_kpi(bot, ev):
         special = {} if not special else special["kpi"] if "kpi" in special else {}
         players = kpi_report(data, special)
         img = await get_kpireport(players)
-        await bot.send(ev, period.label(time.time()) + "\n" + img)
+        await _send_report(bot, ev, img, intro=period.label(time.time()))
 
 
-@sv.on_prefix("kpi调整")
+@sv.on_prefix("kpi调整", feature="clanbattle", uuid_scope="both", group_only=True)
 async def correct_kpi(bot, ev):
     if not priv.check_priv(ev, priv.ADMIN):
         await bot.send(ev, '权限不足')
@@ -1486,20 +1716,78 @@ async def correct_kpi(bot, ev):
         await bot.send(ev, "设置失败，一定是你输入了奇怪的东西，爬爬")
 
 
-@sv.on_fullmatch("清空kpi", "清空KPI")
+@dataclass(frozen=True)
+class _KpiClearRequest:
+    token: str
+    expires: float
+    corrections: dict[str, int]
+
+
+_KPI_CLEAR_SECONDS = 120
+_kpi_clear_requests: dict[tuple[str, str], _KpiClearRequest] = {}
+
+
+@sv.on_rex(r"^清空[kK][pP][iI](?:\s+确认\s+([A-Za-z0-9_-]+))?$",
+           feature="clanbattle", uuid_scope="both", group_only=True)
 async def clean_kpi(bot, ev):
+    if not priv.check_priv(ev, priv.ADMIN):
+        await bot.send(ev, "权限不足")
+        return
+
+    now = time.monotonic()
+    expired = [key for key, request in _kpi_clear_requests.items() if request.expires <= now]
+    for key in expired:
+        del _kpi_clear_requests[key]
+    actor = (ev.group_id, ev.user_id)
+    token = ev["match"].group(1)
+    expected = None
+    if token:
+        request = _kpi_clear_requests.get(actor)
+        if request is None or token != request.token:
+            await bot.send(ev, "确认码无效或已过期，请重新发送 清空KPI。")
+            return
+        expected = request.corrections
+        del _kpi_clear_requests[actor]
+
+    path = os.path.join(clan_path, str(ev.group_id), "clanbattle.json")
     try:
-        config_file = os.path.join(clan_path, f'{ev.group_id}', "clanbattle.json")
-        config = await load_config(config_file)
-        del config["kpi"]
-        await write_config(config_file, config)
-        await bot.send(ev, "清空成功")
-    except:
-        await bot.send(ev, "清空失败，请检查你是否设置过kpi")
+        # Keep the group identity locked from reading the previewed field through commit.
+        async with sql.get_session() as session, session.begin():
+            config = await ownership.read_file(session, path)
+            corrections = config.get("kpi", {})
+            if expected is not None and corrections == expected:
+                del config["kpi"]
+                await ownership.write_file(session, path, config)
+    except IdentityConflict as exc:
+        await bot.send(ev, str(exc))
+        return
+    except Exception as exc:
+        logger.opt(exception=exc).warning(f"清空 KPI 失败，群={ev.group_id}")
+        await bot.send(ev, "清空 KPI 失败，请查看日志。")
+        return
+
+    if expected is None:
+        if not corrections:
+            await bot.send(ev, "本群没有 KPI 修正。")
+            return
+        token = token_urlsafe(8)
+        _kpi_clear_requests[actor] = _KpiClearRequest(token, time.monotonic() + _KPI_CLEAR_SECONDS, dict(corrections))
+        await bot.send(ev, f"本群有 {len(corrections)} 条 KPI 修正。"
+                           f"请在两分钟内从本群发送：清空KPI 确认 {token}")
+        return
+    if corrections != expected:
+        await bot.send(ev, "本群的 KPI 修正已变化，请重新发送 清空KPI。")
+        return
+
+    logger.info(f"已清空 KPI，群={ev.group_id} 操作者={ev.user_id} 条数={len(corrections)}")
+    await bot.send(ev, f"已清除本群 {len(corrections)} 条 KPI 修正。")
 
 
-@sv.on_prefix("删除kpi", "删除KPI")
+@sv.on_prefix("删除kpi", "删除KPI", feature="clanbattle", uuid_scope="both", group_only=True)
 async def del_kpi(bot, ev):
+    if not priv.check_priv(ev, priv.ADMIN):
+        await bot.send(ev, '权限不足')
+        return
     try:
         id = ev.message.extract_plain_text().strip()
         config_file = os.path.join(
@@ -1513,109 +1801,227 @@ async def del_kpi(bot, ev):
 
 @sv.scheduled_job('cron', hour='4', minute='59', jitter=50)
 async def init_cb():
-    bot = get_bot()
-    group_list = await bot.get_group_list()
-    group_list = [group['group_id'] for group in group_list]
-    for group_id in group_list:
+    bots = connected_onebots()
+    groups = set()
+    for bot in bots:
+        groups.update(group["group_id"] for group in await bot.get_group_list())
+    if store_ready():
+        groups.update(int(gid) for gid in await GroupBinding.filter(delivery="qq", legacy_group__not_isnull=True).values_list("legacy_group", flat=True))
+    for group_id in groups:
         for db in (RecordDao(group_id), SubscribeDao(group_id), SLDao(group_id), ApplyDao(group_id), TreeDao(group_id)):
             await db.refresh()
 
-@sv.on_fullmatch("缓存运行群")
+@sv.on_fullmatch("缓存运行群", feature="management", stateless=True)
 async def cache_run_groups(bot, ev):
+    official = getattr(ev, "platform", None) == "qq"
     if not await _is_superuser(bot, ev):
-        await bot.send(ev, "权限不足")
+        if not official:
+            await bot.send(ev, "权限不足")
+        return
+    if official:
+        try:
+            count = await _export_monitor_snapshots()
+        except Exception as exc:
+            logger.opt(exception=exc).warning("导出监控快照失败")
+            await bot.send(ev, "保存失败，请检查日志")
+        else:
+            await bot.send(ev, f"已导出 {count} 个群的监控快照。")
         return
     saved = await _save_run_group()
     await bot.send(ev, "成功" if saved else "保存失败，请检查日志")
 
-@sv.on_fullmatch("提醒掉线")
-async def notify_offline_monitors(bot, ev):
-    if not await _is_superuser(bot, ev):
-        await bot.send(ev, "权限不足")
-        return
+notify_offline_cmd = on_regex(
+    command_pattern("提醒掉线" + CONFIRMATION_SUFFIX), permission=PRIVATE_BOT_ADMIN,
+)
+register_feature(notify_offline_cmd, "management", stateless=True)
 
-    current_bot = get_bot()
-    for gid, info in list(run_group.items()):
-        if not isinstance(info, dict) or not info.get("qq_id"):
-            continue
-        clan_info = clanbattle_info.get(gid)
-        if clan_info is not None and clan_info.loop_check:
-            continue
-        _invalidate_monitor_loop(gid)
+
+@notify_offline_cmd.handle()
+async def notify_offline_monitors(bot: Bot, event: Event, matcher: Matcher, group: tuple = RegexGroup()):
+    (code,) = group
+    command = "提醒掉线"
+    now = int(time.time())
+    if not code:
+        preview = await accounts.preview_unrestored(now)
+        if not preview:
+            await matcher.finish("当前没有过期且未恢复的出刀监控。")
+        summary = f"将停止 {len(preview)} 个过期且未恢复的出刀监控，并向对应群发送提醒。"
+        await matcher.finish(preview_confirmation(bot, event, command, preview, summary))
+    try:
+        expected = consume_confirmation(bot, event, command, code)
+        stopped = await accounts.stop_unrestored(now, expected=expected)
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+
+    notified = 0
+    for room, sender in stopped:
         try:
-            await current_bot.send_group_msg(
-                self_id=info.get("self_id"),
-                group_id=gid,
-                message="遭遇神秘的桥本环奈偷袭，请检查出刀监控",
-            )
-        except Exception as e:
-            logger.opt(exception=e).warning(
-                f"priconne offline reminder failed, group={gid}"
-            )
-        _set_monitor_stopped(gid)
-    saved = await _save_run_group()
-    await bot.send(ev, "处理完成" if saved else "保存失败，请检查日志")
+            await send_bound_group(await _monitor_address(room), "遭遇神秘的桥本环奈偷袭，请检查出刀监控",
+                                   preferred=sender, feature="clanbattle")
+            notified += 1
+        except Exception as exc:
+            logger.opt(exception=exc).warning(f"priconne offline reminder failed, group={room}")
+    await matcher.finish(f"已停止 {len(stopped)} 个过期监控，已通知 {notified} 个群。")
 
-@sv.on_prefix("cal", "合刀", "尾刀计算")
+
+@sv.on_rex(r"(?s)^(?:cal(?![A-Za-z_])|合刀|尾刀计算)\s*(.*)$", feature="clanbattle", stateless=True)
 async def pcr_calculator_interface(bot, ev):
-    msg = ev.message.extract_plain_text().strip()
-    if len(msg) == 0:
-        await bot.send(ev, "什么都不发，你让我算啥呢？")
-        return
-    await bot.send(ev, calculator(msg).ToString(sep="\n\n"))
+    await bot.send(ev, calculate(ev["match"][1]))
 
-@sv.on_command('update_device_id', aliases=('自动报刀换设备id', '自动报刀更新设备id'), only_to_me=False)
-async def update_device_id(session: NoticeSession):
-    init_device_id(clear_id = True)
-    await session.send('自动报刀更新设备id成功！重启bot生效新设备id')
+device_id_cmd = on_regex(
+    command_pattern(r"(?:update_device_id|自动报刀换设备id|自动报刀更新设备id)" + CONFIRMATION_SUFFIX),
+    permission=PRIVATE_BOT_ADMIN,
+)
+register_feature(device_id_cmd, "management", stateless=True)
 
 
-_resumed = False
+@device_id_cmd.handle()
+async def update_device_id(bot: Bot, event: Event, matcher: Matcher, group: tuple = RegexGroup()):
+    (code,) = group
+    command = "update_device_id"
+    try:
+        version = sha256(pcrclient.DEVICE_FILE.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        version = None
+    if not code:
+        summary = "将更新本机的自动报刀设备 ID，新 ID 在下次启动时生效。"
+        await matcher.finish(preview_confirmation(bot, event, command, version, summary))
+    try:
+        expected = consume_confirmation(bot, event, command, code)
+    except ValueError as exc:
+        await matcher.finish(str(exc))
+    if expected != version:
+        await matcher.finish("设备文件已变化，请重新预览。")
+    pcrclient.init_device_id(clear_id=True)
+    await matcher.finish("自动报刀更新设备id成功！重启bot生效新设备id")
+
+
+async def _import_registry(period_id):
+    global _imported_registry
+    async with _import_lock:
+        if _imported_registry:
+            return
+        if os.path.isfile(run_path):
+            registry = json.loads(await asyncio.to_thread(Path(run_path).read_text, encoding="utf-8"))
+            if not isinstance(registry, dict):
+                raise ValueError("旧监控注册表格式错误。")
+            _restore_run_group(registry)
+        await accounts.import_legacy(storage.ACCOUNT_DIR, dict(run_group), period_id)
+        _imported_registry = True
+
+
+def _monitor_login_context(lease, bot):
+    async def waiting(_private_prompt):
+        bot_name = "官方 QQ Bot" if isinstance(bot, QQBot) else "OneBot"
+        await accounts.mark(
+            lease,
+            f"等待监控账号持有人在 {bot_name} 的好友私聊发送 /priconne.validate 完成验证。",
+        )
+    return CaptchaContext(owner=lease.owner, scope=private_scope(bot), prompt=waiting)
+
+
+async def _collect(lease, bot, runtime_key):
+    handle = _current_monitor.set(lease)
+    clan = ClanBattle(runtime_key)
+    clanbattle_info[runtime_key] = clan
+    try:
+        data = await accounts.login_data(lease.ref)
+        client = await query([data], is_force=True, captcha_context=_monitor_login_context(lease, bot))
+        if not await accounts.renew(lease):
+            return
+        if not await check_client(client):
+            raise ValueError("游戏登录失败。")
+        clan.expected_period = lease.period
+        await clan.init(client, lease.owner)
+        if not await accounts.renew(lease):
+            return
+        await accounts.refresh(lease.ref, client.uid, client.access_key, clan.user_name, lease=lease)
+        row = await accounts.monitor_for(lease.room)
+        run_group[runtime_key] = {"snapshot": row.snapshot, "summary": row.summary} if row.snapshot or row.summary else {}
+        _set_monitor_registered(runtime_key, bot.self_id, lease.owner)
+        clan.loop_check = time.time()
+        if lease.announce_start:
+            await _loop_send(bot, None, runtime_key, f"出刀监控已启动（监控账号：{clan.user_name or '已授权账号'}）")
+        await _monitor_loop(bot, None, runtime_key, lease.owner, bot.self_id, clan.loop_num)
+    finally:
+        clan.loop_check = False
+        _current_monitor.reset(handle)
+
+
+async def _run_worker(lease, bot):
+    task = None
+    try:
+        key = await monitor_group(lease.room)
+        task = asyncio.create_task(_collect(lease, bot, key))
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=accounts.LEASE_SECONDS / 3)
+            if not done and not await accounts.renew(lease):
+                return
+        await task
+    except Exception as exc:
+        network = _is_network_error(exc)
+        reason = "游戏连接中断，等待恢复。" if network else "游戏登录或采集失败，请持有人核对凭据、验证及期次后重新启动。"
+        await accounts.mark(lease, reason, stop=not network, retry=network)
+        logger.warning(f"会战监控中断，group={lease.room}, error={type(exc).__name__}")
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await accounts.release(lease)
+        if _workers.get(lease.room) is asyncio.current_task():
+            _workers.pop(lease.room)
+
+
+async def _start_worker(room, period, bot, *, owner=None):
+    if owner is not None:
+        lease = await accounts.configure(room, owner, period, bot.self_id, claim_worker=True)
+    else:
+        if room in _workers and not _workers[room].done():
+            return False
+        lease = await accounts.claim(room, period)
+    if lease is None:
+        return False
+    if previous := _workers.get(lease.room):
+        previous.cancel()
+    _workers[lease.room] = asyncio.create_task(_run_worker(lease, bot))
+    return True
+
+
+async def _recover(bot):
+    try:
+        period = await get_period()
+    except ValueError:
+        period = None
+    await _import_registry(period.id if period else None)
+    if period and period.active(time.time()):
+        for room in await accounts.ready_groups(period.id, int(time.time())):
+            await _start_worker(room, period.id, bot)
 
 
 @get_driver().on_bot_connect
-async def resume_monitors(bot):
-    """bot 启动后，恢复 rungroup.json 中持久化的监控。"""
-    global _resumed
-    if _resumed:
-        return
-    _resumed = True
-    _restore_run_group(await load_config(run_path))
-    for gid, info in list(run_group.items()):
-        if not isinstance(info, dict) or not info.get("qq_id"):
-            continue  # 旧格式无 qq_id，无法自动登录，跳过
-        qq_id = int(info["qq_id"])
-        account_file = os.path.join(DATA_PATH, 'account', f'{qq_id}.json')
-        if gid in clanbattle_info and clanbattle_info[gid].loop_check:
-            continue  # 已有活跃监控
-        try:
-            acccountinfo = await load_config(account_file)
-            if not acccountinfo:
-                logger.warning(f"priconne auto resume skipped, group={gid}: account file missing")
-                continue
-            captcha_context = CaptchaContext(user_id=qq_id, group_id=gid)
-            client = await query(acccountinfo, captcha_context=captcha_context)
-            if not await check_client(client):
-                raise Exception("登录异常，请重试")
-            if gid not in clanbattle_info:
-                clanbattle_info[gid] = ClanBattle(gid)
-            clan_info = clanbattle_info[gid]
-            await clan_info.init(client, qq_id)
-            await _store_user_name(account_file, acccountinfo, clan_info.user_name)
-            loop_num = clan_info.loop_num
-            clan_info.loop_check = time.time()
-            _set_monitor_registered(gid, info.get("self_id"), qq_id)
-            await _save_run_group()
-            await _loop_send(bot, None, gid, f"出刀监控已自动恢复（监控账号：{clan_info.user_name or qq_id}）")
-            asyncio.create_task(_monitor_loop(bot, None, gid, qq_id, account_file, info.get("self_id"), loop_num))
-        except Exception as e:
-            logger.warning(f"priconne auto resume failed, group={gid}: {e}")
+async def resume_monitors(bot: OneBot | QQBot):
+    await _recover(bot)
+
+
+@sv.scheduled_job("interval", seconds=30, max_instances=1, coalesce=True)
+async def recover_abandoned_monitors():
+    bots = [bot for bot in get_bots().values() if isinstance(bot, (OneBot, QQBot))]
+    if bots:
+        await _recover(bots[0])
+
+
+@get_driver().on_shutdown
+async def stop_monitor_workers():
+    workers = [task for task in _workers.values() if not task.done()]
+    for task in workers:
+        if not task.cancelling():
+            task.cancel()
+    await asyncio.gather(*workers, return_exceptions=True)
 
 
 @sv.scheduled_job('cron', hour='5', minute='0', timezone=ZoneInfo("Asia/Shanghai"), jitter=300)
 async def daily_rank_broadcast():
     """每天 05:00 向运行监控的群播报当前会战排名与 boss 进度。"""
-    bot = get_bot()
     now = time.time()
     for group_id, clan_info in list(clanbattle_info.items()):
         if not clan_info.loop_check:
@@ -1626,12 +2032,13 @@ async def daily_rank_broadcast():
         self_id = info.get("self_id") if isinstance(info, dict) else None
         if clan_info.event is None or not clan_info.event.active(now):
             continue
-        if not (await _load_push_settings()).get(str(group_id), {}).get("broadcast", True):
+        from .service import push_settings
+        if not (await push_settings(group_id))["broadcast"]:
             continue
         rank = f"{clan_info.rank}（最近有效排名）" if valid_rank(clan_info.rank) else "未知"
         msg = f"当前排名：{rank}\n" + clan_info.general_boss()
         try:
-            await bot.send_group_msg(self_id=self_id, group_id=group_id, message=msg)
+            await send_bound_group(await _monitor_address(group_id), msg, preferred=self_id, feature="clanbattle")
         except Exception as e:
             logger.warning(f"priconne daily rank broadcast failed, group={group_id}: {e}")
 

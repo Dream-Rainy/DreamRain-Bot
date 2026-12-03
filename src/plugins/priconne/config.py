@@ -4,8 +4,6 @@ from nonebot import get_plugin_config
 
 
 class Config(BaseModel):
-    arena_auth_key: str = ""
-    """arena 查询 API 的认证密钥"""
     priconne_captcha_auto: bool = True
     """priconne 登录是否优先自动过验证码"""
     priconne_captcha_local: bool = True

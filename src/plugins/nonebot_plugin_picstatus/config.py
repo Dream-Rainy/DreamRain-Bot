@@ -40,7 +40,7 @@ class ConfigModel(BaseModel):
     # endregion
 
     # region style
-    ps_bg_provider: str = "loli"
+    ps_bg_provider: str = "local"
     ps_bg_preload_count: int = 1
     ps_bg_lolicon_r18_type: Literal[0, 1, 2] = 0
     ps_bg_local_path: Path = DEFAULT_BG_PATH

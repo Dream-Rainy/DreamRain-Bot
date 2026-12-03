@@ -15,6 +15,8 @@ import time
 import json
 import secrets
 import string
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from .storage import DEVICE_FILE, STATIC_VERSION_ORIGIN_FILE, VERSION_FILE
 
@@ -76,10 +78,16 @@ def init_device_id(clear_id = False):
         current_timestamp = time.time()
         timestamp_str = str(current_timestamp).encode('utf-8')
         device_id = md5(timestamp_str + sha256_str).hexdigest()
-        logger.info(f'设备id已更新：{device_id}')
         js['DEVICE-ID'] = device_id
-        with open(DEVICE_FILE, 'w', encoding='UTF-8') as f:
-            json.dump(js, f, indent=4, ensure_ascii=False)
+        with NamedTemporaryFile("w", encoding="UTF-8", dir=DEVICE_FILE.parent, delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                json.dump(js, file, indent=4, ensure_ascii=False)
+                file.close()
+                temporary.replace(DEVICE_FILE)
+            finally:
+                temporary.unlink(missing_ok=True)
+        logger.info("自动报刀设备 ID 已更新")
     return device_id
 
 defaultHeaders = {

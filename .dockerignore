@@ -50,6 +50,12 @@ src/submodule/
 !src/submodule/
 !src/submodule/arcade-helper/
 !src/submodule/arcade-helper/**
+# AutoPCR runs as a separate service.
+src/submodule/autopcr/
+src/plugins/autopcr/_httpserver_asgi.py
+# MiSans is provided through runtime mounts.
+src/plugins/priconne/fonts/misans
+src/plugins/chiffon_bot/shared/render_templates/fonts/misans
 # 子模块放行后仍排除嵌套的开发环境、版本库及临时文件。
 **/.git
 **/.venv

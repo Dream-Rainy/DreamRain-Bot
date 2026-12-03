@@ -10,7 +10,10 @@ import re
 
 from nonebot import on_message, logger
 from nonebot.adapters import Bot, Event, Message
-from nonebot.params import CommandArg, EventPlainText
+from nonebot.params import CommandArg, EventPlainText, RawCommand
+
+from src.plugins.platform_adapter.context import get_message_id
+from src.plugin_routing import register_feature
 
 from ...shared.game.adapter import DomainAdapter
 from ...shared.handlers.generic_random_song import generic_random_song
@@ -18,6 +21,7 @@ from ...shared.handlers.generic_song_info import generic_song_info
 from ...integrations.lxns.client import lxns_client
 from ._reaction import ack_message
 from ._response import finish_with
+from .song_interaction import register_song_buttons
 
 
 def register_game_commands(
@@ -33,9 +37,12 @@ def register_game_commands(
         adapter: 该游戏的 ``DomainAdapter`` 实现。
     """
     gc = adapter.game_code
+    command_group = ".".join(group.basecmd)
+    feature = f"{command_group}.song"
 
     # ── help ──────────────────────────────────────────────────────────────
     help_cmd = group.command("help", force_whitespace=True)
+    register_feature(help_cmd, feature, stateless=True)
 
     @help_cmd.handle()
     async def _help():
@@ -44,9 +51,9 @@ def register_game_commands(
             extra = "".join(f"{line}\n" for line in extra_help_lines)
         await help_cmd.finish(
             f"[{adapter.display_name}] 帮助\n"
-            f"查询乐曲信息：/{gc}.song [歌曲名/ID]\n"
-            f"查询乐曲别名：/{gc}.alias [歌曲名/ID]\n"
-            f"随机乐曲：/{gc}.random [难度范围]\n"
+            f"查询乐曲信息：/{command_group}.song [歌曲名/ID]\n"
+            f"查询乐曲别名：/{command_group}.alias [歌曲名/ID]\n"
+            f"随机乐曲：/{command_group}.random [难度范围]\n"
             f"{extra}"
             f"  示例：13(定数13.0~13.5) / 13+(13.6~13.9)\n"
             f"       12-13 / 13.5 / 12-13+\n"
@@ -54,18 +61,22 @@ def register_game_commands(
 
     # ── song ──────────────────────────────────────────────────────────────
     song_cmd = group.command("song", force_whitespace=True)
+    register_feature(song_cmd, feature)
 
     @song_cmd.handle()
-    async def _song(bot: Bot, event: Event, args: Message = CommandArg()):
+    async def _song(bot: Bot, event: Event, args: Message = CommandArg(), command: str = RawCommand()):
         query = args.extract_plain_text().strip()
         if not query:
             await song_cmd.finish(f"查询条件不可以为空哟，例如：/{gc}.song 1")
         await ack_message(event, bot)
-        response = await generic_song_info(query, event.get_user_id(), event.message_id, adapter)
+        response = await generic_song_info(query, event.get_user_id(), get_message_id(event), adapter, song_command=command)
         await finish_with(response)
+
+    register_song_buttons(adapter, song_cmd)
 
     # ── alias ─────────────────────────────────────────────────────────────
     alias_cmd = group.command("alias", force_whitespace=True)
+    register_feature(alias_cmd, feature, stateless=True)
 
     @alias_cmd.handle()
     async def _alias(event: Event, args: Message = CommandArg()):
@@ -75,40 +86,49 @@ def register_game_commands(
 
         from .alias import alias_query_text
         from ...shared.bot_response import BotResponse
-        await finish_with(BotResponse(text=await alias_query_text(gc, query), reply_to=event.message_id))
+        await finish_with(BotResponse(text=await alias_query_text(gc, query), reply_to=get_message_id(event)))
 
     # ── random ────────────────────────────────────────────────────────────
     random_cmd = group.command("random", force_whitespace=True)
+    register_feature(random_cmd, feature, stateless=True)
 
     @random_cmd.handle()
     async def _random(bot: Bot, event: Event, args: Message = CommandArg()):
         range_str = args.extract_plain_text().strip() or None
         await ack_message(event, bot)
-        response = await generic_random_song(range_str, event.get_user_id(), event.message_id, adapter)
+        response = await generic_random_song(range_str, event.get_user_id(), get_message_id(event), adapter)
         await finish_with(response)
 
     # ── 自然语言随机查询 ──────────────────────────────────────────────────
-    _register_natural_random(group, adapter)
+    _register_natural_random(feature, adapter)
 
 
-def _register_natural_random(group, adapter: DomainAdapter) -> None:
+def _register_natural_random(feature, adapter: DomainAdapter) -> None:
     """注册该游戏的自然语言随机乐曲查询。"""
     gc = adapter.game_code
+    patterns = [(re.compile(pattern.regex, re.IGNORECASE), pattern.extract_range)
+                for pattern in adapter.natural_random_patterns]
+    if not patterns:
+        return
+
+    def matches(text: str) -> bool:
+        return any(regex.match(text.strip()) for regex, _ in patterns)
 
     natural = on_message(priority=10, block=False)
+    register_feature(natural, feature, message_match=matches, stateless=True)
 
     @natural.handle()
     async def _natural_random(bot: Bot, event: Event, plain_text: str = EventPlainText()):
         text = plain_text.strip()
 
-        for pattern in adapter.natural_random_patterns:
-            m = re.match(pattern.regex, text, re.IGNORECASE)
+        for regex, extract_range in patterns:
+            m = regex.match(text)
             if not m:
                 continue
 
-            range_str = pattern.extract_range(m)
+            range_str = extract_range(m)
 
             logger.info(f"[{gc}] 自然语言随机乐曲: {text!r} -> 难度: {range_str!r}")
             await ack_message(event, bot)
-            response = await generic_random_song(range_str, event.get_user_id(), event.message_id, adapter)
+            response = await generic_random_song(range_str, event.get_user_id(), get_message_id(event), adapter)
             await finish_with(response)

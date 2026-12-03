@@ -11,7 +11,7 @@ from tests.unit.test_maimai_player_handlers import _player
 
 
 @pytest.mark.parametrize("failed", [False, True])
-async def test_b50_matcher_sends_sdk_card_or_query_error(app, loaded_chiffon_bot, monkeypatch, failed):
+async def test_b50_matcher_sends_sdk_card_or_query_error(app, seeded_song_db, monkeypatch, failed):
     from src.plugins.chiffon_bot.app.commands import maimai
 
     domain = importlib.import_module("src.plugins.chiffon_bot.domains.maimai.handlers.b50")

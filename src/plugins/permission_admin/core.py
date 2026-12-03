@@ -16,6 +16,7 @@ from nonebot.internal.matcher import Matcher
 from nonebot.log import logger
 
 from src.plugins.platform_adapter.context import get_group_id, get_user_id
+from src.request_timing import timed_stage
 
 _RUN_PATCH_FLAG = "_dreamrain_perm_run_patched"
 _STORE_VERSION = 3
@@ -58,7 +59,10 @@ def normalize_group_whitelist(value: Any) -> set[int]:
     return {int(value)}
 
 
-def _group_id_from_event(event: Event) -> int | None:
+def _group_id_from_event(event: Event) -> int | str | None:
+    keys = getattr(event, "_dreamrain_legacy_keys", None)
+    if keys and keys.group:
+        return int(keys.group)
     return get_group_id(event)
 
 
@@ -349,7 +353,7 @@ class PermissionManager:
             )
         return rows
 
-    def is_context_allowed(self, plugin_id: str, user_id: int | None, group_id: int | None = None,
+    def is_context_allowed(self, plugin_id: str, user_id: int | str | None, group_id: int | str | None = None,
                            *, check_blacklist: bool = True) -> bool:
         """Check trusted HTTP identity without fabricating an adapter event."""
         with self._lock:
@@ -359,7 +363,9 @@ class PermissionManager:
             return entry is None or (user_id not in entry.blocked_users and group_id not in entry.blocked_groups)
 
     def _eval_plugin(self, plugin_id: str, event: Event) -> bool:
-        return self.is_context_allowed(plugin_id, get_user_id(event), _group_id_from_event(event), check_blacklist=False)
+        keys = getattr(event, "_dreamrain_legacy_keys", None)
+        uid = int(keys.qq) if keys and keys.qq and keys.qq.isdecimal() else get_user_id(event)
+        return self.is_context_allowed(plugin_id, uid, _group_id_from_event(event), check_blacklist=False)
 
     async def is_event_allowed(self, plugin_id: str | None, bot: Bot, event: Event) -> bool:
         if not plugin_id:
@@ -405,6 +411,65 @@ def load_permission_store() -> None:
     get_permission_manager().load_from_disk()
 
 
+async def matcher_event_allowed(matcher: Matcher | type[Matcher], bot: Bot, event: Event) -> bool:
+    """Check the same plugin, user and handler level for commands and their native button continuations."""
+    plugin_id = matcher.plugin_id
+    if not plugin_id or plugin_id == "permission_admin":
+        return True
+    mgr = get_permission_manager()
+    from nonebot.adapters.onebot.v11 import Event as OneBotEvent
+    from nonebot.adapters.qq import GroupMessageCreateEvent, C2CMessageCreateEvent
+    from nonebot.adapters.qq.event import InteractionCreateEvent
+    from src.platform_identity import ProviderKey
+    from src.plugins.platform_adapter import identity
+    from src.qq_identity import OfficialIdentity, resolve_event, store_ready
+    from .store import event_rules
+
+    keys = []
+    if store_ready():
+        if (isinstance(event, (GroupMessageCreateEvent, C2CMessageCreateEvent))
+                or (isinstance(event, InteractionCreateEvent) and event.chat_type in (1, 2))):
+            who = OfficialIdentity.from_event(bot, event)
+            legacy = await resolve_event(bot, event)
+            keys.append(ProviderKey.official(who, "user"))
+            if who.group:
+                keys.append(ProviderKey.official(who, "group"))
+            if legacy.qq:
+                keys.append(ProviderKey.onebot("user", legacy.qq))
+            if legacy.group:
+                keys.append(ProviderKey.onebot("group", legacy.group))
+        elif isinstance(event, OneBotEvent):
+            for kind, value in (("user", get_user_id(event)), ("group", get_group_id(event))):
+                if value is not None:
+                    keys.append(ProviderKey.onebot(kind, value))
+
+    if not await mgr.is_event_allowed(plugin_id, bot, event):
+        return False
+    from .privilege import PrivilegeLevel, resolve_user_level
+
+    level = resolve_user_level(event, mgr, bot)
+    if level == PrivilegeLevel.BLACK:
+        return False
+    levels = mgr.get_matcher_levels(plugin_id)
+    if keys:
+        async with identity.get_session() as session:
+            rules, configured_levels = await event_rules(session, plugin_id, keys)
+        if rules & {"blacklist", "blocked_users", "blocked_groups"}:
+            return False
+        if "whitelist" in rules:
+            level = max(level, PrivilegeLevel.WHITE)
+        levels.update(configured_levels)
+    if level == PrivilegeLevel.SUPERUSER:
+        return True
+    required = max((levels.get(handler.call.__name__, 0) for handler in matcher.handlers), default=0)
+    if (isinstance(event, InteractionCreateEvent) and event.chat_type == 1
+            and level == PrivilegeLevel.NORMAL and level < required <= PrivilegeLevel.OWNER):
+        member = await bot.get_group_member(group_openid=event.group_openid, member_openid=event.group_member_openid)
+        if member.member_openid == event.group_member_openid and not member.bot:
+            level = {"admin": PrivilegeLevel.ADMIN, "owner": PrivilegeLevel.OWNER}.get(member.member_role, level)
+    return level >= required
+
+
 async def _patched_matcher_run(
     self: Matcher,
     bot: Bot,
@@ -413,37 +478,10 @@ async def _patched_matcher_run(
     stack: Any = None,
     dependency_cache: Any = None,
 ) -> Any:
-    plugin_id = self.__class__.plugin_id
-    mgr = get_permission_manager()
-
-    if not await mgr.is_event_allowed(plugin_id, bot, event):
+    with timed_stage("plugin_guard", event=event):
+        allowed = await matcher_event_allowed(self, bot, event)
+    if not allowed:
         return
-
-    # 全局黑名单 / SUPERUSER 放行 / matcher 等级检查
-    if plugin_id and plugin_id != "permission_admin":
-        from .privilege import PrivilegeLevel, resolve_user_level
-
-        user_level = resolve_user_level(event, mgr, bot)
-
-        # 1. 全局黑名单
-        if user_level == PrivilegeLevel.BLACK:
-            return
-
-        # 2. SUPERUSER 跳过 matcher 等级检查
-        if user_level == PrivilegeLevel.SUPERUSER:
-            pass
-        else:
-            # 3. matcher 等级检查：取所有 handler 中配置的最高等级
-            handler_names = [h.call.__name__ for h in self.handlers]  # type: ignore[union-attr]
-            matcher_levels = mgr.get_matcher_levels(plugin_id)
-            required = 0
-            for name in handler_names:
-                lvl = matcher_levels.get(name)
-                if lvl is not None and lvl > required:
-                    required = lvl
-            if required > 0 and user_level < required:
-                return
-
     if _ORIGINAL_MATCHER_RUN is None:
         raise RuntimeError("permission_admin matcher run patch not initialized")
 

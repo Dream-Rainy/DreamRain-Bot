@@ -3,8 +3,12 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 from nonebot import get_driver, logger
 from nonebot.adapters import Bot as BaseBot, Event as BaseEvent
+from nonebot.adapters.qq import Bot as QQBot, GroupMessageCreateEvent
 from nonebot.message import event_preprocessor
 from nonebot_plugin_userinfo import UserInfo, get_user_info
+from nonebot_plugin_userinfo.image_source import ImageUrl
+
+from src.request_timing import mark_received, timed_stage
 
 from .config import config
 
@@ -134,4 +138,16 @@ async def cache_bot_info(bot: BaseBot, event: BaseEvent):
 async def _(bot: BaseBot, event: BaseEvent):
     if bot.self_id in bot_info_cache:
         return
-    await cache_bot_info(bot, event)
+    if isinstance(event, GroupMessageCreateEvent):
+        mark_received(event, "qq")
+    with timed_stage("bot_profile", event=event):
+        if isinstance(bot, QQBot):
+            # QQ has already populated this profile before dispatching events.
+            user = bot.self_info
+            bot_info_cache[bot.self_id] = UserInfo(
+                user_id=user.id,
+                user_name=user.username or "",
+                user_avatar=ImageUrl(url=user.avatar) if user.avatar else None,
+            )
+        else:
+            await cache_bot_info(bot, event)

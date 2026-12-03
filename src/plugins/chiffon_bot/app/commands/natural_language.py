@@ -15,8 +15,12 @@ from nonebot.log import logger
 from nonebot.params import EventPlainText
 from nonebot.rule import Rule
 
+from src.command_syntax import strip_command_start
+from src.plugin_routing import PilotFeature, RoutedPermission, register_feature
+from src.plugins.platform_adapter.context import get_message_id
+
 from ...integrations.lxns.client import lxns_client
-from ...shared.bot_response import BotResponse
+from ...shared.bot_response import BotResponse, CommandChoice
 from ...shared.game.adapter import DomainAdapter
 from ...shared.game.registry import iter_searchable_adapters
 from ...shared.handlers.generic_song_info import generic_song_info
@@ -24,8 +28,10 @@ from ...shared.search.catalog_search import search_song_with_audit
 from ._reaction import ack_message
 from ._response import finish_with, send_with
 from .arcade import query_arcade_artist, query_arcade_song, query_arcade_song_games
+from .song_interaction import register_arcade_song_buttons, send_arcade_song_keyboard
 
 _DISAMBIGUATION_TIMEOUT_SECONDS = 30
+_QUERY_LIMIT = 50
 
 _PRIORITY: dict[MatchType, int] = {
     MatchType.EXACT_ID: 0,
@@ -83,7 +89,9 @@ def _extract_song_query(text: str) -> str | None:
     for pattern in _SONG_PATTERNS:
         match = re.match(pattern, text)
         if match:
-            return match.group(1).strip()
+            query = match.group(1).strip()
+            if 1 <= len(query) <= _QUERY_LIMIT:
+                return query
     return None
 
 
@@ -92,7 +100,7 @@ def _extract_song_games_query(text: str) -> str | None:
         match = re.match(pattern, text, re.IGNORECASE)
         if match:
             query = match.group(1).strip().strip("《》「」『』“”\"'")
-            if query:
+            if 1 <= len(query) <= _QUERY_LIMIT:
                 return query
     return None
 
@@ -102,7 +110,7 @@ def _extract_artist_songs_query(text: str) -> tuple[str, str] | None:
     if not match:
         return None
     artist, game_code = match.group(1).strip(), match.group(2).strip().lower()
-    if not artist or not game_code:
+    if not (1 <= len(artist) <= _QUERY_LIMIT) or not game_code:
         return None
     return game_code, artist
 
@@ -136,10 +144,18 @@ def _extract_arcade_song_query(
     return game_code, query
 
 
+def _matches_natural_query(text: str) -> bool:
+    text = strip_command_start(text.strip()).lstrip()
+    return bool(
+        _extract_song_games_query(text) or _extract_artist_songs_query(text)
+        or _extract_arcade_song_query(text) or _extract_song_query(text)
+    )
+
+
 def _build_conflict_message(
     query: str,
     hits: list[_SearchHit],
-    message_id: int,
+    message_id: int | str | None,
 ) -> BotResponse:
     lines = ["在多个游戏中找到匹配，请回复序号或游戏名："]
 
@@ -215,6 +231,8 @@ def _register_choice_waiter(
     session_id: str,
     timeout_seconds: int,
     game_codes: list[str] | None = None,
+    initiating_bot: Bot | None = None,
+    feature: PilotFeature = "aliases",
 ) -> tuple[asyncio.Future[str], type[Matcher]]:
     future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     choice_tokens = {"取消", "cancel", *(game_codes or ())}
@@ -222,7 +240,9 @@ def _register_choice_waiter(
         if adapter.game_code in (game_codes or ()):
             choice_tokens.update(_choice_tokens(adapter))
 
-    async def is_same_conversation(event: Event) -> bool:
+    async def is_same_conversation(bot: Bot, event: Event) -> bool:
+        if initiating_bot and (bot.self_id, bot.adapter.get_name()) != (initiating_bot.self_id, initiating_bot.adapter.get_name()):
+            return False
         return not future.done() and event.get_user_id() == user_id and event.get_session_id() == session_id
 
     choice_matcher = on_message(
@@ -231,6 +251,12 @@ def _register_choice_waiter(
         block=False,
         expire_time=timedelta(seconds=timeout_seconds),
     )
+
+    from nonebot.adapters.qq import Bot as QQBot
+    if isinstance(initiating_bot, QQBot):
+        choice_matcher.permission = RoutedPermission(
+            choice_matcher.permission, {"qq"}, feature, native=True, continuation=True,
+        )
 
     @choice_matcher.handle()
     async def handle_choice(event: Event, matcher: Matcher):
@@ -252,42 +278,34 @@ def _register_choice_waiter(
 async def _wait_for_adapter_choice(
     *,
     event: Event,
+    initiating_bot: Bot,
     hits: list[_SearchHit],
     timeout_seconds: int = _DISAMBIGUATION_TIMEOUT_SECONDS,
     prompt: BotResponse | None = None,
 ) -> _SearchHit | None:
-    game_code = await _wait_for_game_choice(
-        event=event, game_codes=[hit.adapter.game_code for hit in hits],
-        timeout_seconds=timeout_seconds, prompt=prompt,
-    )
-    return next((hit for hit in hits if hit.adapter.game_code == game_code), None)
-
-
-async def _wait_for_game_choice(
-    *,
-    event: Event,
-    game_codes: list[str],
-    timeout_seconds: int = _DISAMBIGUATION_TIMEOUT_SECONDS,
-    prompt: BotResponse | None = None,
-) -> str | None:
     choice_text = await _wait_for_choice_text(
-        event=event, game_codes=game_codes, timeout_seconds=timeout_seconds, prompt=prompt,
+        event=event, initiating_bot=initiating_bot, game_codes=[hit.adapter.game_code for hit in hits],
+        timeout_seconds=timeout_seconds, prompt=prompt, feature="arcade.query",
     )
-    return _resolve_game_choice(choice_text, game_codes) if choice_text is not None else None
+    return _resolve_adapter_choice(choice_text, hits) if choice_text is not None else None
 
 
 async def _wait_for_choice_text(
     *,
     event: Event,
+    initiating_bot: Bot | None = None,
     game_codes: list[str] | None = None,
     timeout_seconds: int = _DISAMBIGUATION_TIMEOUT_SECONDS,
     prompt: BotResponse | None = None,
+    feature: PilotFeature = "aliases",
 ) -> str | None:
     future, matcher = _register_choice_waiter(
+        initiating_bot=initiating_bot,
         user_id=event.get_user_id(),
         session_id=event.get_session_id(),
         timeout_seconds=timeout_seconds,
         game_codes=game_codes,
+        feature=feature,
     )
     try:
         if prompt is not None:
@@ -303,11 +321,14 @@ async def _wait_for_choice_text(
         _destroy_matcher(matcher)
 
 
-async def _query_alias_song(song_query: str, event: Event) -> BotResponse:
+async def _query_alias_song(
+    song_query: str, event: Event, *, initiating_bot: Bot | None = None,
+) -> BotResponse | None:
+    message_id = get_message_id(event)
     resolution = await lxns_client.catalog.search_all(song_query)
     candidates = resolution.candidates
     if not candidates:
-        return BotResponse(text="未找到匹配的歌曲", reply_to=event.message_id)
+        return BotResponse(text="未找到匹配的歌曲", reply_to=message_id)
 
     adapters = {adapter.game_code: adapter for adapter in iter_searchable_adapters()}
     preferred = [c for c in candidates if c.game_code == resolution.inferred_game]
@@ -323,6 +344,7 @@ async def _query_alias_song(song_query: str, event: Event) -> BotResponse:
             (candidate.game_code, candidate.game_song_id) for candidate in choices
         ])
         lines = [f"找到 {len(groups)} 首匹配乐曲，请回复选项序号："]
+        keyboard_items = []
         number = 0
         for matches in groups.values():
             visible = matches[:len(choices) - number]
@@ -340,16 +362,25 @@ async def _query_alias_song(song_query: str, event: Event) -> BotResponse:
                 song_id = public_ids[(candidate.game_code, candidate.game_song_id)]
                 variant = f"（{candidate.title}）" if candidate.title != title else ""
                 options.append(f"{number}. {name} [{song_id}]{variant}")
+                keyboard_items.append(CommandChoice(
+                    key=f"{candidate.game_code}:catalog:{candidate.game_song_id}",
+                    title=name, label=f"[{name}] {candidate.title}", detail=f"[{song_id}]",
+                ))
             lines.append("  " + " / ".join(options))
-        if len(candidates) > len(choices):
-            lines.append(f"还有 {len(candidates) - len(choices)} 个收录，请缩小查询范围后重试。")
+        remaining = len(candidates) - len(choices)
+        footer = f"还有 {remaining} 个收录，请缩小查询范围后重试。" if remaining else ""
+        if footer:
+            lines.append(footer)
+        if await send_arcade_song_keyboard(initiating_bot, event, tuple(keyboard_items), footer):
+            return None
 
         choice = await _wait_for_choice_text(
-            event=event, prompt=BotResponse(text="\n".join(lines), reply_to=event.message_id),
+            event=event, initiating_bot=initiating_bot, feature="arcade.query",
+            prompt=BotResponse(text="\n".join(lines), reply_to=message_id),
             game_codes=list(dict.fromkeys(candidate.game_code for candidate in choices)),
         )
         if choice is None:
-            return BotResponse(text="选曲超时，已取消。", reply_to=event.message_id)
+            return BotResponse(text="选曲超时，已取消。", reply_to=message_id)
         selected = None
         if choice.isdecimal():
             if 1 <= int(choice) <= len(choices):
@@ -360,7 +391,7 @@ async def _query_alias_song(song_query: str, event: Event) -> BotResponse:
             if len(matches) == 1:
                 selected = matches[0]
         if selected is None:
-            return BotResponse(text="没有识别到唯一的歌曲选项，已取消。请重新查歌并回复列表序号。", reply_to=event.message_id)
+            return BotResponse(text="没有识别到唯一的歌曲选项，已取消。请重新查歌并回复列表序号。", reply_to=message_id)
         candidate = selected
         song_id = public_ids[(candidate.game_code, candidate.game_song_id)]
     else:
@@ -369,12 +400,14 @@ async def _query_alias_song(song_query: str, event: Event) -> BotResponse:
 
     adapter = adapters.get(candidate.game_code)
     if adapter is not None:
-        return await generic_song_info(song_id, event.get_user_id(), event.message_id, adapter)
-    return await query_arcade_song(candidate.game_code, song_id, event.message_id)
+        return await generic_song_info(song_id, event.get_user_id(), message_id, adapter)
+    return await query_arcade_song(candidate.game_code, song_id, message_id)
 
 
 def register_natural_language_commands() -> None:
     song_query_handler = on_message(priority=10, block=False)
+    register_feature(song_query_handler, "arcade.query", message_match=_matches_natural_query)
+    register_arcade_song_buttons(song_query_handler)
 
     @song_query_handler.handle()
     async def handle_cross_game_song_query(
@@ -382,24 +415,22 @@ def register_natural_language_commands() -> None:
         event: Event,
         plain_text: str = EventPlainText(),
     ):
-        text = plain_text.strip()
+        text = strip_command_start(plain_text.strip()).lstrip()
+        message_id = get_message_id(event)
         song_games_query = _extract_song_games_query(text)
-        if song_games_query and len(song_games_query) <= 50:
+        if song_games_query:
             await ack_message(event, bot)
             logger.info(f"[NL] arcade-songs 游戏查询: {song_games_query!r}")
             await finish_with(
-                await query_arcade_song_games(song_games_query, event.message_id)
+                await query_arcade_song_games(song_games_query, message_id)
             )
 
         artist_songs_query = _extract_artist_songs_query(text)
         if artist_songs_query is not None:
             game_code, artist = artist_songs_query
-            if len(artist) <= 50:
-                await ack_message(event, bot)
-                logger.info(f"[NL] arcade-songs 曲师查询: {game_code} {artist!r}")
-                await finish_with(
-                    await query_arcade_artist(game_code, artist, event.message_id)
-                )
+            await ack_message(event, bot)
+            logger.info(f"[NL] arcade-songs 曲师查询: {game_code} {artist!r}")
+            await finish_with(await query_arcade_artist(game_code, artist, message_id))
 
         arcade_query = _extract_arcade_song_query(text)
         if arcade_query is not None:
@@ -410,19 +441,21 @@ def register_natural_language_commands() -> None:
             game_code, query = arcade_query
             await ack_message(event, bot)
             logger.info(f"[NL] arcade-songs 查歌: {game_code} {query!r}")
-            await finish_with(await query_arcade_song(game_code, query, event.message_id))
+            await finish_with(await query_arcade_song(game_code, query, message_id))
 
         song_query = _extract_song_query(text)
 
-        if not song_query or not (1 <= len(song_query) <= 50):
+        if not song_query:
             return
 
         if lxns_client.catalog.aliases_enabled:
             await ack_message(event, bot)
             try:
-                response = await _query_alias_song(song_query, event)
+                response = await _query_alias_song(song_query, event, initiating_bot=bot)
             except Exception as exc:
-                response = BotResponse(text=f"跨游戏查歌失败：{exc}", reply_to=event.message_id)
+                response = BotResponse(text=f"跨游戏查歌失败：{exc}", reply_to=message_id)
+            if response is None:
+                await song_query_handler.finish()
             await finish_with(response)
 
         adapters = iter_searchable_adapters()
@@ -437,8 +470,6 @@ def register_natural_language_commands() -> None:
         hits = [hit for hit in raw_hits if hit is not None]
 
         user_id = event.get_user_id()
-        message_id = event.message_id
-
         if not hits:
             await finish_with(BotResponse(text="未找到匹配的歌曲", reply_to=message_id))
 
@@ -462,8 +493,19 @@ def register_natural_language_commands() -> None:
                 for hit in best_hits
             )
         )
+        keyboard_items = []
+        for hit in best_hits[:10]:
+            result = hit.best
+            name = hit.adapter.display_name
+            namespace = "catalog" if getattr(result.song_data, "catalog_only", False) else "id"
+            keyboard_items.append(CommandChoice(
+                key=f"{hit.adapter.game_code}:{namespace}:{result.song_id}",
+                title=name, label=f"[{name}] {result.title}", detail=f"[{result.song_id}]",
+            ))
+        if await send_arcade_song_keyboard(bot, event, tuple(keyboard_items)):
+            await song_query_handler.finish()
         selected = await _wait_for_adapter_choice(
-            event=event, hits=best_hits,
+            event=event, initiating_bot=bot, hits=best_hits,
             prompt=_build_conflict_message(song_query, best_hits, message_id),
         )
         if selected is None:

@@ -113,17 +113,6 @@ async def fortune_check() -> None:
     if not fortune_config.fortune_path.exists():
         fortune_config.fortune_path.mkdir(parents=True, exist_ok=True)
 
-    """Check fonts"""
-    fonts_path: Path = fortune_config.fortune_path / "font"
-    if not fonts_path.exists():
-        fonts_path.mkdir(parents=True, exist_ok=True)
-
-    if not (fonts_path / "Mamelon.otf").exists():
-        raise ResourceError("Resource Mamelon.otf is missing! Please check!")
-
-    if not (fonts_path / "sakura.ttf").exists():
-        raise ResourceError("Resource sakura.ttf is missing! Please check!")
-
     """
 		Try to get the latest copywriting from the repository.
 	"""

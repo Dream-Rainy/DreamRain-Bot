@@ -62,21 +62,8 @@ async def init(*, db_url: str | None = None, db_settings: dict | None = None):
     # 先初始化 Tortoise 连接（但不生成 schema）
     await Tortoise.init(config)
     
-    # 在生成 schema 之前先执行数据库迁移
-    # 这样可以确保所有必要的表结构变更都已完成
-    try:
-        from .migrations import auto_migrate
-        migrated = await auto_migrate(silent=True)
-        
-        # 如果执行了迁移，说明是从旧版本升级，不需要 generate_schemas
-        # 如果没有执行迁移，说明是新数据库或已是最新版本，需要 generate_schemas 确保表存在
-        if not migrated:
-            # 数据库已是最新版本，生成缺失的表（如果有）
-            await Tortoise.generate_schemas()
-    except Exception as e:
-        print(f"Warning: Auto migration failed, falling back to generate_schemas: {e}")
-        traceback.print_exc()
-        # 如果迁移失败，回退到生成 schema（保持向后兼容）
+    from .migrations import auto_migrate
+    if not await auto_migrate(silent=True):
         await Tortoise.generate_schemas()
 
     await migrate_tortoise_account_store_v2()

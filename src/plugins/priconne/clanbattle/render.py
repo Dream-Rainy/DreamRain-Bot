@@ -1,16 +1,63 @@
 """会战报表共用的蓝白表格布局。"""
 
 import re
+from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-from ..compat.convert2img import _load_font
+from src.request_timing import timed_stage
+
+from ..compat import convert2img
 from ..compat.util import pic2b64
 
 
+_MIDDLE_DOT = "・"
+_DOT_FONT_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "chiffon_bot/shared/render_templates/fonts/SourceHanSansCN-VF.ttf"
+)
+
+
+class _ReportFont:
+    def __init__(self, size):
+        self._font = convert2img._load_font(size)
+        self._uses_misans = getattr(self._font, "path", None) == str(convert2img.MISANS_FONT_PATH)
+        self._dot_font = None
+
+    def _runs_with_dot(self, text):
+        if self._dot_font is None:
+            font = ImageFont.truetype(_DOT_FONT_PATH, self._font.size)
+            font.set_variation_by_name("Regular")
+            self._dot_font = font
+        for index, part in enumerate(text.split(_MIDDLE_DOT)):
+            if index:
+                yield _MIDDLE_DOT, self._dot_font
+            if part:
+                yield part, self._font
+
+    def getlength(self, text):
+        if self._uses_misans and _MIDDLE_DOT in text:
+            return sum(font.getlength(part) for part, font in self._runs_with_dot(text))
+        return self._font.getlength(text)
+
+    def draw(self, draw, position, text, *, fill):
+        if not self._uses_misans or _MIDDLE_DOT not in text:
+            draw.text(position, text, font=self._font, fill=fill)
+            return
+        x, y = position
+        # Use the MiSans baseline for both faces even when their ascents differ.
+        baseline = y + self._font.getmetrics()[0]
+        for part, font in self._runs_with_dot(text):
+            draw.text((x, baseline), part, font=font, anchor="ls", fill=fill)
+            x += font.getlength(part)
+
+
 def _wrapped(value, width, font):
+    value = str(value)
+    if "\n" not in value and font.getlength(value) <= width:
+        return [value]
     result, line = [], ""
-    for word in re.findall(r"[A-Za-z0-9]+(?:[.:/–-][A-Za-z0-9]+)*%?|[^A-Za-z0-9]", str(value)):
+    for word in re.findall(r"[A-Za-z0-9]+(?:[.:/–-][A-Za-z0-9]+)*%?|[^A-Za-z0-9]", value):
         if word == "\n" or (line and font.getlength(line + word) > width):
             result.append(line)
             line = ""
@@ -64,12 +111,12 @@ def _draw_cell(draw, cell, x, y, width, height, fonts, centered=False):
             draw.rounded_rectangle((x, top - 2, x + available, top + len(cell["lines"]) * 32),
                                    radius=8, fill=background)
         for index, line in enumerate(cell["lines"]):
-            draw.text((x + (available - fonts[25].getlength(line)) / 2, top + index * 32 - 1),
-                      line, font=fonts[25], fill=color)
+            fonts[25].draw(draw, (x + (available - fonts[25].getlength(line)) / 2, top + index * 32 - 1),
+                           line, fill=color)
         detail_y = top + len(cell["lines"]) * 32 + 2
         for index, line in enumerate(cell["detail"]):
-            draw.text((x + (available - fonts[18].getlength(line)) / 2, detail_y + index * 22),
-                      line, font=fonts[18], fill="#53647B")
+            fonts[18].draw(draw, (x + (available - fonts[18].getlength(line)) / 2, detail_y + index * 22),
+                           line, fill="#53647B")
         return
     if cell["type"] == "tags":
         value = cell["value"]
@@ -78,11 +125,11 @@ def _draw_cell(draw, cell, x, y, width, height, fonts, centered=False):
             draw.rounded_rectangle((x + tx, top + ty, x + tx + tw, top + ty + th), radius=9,
                                    fill=color if value.get("filled") else "#F5F8FC", outline=color, width=2)
             for index, line in enumerate(lines):
-                draw.text((x + tx + 12, top + ty + 5 + index * 38), line,
-                          font=fonts[cell["size"]], fill="white" if value.get("filled") else color)
+                fonts[cell["size"]].draw(draw, (x + tx + 12, top + ty + 5 + index * 38), line,
+                                        fill="white" if value.get("filled") else color)
         return
     for index, line in enumerate(cell["lines"]):
-        draw.text((x, top + index * 33), line, font=fonts[23], fill="#172B4D")
+        fonts[23].draw(draw, (x, top + index * 33), line, fill="#172B4D")
     if cell["type"] == "hp":
         value = cell["value"]
         bar_y, bar_width = top + len(cell["lines"]) * 33 + 3, width - 28
@@ -91,12 +138,12 @@ def _draw_cell(draw, cell, x, y, width, height, fonts, centered=False):
         if ratio:
             draw.rounded_rectangle((x, bar_y, x + max(3, bar_width * ratio), bar_y + 17), radius=8, fill=value["color"])
         for index, line in enumerate(cell["caption"]):
-            draw.text((x, bar_y + 26 + index * 29), line, font=fonts[20], fill="#53647B")
+            fonts[20].draw(draw, (x, bar_y + 26 + index * 29), line, fill="#53647B")
 
 
 def _report_canvas(title, metadata, cards, sections, note):
     width, ink, muted, blue = 1440, "#172B4D", "#53647B", "#245BBA"
-    fonts = {size: _load_font(size) for size in (18, 20, 21, 22, 23, 25, 30, 34, 38)}
+    fonts = {size: _ReportFont(size) for size in (18, 20, 21, 22, 23, 25, 30, 34, 38)}
     layouts = []
     content_y = 280 if cards else 156
     height = content_y
@@ -113,7 +160,7 @@ def _report_canvas(title, metadata, cards, sections, note):
     draw = ImageDraw.Draw(canvas)
 
     def text(x, y, value, size=23, color=ink):
-        draw.text((x, y), str(value), font=fonts[size], fill=color)
+        fonts[size].draw(draw, (x, y), str(value), fill=color)
 
     draw.rectangle((0, 0, width, 130), fill=ink)
     text(40, 26, title, 38, "#FFFFFF")
@@ -153,11 +200,14 @@ def _report_canvas(title, metadata, cards, sections, note):
 
 
 def _report_image(title, metadata, cards, sections, note):
-    return f"[CQ:image,file={pic2b64(_report_canvas(title, metadata, cards, sections, note))}]"
+    with timed_stage("render_canvas"):
+        canvas = _report_canvas(title, metadata, cards, sections, note)
+    with timed_stage("render_encode"):
+        return f"[CQ:image,file={pic2b64(canvas)}]"
 
 
 def _range_columns_image(title, metadata, caption, columns, note):
-    fonts = {size: _load_font(size) for size in (20, 22, 23, 25)}
+    fonts = {size: _ReportFont(size) for size in (20, 22, 23, 25)}
     colors = ("#245BBA", "#3E6EA5", "#536E90", "#667386")
     layouts, bottom = [], 0
     for column in columns:
@@ -181,49 +231,49 @@ def _range_columns_image(title, metadata, caption, columns, note):
     header = _report_canvas(title, metadata, [], [], "")
     canvas.paste(header.crop((0, 0, 1440, 130)), (0, 0))
     draw = ImageDraw.Draw(canvas)
-    draw.text((40, 151), caption, font=fonts[23], fill="#53647B")
+    fonts[23].draw(draw, (40, 151), caption, fill="#53647B")
     for index, (column, cards) in enumerate(zip(columns, layouts)):
         x, y = 40 + index * 275, 276
         draw.rounded_rectangle((x, 190, x + 260, 262), radius=12, fill="#E5EBF6")
-        draw.text((x + 16, 198), column["title"], font=fonts[25], fill="#245BBA")
-        draw.text((x + 16, 233), column["subtitle"], font=fonts[20], fill="#53647B")
+        fonts[25].draw(draw, (x + 16, 198), column["title"], fill="#245BBA")
+        fonts[20].draw(draw, (x + 16, 233), column["subtitle"], fill="#53647B")
         if not cards:
             draw.rounded_rectangle((x, y, x + 260, y + 68), radius=12, fill="white")
-            draw.text((x + 16, y + 20), "暂无样本", font=fonts[23], fill="#667386")
+            fonts[23].draw(draw, (x + 16, y + 20), "暂无样本", fill="#667386")
         for group_index, (heading, count, badge, members, height) in enumerate(cards):
             color = colors[group_index]
             draw.rounded_rectangle((x, y, x + 260, y + height), radius=12, fill="white", outline="#DCE5F2")
             draw.rounded_rectangle((x, y + 12, x + 4, y + height - 12), radius=2, fill=color)
             for line_index, line in enumerate(heading):
-                draw.text((x + 16, y + 14 + line_index * 31), line, font=fonts[22], fill=color)
+                fonts[22].draw(draw, (x + 16, y + 14 + line_index * 31), line, fill=color)
             draw.rounded_rectangle((x + 244 - badge, y + 14, x + 244, y + 42), radius=7, fill="#EEF3FB")
-            draw.text((x + 252 - badge, y + 13), count, font=fonts[20], fill=color)
+            fonts[20].draw(draw, (x + 252 - badge, y + 13), count, fill=color)
             line_y = y + 16 + len(heading) * 31 + 14
             for lines, sample in members:
-                draw.text((x + 244 - fonts[20].getlength(sample), line_y + 2), sample,
-                          font=fonts[20], fill="#667386")
+                fonts[20].draw(draw, (x + 244 - fonts[20].getlength(sample), line_y + 2), sample,
+                               fill="#667386")
                 for line in lines:
-                    draw.text((x + 16, line_y), line, font=fonts[23], fill="#172B4D")
+                    fonts[23].draw(draw, (x + 16, line_y), line, fill="#172B4D")
                     line_y += 32
                 line_y += 5
             y += height + 14
     for index, line in enumerate(notes):
-        draw.text((40, bottom + 24 + index * 28), line, font=fonts[20], fill="#53647B")
+        fonts[20].draw(draw, (40, bottom + 24 + index * 28), line, fill="#53647B")
     return f"[CQ:image,file={pic2b64(canvas)}]"
 
 
 def _chart_report_image(title, metadata, cards, label, chart, note):
     header = _report_canvas(title, metadata, cards, [], "")
-    font = _load_font(22)
+    font = _ReportFont(22)
     notes = _wrapped(note, 1330, font)
     y = 344 + chart.height + 20
     canvas = Image.new("RGB", (1440, y + len(notes) * 33 + 24), "#F5F6F9")
     canvas.paste(header.crop((0, 0, 1440, 280)), (0, 0))
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle((40, 280, 1400, 332), radius=10, fill="#172B4D")
-    draw.text((58, 291), label, font=_load_font(25), fill="white")
+    _ReportFont(25).draw(draw, (58, 291), label, fill="white")
     canvas.paste(chart, (40, 344))
     for line in notes:
-        draw.text((44, y), line, font=font, fill="#53647B")
+        font.draw(draw, (44, y), line, fill="#53647B")
         y += 33
     return f"[CQ:image,file={pic2b64(canvas)}]"

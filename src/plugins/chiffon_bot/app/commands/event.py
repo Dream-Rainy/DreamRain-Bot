@@ -10,6 +10,10 @@ from nonebot.permission import SUPERUSER
 from nonebot.log import logger
 
 from arcade_helper.users import PlatformIdentity
+from nonebot.adapters.qq import GroupMessageCreateEvent, C2CMessageCreateEvent
+from src.plugin_routing import register_feature
+from src.qq_identity import business_user, business_group, official_superuser
+from src.plugins.platform_adapter.context import get_message_id
 
 from ...infra.db.models import Event as DbEvent, Team
 from ...domains.score_validator import format_song_key
@@ -20,14 +24,11 @@ from ._response import finish_with, send_with
 
 
 def _group_id_from_event(event: BotEvent) -> str | None:
-    raw = getattr(event, "group_id", None)
-    if raw is None:
-        return None
-    return str(raw)
+    return business_group(event)
 
 
 def _is_group_event(event: BotEvent) -> bool:
-    return getattr(event, "group_id", None) is not None
+    return business_group(event) is not None
 
 
 async def _ensure_chiffon_user_for_qq(qq: str):
@@ -43,12 +44,16 @@ async def _qq_account_key_for_user_id(user_id: int) -> str | None:
 
 async def is_admin(bot: Bot, event: BotEvent) -> bool:
     """检查用户是否为管理员或 SUPERUSER"""
+    if isinstance(event, GroupMessageCreateEvent):
+        return event.author.member_role in {"admin", "owner"}
+    if isinstance(event, C2CMessageCreateEvent):
+        return official_superuser(bot, event)
     if await SUPERUSER(bot, event):
         return True
 
     group_id = _group_id_from_event(event)
     if group_id is not None:
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         try:
             member_info = await bot.get_group_member_info(group_id=group_id, user_id=int(user_id))
             role = member_info.get("role", "member")
@@ -89,7 +94,7 @@ async def get_current_or_prompt_event(event: BotEvent, event_name: str | None = 
     # 获取当前群号（如果在群聊中）
     current_group_id = None
     if _is_group_event(event):
-        current_group_id = str(event.group_id)
+        current_group_id = business_group(event)
     
     # 如果指定了赛事名，查询并检查访问权限
     if event_name:
@@ -131,7 +136,7 @@ async def query_event_rank(event_name: str, event: BotEvent, send_func, finish_f
     # 获取当前群号
     current_group_id = None
     if _is_group_event(event):
-        current_group_id = str(event.group_id)
+        current_group_id = business_group(event)
     
     # 查询赛事
     target_event = await DbEvent.get_or_none(name=event_name)
@@ -222,10 +227,23 @@ async def query_event_rank(event_name: str, event: BotEvent, send_func, finish_f
     return True
 
 
+def register_suspended_event_commands(event_group):
+    async def paused():
+        await finish_with(BotResponse(text="赛事已暂停，历届队伍和成绩已保留。"))
+
+    for name in ("help", "create", "list", "bind", "unbind", "rank", "songs", "submit",
+                 "team.create", "team.join", "team.leave", "team.rename", "team.delete", "team.list", "team.info"):
+        aliases = {name.replace(".", " ")} if name.startswith("team.") else set()
+        matcher = event_group.command(name, aliases=aliases, force_whitespace=True)
+        register_feature(matcher, "events", native=True)
+        matcher.append_handler(paused)
+
+
 def register_event_commands(event_group):
     """注册赛事管理相关命令"""
 
     help_command = event_group.command("help", force_whitespace=True)
+    register_feature(help_command, "events")
 
     @help_command.handle()
     async def handle_help(event: BotEvent):
@@ -253,13 +271,14 @@ def register_event_commands(event_group):
 
     # 创建赛事（仅管理员/SUPERUSER）
     create_command = event_group.command("create", force_whitespace=True)
+    register_feature(create_command, "events")
 
     @create_command.handle()
     async def handle_create_event(bot: Bot, event: BotEvent, args: Message = CommandArg()):
         # 权限检查
         if not await is_admin(bot, event):
             await create_command.finish("只有管理员或 SUPERUSER 才能创建赛事")
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         text = args.extract_plain_text().strip()
 
         if not text:
@@ -303,7 +322,7 @@ def register_event_commands(event_group):
         # 获取群号（如果在群聊中）
         group_id = None
         if _is_group_event(event):
-            group_id = str(event.group_id)
+            group_id = business_group(event)
 
         # 创建赛事
         user = await _ensure_chiffon_user_for_qq(user_id)
@@ -330,13 +349,14 @@ def register_event_commands(event_group):
 
     # 列出所有赛事
     list_command = event_group.command("list", force_whitespace=True)
+    register_feature(list_command, "events")
 
     @list_command.handle()
     async def handle_list_events(event: BotEvent):
         # 获取当前群号（如果在群聊中）
         group_id = None
         if _is_group_event(event):
-            group_id = str(event.group_id)
+            group_id = business_group(event)
         
         # 只显示当前群聊的赛事
         if group_id:
@@ -369,6 +389,7 @@ def register_event_commands(event_group):
 
     # 绑定次群（仅管理员/SUPERUSER）
     bind_command = event_group.command("bind", force_whitespace=True)
+    register_feature(bind_command, "events")
 
     @bind_command.handle()
     async def handle_bind_group(bot: Bot, event: BotEvent, args: Message = CommandArg()):
@@ -380,7 +401,7 @@ def register_event_commands(event_group):
         if not _is_group_event(event):
             await bind_command.finish("该命令只能在群聊中使用")
         
-        current_group_id = str(event.group_id)
+        current_group_id = business_group(event)
         event_name = args.extract_plain_text().strip()
 
         if not event_name:
@@ -413,6 +434,7 @@ def register_event_commands(event_group):
 
     # 解绑次群（仅管理员/SUPERUSER）
     unbind_command = event_group.command("unbind", force_whitespace=True)
+    register_feature(unbind_command, "events")
 
     @unbind_command.handle()
     async def handle_unbind_group(bot: Bot, event: BotEvent, args: Message = CommandArg()):
@@ -424,7 +446,7 @@ def register_event_commands(event_group):
         if not _is_group_event(event):
             await unbind_command.finish("该命令只能在群聊中使用")
         
-        current_group_id = str(event.group_id)
+        current_group_id = business_group(event)
         event_name = args.extract_plain_text().strip()
 
         if not event_name:
@@ -453,13 +475,14 @@ def register_event_commands(event_group):
 
     # 创建队伍（仅管理员/SUPERUSER）
     team_create_command = event_group.command("team.create", aliases={"team create"}, force_whitespace=True)
+    register_feature(team_create_command, "events")
 
     @team_create_command.handle()
     async def handle_create_team(bot: Bot, event: BotEvent, args: Message = CommandArg()):
         # 权限检查
         if not await is_admin(bot, event):
             await team_create_command.finish("只有管理员或 SUPERUSER 才能创建队伍")
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         text = args.extract_plain_text().strip()
 
         if not text:
@@ -499,7 +522,7 @@ def register_event_commands(event_group):
         # 检查赛事是否存在并验证主群权限
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         target_event = await DbEvent.get_or_none(name=event_name)
         
@@ -555,10 +578,11 @@ def register_event_commands(event_group):
 
     # 加入队伍
     team_join_command = event_group.command("team.join", aliases={"team join"}, force_whitespace=True)
+    register_feature(team_join_command, "events")
 
     @team_join_command.handle()
     async def handle_join_team(event: BotEvent, args: Message = CommandArg()):
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         team_name = args.extract_plain_text().strip()
 
         if not team_name:
@@ -567,7 +591,7 @@ def register_event_commands(event_group):
         # 检查队伍是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         team = await Team.filter(name=team_name).prefetch_related("members", "event").first()
         
@@ -603,15 +627,16 @@ def register_event_commands(event_group):
         await team.members.add(user)  # type: ignore
         await finish_with(BotResponse(
             text=f" 成功加入队伍 '{team_name}'！",
-            reply_to=event.message_id,
+            reply_to=get_message_id(event),
         ))
 
     # 退出队伍
     team_leave_command = event_group.command("team.leave", aliases={"team leave"}, force_whitespace=True)
+    register_feature(team_leave_command, "events")
 
     @team_leave_command.handle()
     async def handle_leave_team(event: BotEvent, args: Message = CommandArg()):
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         team_name = args.extract_plain_text().strip()
 
         if not team_name:
@@ -620,7 +645,7 @@ def register_event_commands(event_group):
         # 检查队伍是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         team = await Team.filter(name=team_name).prefetch_related("members", "event").first()
         
@@ -644,15 +669,16 @@ def register_event_commands(event_group):
         await team.members.remove(user)  # type: ignore
         await finish_with(BotResponse(
             text=f" 已退出队伍 '{team_name}'",
-            reply_to=event.message_id,
+            reply_to=get_message_id(event),
         ))
 
     # 改名队伍（队长/管理员）
     team_rename_command = event_group.command("team.rename", aliases={"team rename"}, force_whitespace=True)
+    register_feature(team_rename_command, "events")
 
     @team_rename_command.handle()
     async def handle_rename_team(bot: Bot, event: BotEvent, args: Message = CommandArg()):
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         text = args.extract_plain_text().strip()
 
         if not text:
@@ -668,7 +694,7 @@ def register_event_commands(event_group):
         # 检查旧队伍是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         team = await Team.filter(name=old_name).prefetch_related("created_by", "event").first()
         
@@ -708,10 +734,11 @@ def register_event_commands(event_group):
 
     # 删除队伍（队长/管理员）
     team_delete_command = event_group.command("team.delete", aliases={"team delete"}, force_whitespace=True)
+    register_feature(team_delete_command, "events")
 
     @team_delete_command.handle()
     async def handle_delete_team(bot: Bot, event: BotEvent, args: Message = CommandArg()):
-        user_id = event.get_user_id()
+        user_id = business_user(event)
         team_name = args.extract_plain_text().strip()
 
         if not team_name:
@@ -720,7 +747,7 @@ def register_event_commands(event_group):
         # 检查队伍是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         team = await Team.filter(name=team_name).prefetch_related("created_by", "event", "members").first()
         
@@ -759,6 +786,7 @@ def register_event_commands(event_group):
 
     # 队伍列表
     team_list_command = event_group.command("team.list", aliases={"team list"}, force_whitespace=True)
+    register_feature(team_list_command, "events")
 
     @team_list_command.handle()
     async def handle_team_list(event: BotEvent, args: Message = CommandArg()):
@@ -812,6 +840,7 @@ def register_event_commands(event_group):
 
     # 查看队伍信息
     team_info_command = event_group.command("team.info", aliases={"team info"}, force_whitespace=True)
+    register_feature(team_info_command, "events")
 
     @team_info_command.handle()
     async def handle_team_info(event: BotEvent, args: Message = CommandArg()):
@@ -823,7 +852,7 @@ def register_event_commands(event_group):
         # 检查队伍是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         team = await Team.filter(name=team_name).prefetch_related("members", "event").first()
         
@@ -890,6 +919,7 @@ def register_event_commands(event_group):
 
     # 查看排名（自动更新成绩）
     rank_command = event_group.command("rank", force_whitespace=True)
+    register_feature(rank_command, "events")
 
     @rank_command.handle()
     async def handle_rank(event: BotEvent, args: Message = CommandArg()):
@@ -918,6 +948,7 @@ def register_event_commands(event_group):
 
     # 设置课题曲（仅管理员/SUPERUSER）
     songs_command = event_group.command("songs", force_whitespace=True)
+    register_feature(songs_command, "events")
 
     @songs_command.handle()
     async def handle_set_songs(bot: Bot, event: BotEvent, args: Message = CommandArg()):
@@ -942,7 +973,7 @@ def register_event_commands(event_group):
         # 检查赛事是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         target_event = await DbEvent.get_or_none(name=event_name)
         
@@ -988,6 +1019,7 @@ def register_event_commands(event_group):
 
     # 手动提交成绩（仅管理员/SUPERUSER）
     submit_command = event_group.command("submit", force_whitespace=True)
+    register_feature(submit_command, "events")
 
     @submit_command.handle()
     async def handle_submit_score(bot: Bot, event: BotEvent, args: Message = CommandArg()):
@@ -1027,7 +1059,7 @@ def register_event_commands(event_group):
         # 检查赛事是否存在
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         
         target_event = await DbEvent.get_or_none(name=event_name)
         
@@ -1156,7 +1188,7 @@ def register_event_rank_matcher():
         # 检查是否为主群（自然语言匹配只在主群生效）
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         if not is_primary_group(target_event, current_group_id):
             return
         
@@ -1189,7 +1221,7 @@ def register_event_rank_matcher():
         # 检查是否为主群（自然语言匹配只在主群生效）
         current_group_id = None
         if _is_group_event(event):
-            current_group_id = str(event.group_id)
+            current_group_id = business_group(event)
         if not is_primary_group(target_event, current_group_id):
             return
         

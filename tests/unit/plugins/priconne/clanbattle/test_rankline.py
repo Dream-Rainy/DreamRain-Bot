@@ -118,13 +118,21 @@ async def test_muted_broadcast_discards_ordinary_messages_but_keeps_direct_notif
     assert sent == ["预约通知", "监控已关闭", "新伤害"]
 
 
-async def test_final_push_unions_subscribers_and_monitors_retries_failure_and_survives_reload(ranking, monkeypatch):
+async def test_final_push_unions_subscribers_and_monitors_retries_failure_and_survives_reload(ranking, monkeypatch, uuid_storage):
     cb, _, period = ranking
     from src.plugins.permission_admin import core
     cb._push_settings = {"1": {"rankline": True, "self_id": "10", "broadcast": False},
                          "2": {"rankline": True, "self_id": "10"},
                          "3": {"rankline": True, "self_id": "10"}}
-    cb.run_group.update({1: {"qq_id": 7, "self_id": "10"}, 4: {"qq_id": 8, "self_id": "10"}})
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.priconne import monitor_accounts
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "test-key")
+    for number in (1, 4):
+        async with uuid_storage.begin() as db:
+            owner = await resolve(db, ProviderKey.onebot("user", number + 7))
+            room = await resolve(db, ProviderKey.onebot("group", number))
+        await monitor_accounts.bind(owner, {}, str(number + 100), "test-token")
+        await monitor_accounts.configure(room, owner, period.id, "10")
     sent, fail, now = [], [True], [period.end - 301]
     async def schedule(**kwargs):
         return period

@@ -13,7 +13,15 @@ from nonebot import get_driver, get_plugin_config, logger, on_message
 from nonebot.adapters import Bot as BaseBot, Event as BaseEvent
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageEvent, MessageSegment
 from nonebot.matcher import Matcher
-from nonebot.params import EventPlainText
+from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent, MessageSegment as QQSegment
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.legacy import command_text
+from src.plugins.platform_adapter import identity
+from src.platform_identity import IdentityConflict, ProviderAlias, active
+from sqlalchemy import select
+from . import operations
+from src.plugins.platform_adapter.sender import send_to_event
+from src.qq_identity import BindingError, OfficialIdentity, legacy_user, official_superuser
 from nonebot.permission import SUPERUSER
 from nonebot.rule import Rule
 from PIL import Image, ImageDraw, ImageFont
@@ -26,7 +34,6 @@ config = get_plugin_config(Config)
 prefix = config.autopcr_prefix
 address = config.autopcr_public_base_url
 remote = AutopcrRemoteClient(config)
-ACTIVE_GROUPS: set[str] = set()
 
 sv_help = f"""
 - {prefix}配置日常 一切的开始
@@ -141,14 +148,17 @@ class BotEvent:
     async def call_action(self, action: str, **kwargs: Any) -> dict[str, Any]: ...
 
 
+DailyMessage = MessageEvent | C2CMessageCreateEvent | GroupMessageCreateEvent
+
+
 class NoneBotEvent(BotEvent):
-    def __init__(self, bot: BaseBot, event: MessageEvent, matcher: Matcher, *, message: Message | None = None, raw_message: str | None = None):
+    def __init__(self, bot: BaseBot, event: DailyMessage, matcher: Matcher, *, message: Message | None = None, raw_message: str | None = None):
         self.bot = bot
         self.event = event
         self.matcher = matcher
-        self.user_id = str(event.get_user_id())
-        self._group_id = str(getattr(event, "group_id", ""))
-        self.at_sb: list[str] = []
+        self.subjects = None
+        self.group_account = False
+        self._target = None
         self._message: list[str] = []
         self._raw_message = raw_message if raw_message is not None else event.get_plaintext()
         self._image: list[str] = []
@@ -157,9 +167,7 @@ class NoneBotEvent(BotEvent):
         for segment in msg:
             seg_type = getattr(segment, "type", "")
             data = getattr(segment, "data", {}) or {}
-            if seg_type == "at" and str(data.get("qq")) != "all":
-                self.at_sb.append(str(data.get("qq")))
-            elif seg_type == "text":
+            if seg_type == "text":
                 text = str(data.get("text", ""))
                 self._message += text.split()
             elif seg_type == "image":
@@ -171,12 +179,27 @@ class NoneBotEvent(BotEvent):
             self._message = self._raw_message.split()
 
     async def target_qq(self) -> str:
-        if len(self.at_sb) > 1:
-            await self.finish("只能指定一个用户")
-        return self.at_sb[0] if self.at_sb else self.user_id
+        if self.group_account:
+            return "g" + await self.group_id()
+        if self._target is None:
+            owner = self.subjects.user
+            if isinstance(self.event, (GroupMessageEvent, GroupMessageCreateEvent)):
+                owner = await identity.registration_target(self.bot, self.event, owner, admin_required=not await self.is_super_admin())
+                if owner != self.subjects.user:
+                    await self.group_id()
+            self._target = await self.remote_key(owner, "user")
+        return self._target
+
+    async def remote_key(self, subject, kind, *, required=True):
+        async with identity.get_session() as db, db.begin():
+            owner = await active(db, subject, kind, lock=False)
+            number = await db.scalar(select(ProviderAlias.external).filter_by(subject=owner, kind=kind, provider="onebot", scope=""))
+        if not number and required:
+            raise BindingError("请先使用 /openid 核验并关联对应的旧 QQ 或群号，再使用已有的远端账号。")
+        return number or ""
 
     async def send_qq(self) -> str:
-        return self.user_id
+        return await self.remote_key(self.subjects.user, "user", required=not self.group_account)
 
     async def message(self) -> list[str]:
         return self._message
@@ -188,12 +211,17 @@ class NoneBotEvent(BotEvent):
         return self._image
 
     async def send(self, msg: Any) -> None:
-        await self.bot.send(self.event, msg)
+        await send_to_event(self.bot, self.event, msg)
 
     async def finish(self, msg: Any) -> None:
+        if isinstance(self.bot, QQBot):
+            await self.send(msg)
+            await self.matcher.finish()
         await self.matcher.finish(msg)
 
     async def is_admin(self) -> bool:
+        if isinstance(self.bot, QQBot):
+            return (isinstance(self.event, GroupMessageCreateEvent) and self.event.author.member_role in {"admin", "owner"}) or await self.is_super_admin()
         if await SUPERUSER(self.bot, self.event):
             return True
         sender = getattr(self.event, "sender", None)
@@ -201,12 +229,14 @@ class NoneBotEvent(BotEvent):
         return role in {"admin", "owner"}
 
     async def is_super_admin(self) -> bool:
+        if isinstance(self.bot, QQBot):
+            return official_superuser(self.bot, self.event)
         return await SUPERUSER(self.bot, self.event)
 
     async def group_id(self) -> str:
-        if not self._group_id:
+        if not self.subjects.group:
             await self.finish("该指令只能在群聊中使用")
-        return self._group_id
+        return await self.remote_key(self.subjects.group, "group")
 
     async def call_action(self, action: str, **kwargs: Any) -> dict[str, Any]:
         return await self.bot.call_api(action, **kwargs)
@@ -242,72 +272,58 @@ def _match_route(plain_text: str) -> tuple[Route, str | None] | None:
 
 
 async def _autopcr_rule(event: BaseEvent) -> bool:
-    return isinstance(event, MessageEvent) and _match_route(event.get_plaintext()) is not None
+    return isinstance(event, (MessageEvent, GroupMessageCreateEvent, C2CMessageCreateEvent)) and _match_route(command_text(event)) is not None
 
 
 autopcr_matcher = on_message(priority=5, block=False, rule=Rule(_autopcr_rule))
 
 
+register_feature(autopcr_matcher, "autopcr", native=True, command_match=_match_route)
+
+
 @autopcr_matcher.handle()
-async def _handle_autopcr(bot: Bot, event: MessageEvent, matcher: Matcher, plain_text: str = EventPlainText()) -> None:
-    if isinstance(event, GroupMessageEvent):
-        ACTIVE_GROUPS.add(str(event.group_id))
-    matched = _match_route(plain_text)
+async def _handle_autopcr(bot: BaseBot, event: DailyMessage, matcher: Matcher) -> None:
+    matched = _match_route(command_text(event))
     if matched is None:
         return
     route, matched_prefix = matched
+    if isinstance(event, MessageEvent):
+        message = event.message
+    else:
+        message = Message(MessageSegment.text(command_text(event)))
+        for attachment in event.attachments or ():
+            if attachment.content_type.startswith("image/"):
+                message.append(MessageSegment.image(attachment.url))
     if matched_prefix is None:
-        message = Message("")
+        # Keep native mentions even for commands without textual arguments.
+        message = Message(seg for seg in message if not seg.is_text())
         raw = ""
     else:
-        message, raw = _message_after_prefix(event.message, matched_prefix)
+        message, raw = _message_after_prefix(message, matched_prefix)
     botev = NoneBotEvent(bot, event, matcher, message=message, raw_message=raw)
-    await route.func(botev)
-
-
-async def _visible_user_ids(botev: BotEvent) -> list[str]:
-    visible: set[str] = set()
-    group_ids = set(ACTIVE_GROUPS)
+    if route.func in (find_ghost, clean_ghost, bangzhu_text, config_clear_daily, service_status, gacha_current):
+        await route.func(botev)
+        return
     try:
+        botev.subjects = await identity.subjects_for_event(bot, event)
+        scope = f"{'qq' if isinstance(bot, QQBot) else 'onebot'}:{bot.self_id}:{event.get_session_id()}"
+        event_id = event.id if isinstance(bot, QQBot) else event.message_id
+        with operations.for_event(botev.subjects.user, scope, event_id):
+            await route.func(botev)
+    except (BindingError, IdentityConflict) as exc:
+        await botev.send(str(exc))
+
+
+async def _context(botev: BotEvent) -> dict[str, Any]:
+    if isinstance(botev, NoneBotEvent):
+        group = botev.subjects.group
+        group_id = await botev.remote_key(group, "group", required=False) if group else ""
+    else:
         group_id = await botev.group_id()
-        if group_id:
-            group_ids.add(group_id)
-    except Exception:
-        pass
-
-    if not group_ids:
-        try:
-            groups = await botev.call_action("get_group_list")
-            group_ids.update(str(group.get("group_id")) for group in groups if group.get("group_id"))
-        except Exception:
-            group_ids = set()
-
-    for group_id in sorted(group_ids):
-        if not str(group_id).isdigit():
-            continue
-        try:
-            members = await botev.call_action("get_group_member_list", group_id=int(group_id))
-        except Exception:
-            continue
-        visible.update(str(member.get("user_id")) for member in members if member.get("user_id"))
-    return sorted(visible)
-
-
-async def _context(botev: BotEvent, *, include_visible_user_ids: bool = False) -> dict[str, Any]:
-    group_id = ""
-    try:
-        group_id = await botev.group_id()
-    except Exception:
-        group_id = ""
-    context = {
-        "sender_qq": await botev.send_qq(),
-        "group_id": group_id,
-        "is_admin": await botev.is_admin(),
-        "is_super_admin": await botev.is_super_admin(),
+    return {
+        "sender_qq": await botev.send_qq(), "group_id": group_id,
+        "is_admin": await botev.is_admin(), "is_super_admin": await botev.is_super_admin(),
     }
-    if include_visible_user_ids:
-        context["visible_user_ids"] = await _visible_user_ids(botev)
-    return context
 
 
 async def _target_qq_for_operation(botev: BotEvent) -> str:
@@ -426,6 +442,10 @@ async def _send_remote_file(botev: BotEvent, message: RemoteMessage) -> None:
     if content is None:
         if message.url:
             await botev.send(message.url)
+        return
+
+    if isinstance(botev, NoneBotEvent) and isinstance(botev.bot, QQBot):
+        await botev.send(QQSegment.file_file(content, file_name=Path(filename).name))
         return
 
     path = REMOTE_FILE_CACHE_DIR / filename
@@ -800,10 +820,7 @@ def wrap_group(func: Callable[..., Coroutine[Any, Any, Any]]):
             if not await botev.is_admin():
                 await botev.finish("仅管理员可以操作群帐号")
 
-            async def new_qq() -> str:
-                return "g" + str(await botev.group_id())
-
-            botev.target_qq = new_qq  # type: ignore[method-assign]
+            botev.group_account = True
             msg[0] = command.removeprefix("群")
             if not msg[0]:
                 del msg[0]
@@ -832,6 +849,7 @@ def wrap_tool(func: Callable[..., Coroutine[Any, Any, Any]]):
 
 def wrap_config(func: Callable[..., Coroutine[Any, Any, Any]]):
     async def wrapper(botev: BotEvent, tool: ToolInfo, *args: Any, **kwargs: Any):
+        await botev.target_qq()
         parsed_config = await tool.config_parser(botev)
         await func(botev=botev, tool=tool, config=parsed_config, *args, **kwargs)
 
@@ -937,15 +955,43 @@ async def cron_statistic(botev: BotEvent) -> None:
 async def query_clan_battle_forbidden(botev: BotEvent) -> None:
     if not await botev.is_admin():
         await botev.finish("仅管理员可以调用")
-    qq = await _target_qq_for_operation(botev)
-    context = await _context(botev)
-    await _call_remote(botev, lambda: remote.run_command(command="clan_forbid", qq=qq, raw_text="", args=[], context=context))
+    if not botev.subjects.group:
+        if not await botev.is_super_admin():
+            await botev.finish("请在已核验的目标群中查询。")
+        qq = await _target_qq_for_operation(botev)
+        context = await _context(botev)
+        command = "clan_forbid"
+    else:
+        room = await botev.group_id()
+        botev.group_account = True
+        qq = "g" + room
+        context = await _context(botev)
+        members = set()
+        if isinstance(botev.event, GroupMessageCreateEvent):
+            cursor = None
+            while True:
+                page = await botev.bot.get_group_members(group_openid=botev.event.group_openid, cursor=cursor)
+                for member in page.members:
+                    if not member.bot:
+                        number = await legacy_user(OfficialIdentity(botev.bot.self_id, member.member_openid, botev.event.group_openid))
+                        if number:
+                            members.add(number)
+                cursor = page.next_cursor
+                if not cursor:
+                    break
+        else:
+            roster = await botev.bot.get_group_member_list(group_id=int(room))
+            members.update(str(member["user_id"]) for member in roster if str(member.get("group_id", room)) == room)
+        context["visible_user_ids"] = sorted(members)
+        command = "visible_clan_forbid"
+    await _call_remote(botev, lambda: remote.run_command(command=command, qq=qq, raw_text="", args=[], context=context))
 
 
 @sv.on_fullmatch(f"{prefix}查群禁用")
 async def query_group_clan_battle_forbidden(botev: BotEvent) -> None:
     if not await botev.is_admin():
         await botev.finish("仅管理员可以调用")
+    botev.group_account = True
     qq = "g" + str(await botev.group_id())
     context = await _context(botev)
     await _call_remote(botev, lambda: remote.run_command(command="group_clan_forbid", qq=qq, raw_text="", args=[], context=context))
@@ -953,18 +999,12 @@ async def query_group_clan_battle_forbidden(botev: BotEvent) -> None:
 
 @sv.on_fullmatch(f"{prefix}查内鬼")
 async def find_ghost(botev: BotEvent) -> None:
-    qq = await _target_qq_for_operation(botev)
-    context = await _context(botev, include_visible_user_ids=True)
-    await _call_remote(botev, lambda: remote.run_command(command="find_ghost", qq=qq, raw_text="", args=[], context=context))
+    await botev.send("查内鬼和清内鬼已停用。")
 
 
 @sv.on_fullmatch(f"{prefix}清内鬼")
 async def clean_ghost(botev: BotEvent) -> None:
-    if not await botev.is_admin():
-        await botev.finish("仅管理员可以调用")
-    qq = await _target_qq_for_operation(botev)
-    context = await _context(botev, include_visible_user_ids=True)
-    await _call_remote(botev, lambda: remote.run_command(command="clean_ghost", qq=qq, raw_text="", args=[], context=context))
+    await botev.send("查内鬼和清内鬼已停用。")
 
 
 @sv.on_prefix(f"{prefix}")

@@ -12,11 +12,14 @@ from arcade_helper.aliases import AliasCandidate
 from arcade_helper.storage.tortoise.catalog_models import GameSong
 from nonebot.adapters import Bot, Event, Message
 from nonebot.params import CommandArg
-from nonebot.permission import SUPERUSER
+from nonebot.permission import Permission
+from src.plugin_routing import register_feature
+from src.qq_identity import arcade_actor_write
+from src.plugins.platform_adapter.context import get_message_id
 from nonebot import logger
 from tortoise.exceptions import DoesNotExist
 
-from ...integrations.lxns.client import lxns_client
+from ...integrations.lxns.client import alias_admin, lxns_client
 from ...shared.bot_response import BotResponse
 from ...shared.search.timing import stage
 from ._response import finish_with
@@ -99,13 +102,15 @@ async def alias_query_text(game: str, query: str) -> str:
 
 
 async def _submit(bot: Bot, event: Event, actor: int, operation: str, payload: dict, reason: str = "") -> str:
-    context_key = f"{bot.self_id}:{event.get_session_id()}:{event.get_event_name()}:{getattr(event, 'message_id', '')}"
+    message_id = get_message_id(event)
+    context_key = f"{bot.self_id}:{event.get_session_id()}:{event.get_event_name()}:{message_id}"
     # Some adapters have no message ID; command content keeps different requests distinct.
-    key = sha256((context_key + event.get_plaintext()).encode()).hexdigest() if getattr(event, 'message_id', None) is not None else uuid4().hex
-    request_id = await lxns_client.data.aliases.submit(
-        actor_id=actor, operation=operation, payload=payload,
-        idempotency_key=key, reason=reason,
-    )
+    key = sha256((context_key + event.get_plaintext()).encode()).hexdigest() if message_id is not None else uuid4().hex
+    async with arcade_actor_write(actor):
+        request_id = await lxns_client.data.aliases.submit(
+            actor_id=actor, operation=operation, payload=payload,
+            idempotency_key=key, reason=reason,
+        )
     return f"已提交请求 #{request_id}，审核通过前不会生效。"
 
 
@@ -149,11 +154,12 @@ async def _add_alias(text: str, bot: Bot, event: Event, actor: int) -> str:
         if len(choices) > 10:
             lines.append(f"还有 {len(choices) - 10} 个目标，可缩小查询范围后重试。")
         selected = await _wait_for_choice_text(
-            event=event, prompt=BotResponse(text="\n".join(lines), reply_to=getattr(event, "message_id", None)),
+            event=event, initiating_bot=bot, prompt=BotResponse(text="\n".join(lines), reply_to=getattr(event, "message_id", None)),
         )
         if selected is None or not selected.isdecimal() or not 1 <= int(selected) <= min(10, len(choices)):
             return "没有识别到要添加别名的目标，已取消。"
         candidate = choices[int(selected) - 1]
+        actor = await lxns_client.alias_actor(bot, event)
     else:
         candidate = choices[0]
     return await _submit(bot, event, actor, "ADD_ALIAS", {
@@ -173,12 +179,13 @@ async def handle_alias_command(text: str, bot: Bot, event: Event, *, admin: bool
             game, query = text.strip().split(maxsplit=1)
             return await alias_query_text(game.lower(), query)
         actor = await lxns_client.alias_actor(bot, event)
-        if admin and not await SUPERUSER(bot, event):
+        if admin and not await alias_admin(bot, event):
             return "需要 SUPERUSER 权限"
         if action in {"request", "show"} and len(parts) == 2:
             return _detail_text(await service.get_request(int(parts[1]), actor_id=actor))
         if action == "withdraw" and len(parts) == 3 and not admin:
-            await service.withdraw(int(parts[1]), actor_id=actor, expected_version=int(parts[2]))
+            async with arcade_actor_write(actor):
+                await service.withdraw(int(parts[1]), actor_id=actor, expected_version=int(parts[2]))
             return "已撤回请求"
         if action == "add":
             return await _add_alias(text, bot, event, actor)
@@ -214,10 +221,11 @@ async def handle_alias_command(text: str, bot: Bot, event: Event, *, admin: bool
             if len(fields) != (5 if action == "confirm" else 4):
                 return _ADMIN_HELP
             targets = json.loads(fields[3]) if action == "confirm" else None
-            await service.review(
-                int(fields[1]), actor_id=actor, approve=action != "reject",
-                expected_version=int(fields[2]), reason=fields[-1], expected_target_versions=targets,
-            )
+            async with arcade_actor_write(actor):
+                await service.review(
+                    int(fields[1]), actor_id=actor, approve=action != "reject",
+                    expected_version=int(fields[2]), reason=fields[-1], expected_target_versions=targets,
+                )
             return "审核完成"
         if action == "retract":
             fields = text.strip().split(maxsplit=2)
@@ -243,8 +251,9 @@ async def handle_alias_command(text: str, bot: Bot, event: Event, *, admin: bool
         if action == "decide":
             fields = text.strip().split(maxsplit=4)
             if len(fields) == 5 and fields[3] in {"accept", "reject"}:
-                await service.decide_candidate(int(fields[1]), actor_id=actor, expected_version=int(fields[2]),
-                                               accept=fields[3] == "accept", reason=fields[4])
+                async with arcade_actor_write(actor):
+                    await service.decide_candidate(int(fields[1]), actor_id=actor, expected_version=int(fields[2]),
+                                                   accept=fields[3] == "accept", reason=fields[4])
                 return "作品关联候选已处理"
         if action == "sync" and len(parts) == 2:
             game = parts[1].lower()
@@ -273,9 +282,10 @@ async def handle_alias_command(text: str, bot: Bot, event: Event, *, admin: bool
         if action == "source" and len(parts) == 4 and parts[3] in {"enable", "disable"}:
             from arcade_helper.storage.tortoise.alias_models import AliasSource
             current = await AliasSource.filter(source_key=parts[1]).first()
-            await service.configure_source(parts[1], actor_id=actor,
-                origin_game=None if parts[2] == "global" else parts[2], enabled=parts[3] == "enable",
-                kind=current.kind if current else "external", trusted_import=current.trusted_import if current else False)
+            async with arcade_actor_write(actor):
+                await service.configure_source(parts[1], actor_id=actor,
+                    origin_game=None if parts[2] == "global" else parts[2], enabled=parts[3] == "enable",
+                    kind=current.kind if current else "external", trusted_import=current.trusted_import if current else False)
             return "来源状态已更新"
         return _ADMIN_HELP
     except (ValueError, KeyError, ArcadeHelperError, DoesNotExist) as exc:
@@ -289,7 +299,12 @@ async def handle_alias_command(text: str, bot: Bot, event: Event, *, admin: bool
 
 def register_alias_commands(arcade_group, admin_group) -> None:
     user_cmd = arcade_group.command("alias", force_whitespace=True)
-    admin_cmd = admin_group.command("alias", force_whitespace=True, permission=SUPERUSER)
+    async def may_review(bot: Bot, event: Event):
+        return await alias_admin(bot, event)
+
+    admin_cmd = admin_group.command("alias", force_whitespace=True, permission=Permission(may_review))
+    register_feature(user_cmd, "aliases", native=True)
+    register_feature(admin_cmd, "aliases", native=True)
 
     @user_cmd.handle()
     async def _alias(bot: Bot, event: Event, args: Message = CommandArg()):

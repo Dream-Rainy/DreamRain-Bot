@@ -4,20 +4,29 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from itertools import combinations
 from statistics import median
+from uuid import UUID
 
 from ..util.tools import lap2stage
 from .base import float2int, format_bignum
 from .render import _report_image
-from .reports import GAME_TZ, daily_members, declared_applications, member_roster, preference_members
+from .reports import GAME_TZ, daily_members, declared_applications, group_label, member_roster, preference_members
 from .sql import pcr_date
+
+
+def _valid_account(key):
+    if key.isascii() and key.isdigit():
+        return len(key) <= 20 and not key.startswith("0")
+    try:
+        return str(UUID(key)) == key
+    except ValueError:
+        return False
 
 
 def valid_member_links(raw, roster):
     if not isinstance(raw, dict):
         return {}
-    links = {str(qq): str(uid) for qq, uid in raw.items()
-             if str(qq).isascii() and str(qq).isdigit() and len(str(qq)) <= 20
-             and not str(qq).startswith("0") and str(uid) in roster}
+    links = {str(account): str(uid) for account, uid in raw.items()
+             if _valid_account(str(account)) and str(uid) in roster}
     counts = Counter(links.values())
     return {qq: uid for qq, uid in links.items() if counts[uid] == 1}
 
@@ -35,21 +44,23 @@ def register_member_link(raw, roster, qq, uid):
     return links
 
 
-def member_link_rows(raw, roster):
+def member_link_rows(raw, roster, numbers=None):
     links = raw if isinstance(raw, dict) else {}
     valid = valid_member_links(links, roster)
+    if numbers is None:
+        numbers = {str(key): str(key) for key in links if str(key).isdecimal() and _valid_account(str(key))}
     rows = []
     for uid, name in roster.items():
         accounts = sorted(str(qq) for qq, value in links.items() if str(value) == uid)
         state = "unbound" if not accounts else "bound" if len(accounts) == 1 and accounts[0] in valid else "conflict"
-        rows.append(dict(pcrid=uid, name=name, qq=accounts, state=state))
+        rows.append(dict(pcrid=uid, name=name, users=accounts, qq=[numbers[a] for a in accounts if a in numbers], state=state))
     for qq, uid in links.items():
         if str(uid) not in roster:
-            rows.append(dict(pcrid=str(uid), name="失效关联", qq=[str(qq)], state="invalid"))
+            rows.append(dict(pcrid=str(uid), name="失效关联", users=[str(qq)], qq=[numbers[qq]] if qq in numbers else [], state="invalid"))
     return rows
 
 
-def build_dispatch(records, config, now, period, links=None, bosses=None, queues=None, ready=False):
+def build_dispatch(records, config, now, period, links=None, bosses=None, queues=None, ready=False, names=None):
     data = {"now": now, "period": period, "active": bool(period and period.active(now)),
             "members": [], "active_members": [], "pending": [], "windows": [], "unplanned": [],
             "pairs": [], "prior_days": 0, "ready": False, "unlinked": 0}
@@ -57,7 +68,7 @@ def build_dispatch(records, config, now, period, links=None, bosses=None, queues
         return data
     roster = member_roster(config)
     links = valid_member_links(links, roster)
-    game_to_qq = {uid: qq for qq, uid in links.items()}
+    game_accounts = {uid: account for account, uid in links.items()}
     queues = queues or {}
     ready = bool(ready and bosses and all(b["order"] in queues for b in bosses))
     data["ready"] = ready
@@ -80,7 +91,8 @@ def build_dispatch(records, config, now, period, links=None, bosses=None, queues
     members = {p["pcrid"]: p for p in daily_members([r for r in current if r["time"] >= day], roster)
                if p["pcrid"] in roster}
     applications = declared_applications(bosses or [], queues, now, ready, period.id)
-    valid = {str(row["uid"]): row for rows in applications.values() for row in rows if not row["issue"]}
+    valid = {str(row["uid"]): row for rows in applications.values() for row in rows if row["counted"]}
+    conflicts = {str(row["uid"]): row["issue"] for rows in applications.values() for row in rows if row["conflict"]}
     applied, subscribed, hanging = defaultdict(set), defaultdict(set), set()
     for order, queue in queues.items():
         for qq, _, _ in queue.get("apply", []):
@@ -90,23 +102,26 @@ def build_dispatch(records, config, now, period, links=None, bosses=None, queues
         hanging.update(str(row[0]) for row in queue.get("tree", []))
     boss_by_order = {b["order"]: b for b in bosses or []}
     for uid, player in members.items():
-        qq = game_to_qq.get(uid)
-        player.update(qq=qq, slots=habits[uid]["slots"], blocked="", target=None,
-                      declared=valid.get(qq), has_apply=bool(applied.get(qq)))
+        account = game_accounts.get(uid)
+        player.update(qq=account if account and account.isdecimal() else None, slots=habits[uid]["slots"], blocked="", target=None,
+                      display_name=(names or {}).get(account) or player["name"],
+                      declared=valid.get(account), has_apply=bool(applied.get(account)))
         player["recent"] = bool(player["latest"] and 0 <= now - player["latest"]["time"] <= 1800)
         player["hits"] = player["slots"][slot]
-        if player["pending"]:
-            player["blocked"] = "刀型待核验"
-        elif qq in hanging:
+        if player["knife_pending"]:
+            player["blocked"] = "刀数区间待确认" if player["knife_bounds"] is not None else "刀型待核验"
+        elif account in conflicts:
+            player["blocked"] = conflicts[account]
+        elif account in hanging:
             player["blocked"] = "挂树，待结算"
-        elif len(applied[qq]) > 1 or len({order for order, _ in subscribed[qq]}) > 1:
+        elif len(applied[account]) > 1 or len({order for order, _ in subscribed[account]}) > 1:
             player["blocked"] = "多王登记"
-        elif applied[qq] and subscribed[qq] and applied[qq] != {order for order, _ in subscribed[qq]}:
+        elif applied[account] and subscribed[account] and applied[account] != {order for order, _ in subscribed[account]}:
             player["blocked"] = "登记冲突"
-        elif subscribed[qq]:
-            order, lap = next(iter(subscribed[qq]))
+        elif subscribed[account]:
+            order = next(iter(subscribed[account]))[0]
             boss = boss_by_order.get(order)
-            if boss is None or lap not in (0, boss["lap_num"]):
+            if boss is None or any(lap not in (0, boss["lap_num"]) for _, lap in subscribed[account]):
                 player["blocked"] = "预约周目需确认"
             else:
                 player["target"] = order
@@ -116,7 +131,7 @@ def build_dispatch(records, config, now, period, links=None, bosses=None, queues
     data["members"] = sorted(members.values(), key=rank)
     data["active_members"] = [p for p in data["members"] if p["declared"] or p["recent"]
                               or (p["remaining"] > 0 and p["hits"] >= 2)]
-    data["pending"] = [p for p in data["members"] if p["remaining"] > 0 or p["declared"] or p["pending"]]
+    data["pending"] = [p for p in data["members"] if p["remaining"] > 0 or p["declared"] or p["knife_pending"]]
     for index in range(slot, 12):
         left, right = max(now, day + index * 7200), min(cutoff, day + (index + 1) * 7200)
         if left >= right:
@@ -166,7 +181,8 @@ def build_dispatch(records, config, now, period, links=None, bosses=None, queues
             else:
                 candidates = [p for p in members.values() if p["pcrid"] not in used and not p["blocked"]
                               and not p["has_apply"] and assigned.get(p["pcrid"]) == slot
-                              and p["remaining"] >= 1 and (p["recent"] or p["hits"] >= 2)
+                              and p["remaining"] >= 1 and p["normal_starts"][1] < 3
+                              and (p["recent"] or p["hits"] >= 2)
                               and p["target"] in (None, order)
                               and len(damage[(p["pcrid"], str(order), boss["stage"])]) >= 2]
             if len(candidates) < 2:
@@ -205,7 +221,15 @@ def _inactive_notice(data):
 
 
 def _identity(player):
-    return f"{player['name']}\n{player['pcrid']}" + (f"\nQQ {player['qq']}" if player["qq"] else "")
+    return f"{player['display_name']}\n{player['pcrid']}" + (f"\nQQ {player['qq']}" if player["qq"] else "")
+
+
+def _remaining_display(player):
+    bounds = player["knife_bounds"]
+    if bounds is None:
+        return "—"
+    low, high = player["remaining"], max(0, 3 - bounds[0])
+    return float2int(low) if low == high else f"{low:g}～{high:g}"
 
 
 def _evidence(data, player, slot):
@@ -218,7 +242,7 @@ def activity_report(data, group_id):
     if not data["active"]:
         return _inactive_notice(data)
     period, now = data["period"], data["now"]
-    metadata = (f"群{group_id} · {datetime.fromtimestamp(now, GAME_TZ):%Y-%m-%d %H:%M}"
+    metadata = (f"{group_label(group_id)} · {datetime.fromtimestamp(now, GAME_TZ):%Y-%m-%d %H:%M}"
                 f" · 第{period.id}期 第{period.days(now)}/5天")
     rows = []
     for player in data["active_members"]:
@@ -226,13 +250,13 @@ def activity_report(data, group_id):
                   else "时段偏好")
         action = player["blocked"] or ("仅活跃线索" if not player["remaining"] else "待联系")
         rows.append([_identity(player), signal, _evidence(data, player, data["slot"]),
-                     float2int(player["remaining"]),
+                     _remaining_display(player),
                      datetime.fromtimestamp(player["latest"]["time"], GAME_TZ).strftime("%H:%M:%S") if player["latest"] else "无记录",
                      action])
     if not rows:
         rows = [["暂无候选", "等待结算或申报", "样本不足", "—", "—", "确认时间"]]
     return _report_image("可能活跃成员", metadata, [
-        (len(data["pending"]), "待核验成员"), (sum(p["recent"] for p in data["members"]), "近30分钟有结算"),
+        (len(data["pending"]), "待跟进成员"), (sum(p["recent"] for p in data["members"]), "近30分钟有结算"),
         (len(data["active_members"]), "优先联系"),
         (datetime.fromtimestamp(data["cutoff"] - 1, GAME_TZ).strftime("%H:%M:%S"), "本游戏日截止")], [
         ("", ["成员", "活跃线索", "本期时段记录", "参考未完成", "今日最近结算", "状态"], rows,
@@ -244,7 +268,7 @@ def coordination_reports(data, group_id):
     if not data["active"]:
         return _inactive_notice(data)
     period, now = data["period"], data["now"]
-    metadata = (f"群{group_id} · {datetime.fromtimestamp(now, GAME_TZ):%Y-%m-%d %H:%M}"
+    metadata = (f"{group_label(group_id)} · {datetime.fromtimestamp(now, GAME_TZ):%Y-%m-%d %H:%M}"
                 f" · 第{period.id}期 第{period.days(now)}/5天")
     rows = []
     for pair in data["pairs"]:
@@ -263,7 +287,7 @@ def coordination_reports(data, group_id):
             total += (f"\n缺口{format_bignum(pair['gap'])}" if pair["gap"] > 0
                       else f"\n超出HP {format_bignum(-pair['gap'])}")
         rows.append([f"{pair['order']}王\n{pair['stage']}面",
-                     "\n+\n".join(f"{p['name']}\n{p['pcrid']}" for p in players), evidence,
+                     "\n+\n".join(f"{p['display_name']}\n{p['pcrid']}" for p in players), evidence,
                      "\n".join(source), total, pair["status"]])
     if not rows:
         rows = [["—", "暂无组合", "样本或身份不足", "登记并申报伤害", "—", "待核验"]]
@@ -281,7 +305,7 @@ def coordination_reports(data, group_id):
         members = window["members"]
         action = "待申报" if window["slot"] == data["slot"] else "待联系"
         plan_rows = [[_identity(p), ("有效申报；" if p["declared"] else "近30分结算；" if p["recent"] else "")
-                      + _evidence(data, p, window["slot"]), float2int(p["remaining"]),
+                      + _evidence(data, p, window["slot"]), _remaining_display(p),
                       ("待进刀" if p["declared"] else "申请待核验" if p["has_apply"] else action)]
                      for p in members]
         if not plan_rows:
@@ -290,10 +314,10 @@ def coordination_reports(data, group_id):
                          ["成员", "时段依据", "参考未完成", "状态"], plan_rows, [300, 380, 260, 420]))
     if data["unplanned"]:
         sections.append(("待确认", ["成员", "原因", "参考未完成", "状态"],
-                         [[_identity(p), p["blocked"] or "剩余时段无样本", float2int(p["remaining"]), "待联系"]
+                         [[_identity(p), p["blocked"] or "剩余时段无样本", _remaining_display(p), "待联系"]
                           for p in data["unplanned"]], [300, 380, 260, 420]))
     plan = _report_image("出刀规划", metadata, [
-        (len(data["pending"]), "待核验成员"), (float2int(sum(p["remaining"] for p in data["pending"] if not p["pending"])), "参考未完成量"),
+        (len(data["pending"]), "待跟进成员"), (float2int(sum(p["remaining"] for p in data["pending"] if not p["knife_pending"])), "参考未完成量"),
         (len(data["windows"]), "剩余时段"),
         (datetime.fromtimestamp(data["cutoff"] - 1, GAME_TZ).strftime("%H:%M:%S"), "本游戏日截止")], sections,
         ("数据待核验；" if not data["ready"] else "") + "未完成量仅供参考，出刀后刷新。")

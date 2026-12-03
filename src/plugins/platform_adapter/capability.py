@@ -3,6 +3,9 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
+from nonebot.adapters.onebot.v11 import Bot as OneBot
+from nonebot.adapters.qq import Bot as QQBot
+
 
 class AdapterCapability(StrEnum):
     EVENT_SEND = "event_send"
@@ -10,6 +13,7 @@ class AdapterCapability(StrEnum):
     PRIVATE_SEND = "private_send"
     IMAGE = "image"
     MENTION = "mention"
+    MESSAGE_REFERENCE = "message_reference"
     GROUP_MEMBER_INFO = "group_member_info"
 
 
@@ -29,9 +33,10 @@ def get_capabilities(bot: Any) -> set[AdapterCapability]:
     if hasattr(bot, "get_group_member_info"):
         capabilities.add(AdapterCapability.GROUP_MEMBER_INFO)
 
-    # Text is always representable; these two are common but still worth declaring.
-    capabilities.add(AdapterCapability.IMAGE)
-    capabilities.add(AdapterCapability.MENTION)
+    if isinstance(bot, (OneBot, QQBot)):
+        capabilities.update((AdapterCapability.IMAGE, AdapterCapability.MENTION))
+    if isinstance(bot, OneBot):
+        capabilities.add(AdapterCapability.MESSAGE_REFERENCE)
     return capabilities
 
 

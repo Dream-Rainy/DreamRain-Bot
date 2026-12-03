@@ -15,7 +15,7 @@ import pytest
     ('别名', None, None, 'disabled'),
     ('公会战 789', None, 789, 'denied'),
 ])
-async def test_group_never_receives_credentials_and_private_link_binds_identity(app, monkeypatch, argument, path, group_id, access):
+async def test_group_never_receives_credentials_and_private_link_binds_identity(app, uuid_storage, monkeypatch, argument, path, group_id, access):
     import nonebot
     nonebot.require("src.plugins.management")
     from nonebot.adapters.onebot.v11 import Adapter, Bot, PrivateMessageEvent
@@ -32,7 +32,9 @@ async def test_group_never_receives_credentials_and_private_link_binds_identity(
     monkeypatch.setattr(management.config, "management_web_enabled", True)
     monkeypatch.setattr(management.config, "management_web_relay_url", "https://manage.example")
     monkeypatch.setattr(management.config, "management_web_relay_token", "x" * 32)
-    monkeypatch.setattr(management, "context_allowed", lambda plugin, *args: not (access == 'disabled' and plugin == 'chiffon_bot'))
+    async def allowed(plugin, *args):
+        return not (access == 'disabled' and plugin == 'chiffon_bot')
+    monkeypatch.setattr(management, "context_allowed", allowed)
     async def authorize(member):
         assert member.platform_id == '123' and member.bot_id == '10000' and member.group_id == group_id
         return access != 'denied'

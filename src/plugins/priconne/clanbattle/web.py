@@ -6,12 +6,17 @@ from time import perf_counter
 require("src.plugins.management")
 from src.plugins.management import portal
 from src.plugins.management.portal import Module, context_allowed, request_scope
-from .service import query_report, push_settings, update_push_settings, freshness
+from src.qq_identity import OfficialIdentity, group_by_number, group_for, native_group
+from src.platform_identity import IdentityConflict, ProviderKey
+from src.plugins.platform_adapter import identity
+from src.plugins.management.session import group_identifier
+from src.plugins.platform_adapter.legacy import OfficialGroupMembers
+from .service import battle_group, query_report, push_settings, update_push_settings, freshness
 from .service import people_data, change_member_link, remove_registration, record_rows, record_view, record_detail, change_record
 
 
 async def group_access(member, group_id, *, write=False):
-    if member.adapter != "onebot" or not group_id or not context_allowed("priconne", member, group_id):
+    if member.adapter not in {"onebot", "qq"} or not group_id:
         raise HTTPException(403, "没有该群的会战访问权限")
     scope = request_scope.get()
     if scope is not None and not scope["active"]:
@@ -20,12 +25,50 @@ async def group_access(member, group_id, *, write=False):
     proof = scope["groups"].get(key) if scope is not None else None
     started = perf_counter()
     try:
+        if member.group_id is None and not await context_allowed("management", member, group_id):
+            raise HTTPException(403, "该群的管理后台已禁用")
+        if not await context_allowed("priconne", member, group_id):
+            raise HTTPException(403, "没有该群的会战访问权限")
         if proof is not None:
             bot, admin = proof
             if write and not admin:
                 raise HTTPException(403, "仅群管理员可修改设置")
             return proof
         bot = get_bot(member.bot_id)
+        if member.adapter == "qq":
+            if isinstance(group_id, int):
+                route = await group_by_number(group_id)
+                if not route or route.app_id != member.bot_id:
+                    raise HTTPException(403, "该群尚未关联此官方 Bot")
+                room = route.group_openid
+            else:
+                scope_key = ProviderKey.official_group_scope(member.bot_id)
+                async with identity.get_session() as db:
+                    room = await identity.provider_address(db, group_id, "group", "qq", scope_key)
+                if not room:
+                    raise HTTPException(403, "该群尚未关联此官方 Bot")
+                route = await group_for(OfficialIdentity(member.bot_id, "", room))
+            if route and route.effective_delivery != "qq":
+                raise HTTPException(403, "当前群尚未向此官方 Bot 开放")
+            await bot.get_group_bot_state(group_id=room)
+            lookup = OfficialGroupMembers(bot, group_openid=room)
+            async with identity.get_session() as db, db.begin():
+                user = await member.current_subject(db) if member.subject else member.legacy_qq
+            if not user:
+                raise HTTPException(403, "请先核验好友和群成员身份")
+            current = await lookup.get_group_member_info(group_id=group_id, user_id=user)
+            admin = current["role"] in {"admin", "owner"} or portal.sessions.admin(member)
+            if write and not admin:
+                raise HTTPException(403, "仅群管理员可修改设置")
+            if scope is not None:
+                scope["groups"][key] = (lookup, admin)
+            return lookup, admin
+        if not isinstance(group_id, int):
+            async with identity.get_session() as db:
+                number = await identity.provider_address(db, group_id, "group", "onebot", "")
+            if not number:
+                raise HTTPException(403, "该群尚未关联此 OneBot")
+            group_id = int(number)
         # Check the bot's membership even for superusers; never trust a supplied group id.
         if scope is not None:
             scope["auth_calls"] += 1
@@ -55,7 +98,7 @@ async def group_access(member, group_id, *, write=False):
 
 
 async def authorize(member):
-    if member.adapter != "onebot":
+    if member.adapter not in {"onebot", "qq"}:
         return False
     if member.group_id is None:
         return True
@@ -86,9 +129,10 @@ async def dispatch(member, method, path, query, body):
     if set(query) - {"group", "offset", "limit", "q", "state", "pcrid", "day", "boss", "kind"}:
         raise HTTPException(422, "查询参数不正确")
     raw = query.get("group", str(member.group_id or ""))
-    if not raw.isdecimal() or not 0 < int(raw) < 2**63:
-        raise HTTPException(422, "请先选择群号")
-    group_id = int(raw)
+    try:
+        group_id = group_identifier(raw)
+    except ValueError:
+        raise HTTPException(422, "请输入有效群号或群 UUID")
     if member.group_id is not None and group_id != member.group_id:
         raise HTTPException(403, "该链接仅授权指定群，请重新创建链接")
     write_paths = {"settings", "people/link", "queues/delete"}
@@ -100,17 +144,49 @@ async def dispatch(member, method, path, query, body):
     offset, limit = int(query.get("offset", 0)), int(query.get("limit", 30))
     if not 0 <= offset <= 10000 or not 1 <= limit <= 50 or len(query.get("q", "")) > 100:
         raise HTTPException(422, "分页或搜索范围不正确")
+    actor = member.business_id
+    if member.subject:
+        async with identity.get_session() as db, db.begin():
+            actor = await member.current_subject(db)
+    if path == "settings":
+        if method == "POST":
+            if set(body or {}) != {"expected", "changes"} or not isinstance(body["expected"], dict) or not isinstance(body["changes"], dict):
+                raise HTTPException(422, "设置格式不正确")
+            if set(body["expected"]) != {"broadcast", "rankline"} or any(type(v) is not bool for v in body["expected"].values()):
+                raise HTTPException(422, "设置格式不正确")
+            if isinstance(bot, OfficialGroupMembers):
+                await native_group(OfficialIdentity(bot.self_id, "", bot.group_openid))
+            settings = await update_push_settings(group_id, bot.self_id, body["changes"], expected=body["expected"], actor=actor)
+        else:
+            settings = await push_settings(group_id)
+        return {"settings": settings, "editable": admin}
+    # 群号只在通过协议侧成员与权限核验后才转换为业务身份。
+    group_number = group_id
+    if member.adapter == "onebot" and isinstance(group_id, str):
+        async with identity.get_session() as db:
+            group_number = int(await identity.provider_address(db, group_id, "group", "onebot", ""))
+    try:
+        group_id = await battle_group(group_id)
+    except IdentityConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     if path == "people/link":
-        _body(body, {"period_id", "expected", "qq", "uid"})
-        if not isinstance(body["qq"], str) or not 1 <= len(body["qq"]) <= 128 or (body["uid"] is not None and (not isinstance(body["uid"], str) or not body["uid"].isascii() or not body["uid"].isdigit())):
+        field = "user_uuid" if isinstance(body, dict) and "user_uuid" in body else "qq"
+        _body(body, {"period_id", "expected", field, "uid"})
+        if not isinstance(body[field], str) or not 1 <= len(body[field]) <= 128 or (body["uid"] is not None and (not isinstance(body["uid"], str) or not body["uid"].isascii() or not body["uid"].isdigit())):
             raise HTTPException(422, "身份登记格式不正确")
-        return await change_member_link(bot, group_id, body["qq"], body["uid"], actor=member.platform_id,
-                    admin=admin, expected=body["expected"], period_id=body["period_id"])
+        try:
+            target = group_identifier(body[field])
+        except ValueError:
+            raise HTTPException(422, "用户标识格式不正确")
+        if (field == "qq") != isinstance(target, int):
+            raise HTTPException(422, "请使用与标识对应的 QQ 号或用户 UUID 字段")
+        return await change_member_link(bot, group_id, body[field], body["uid"], actor=actor,
+                    admin=admin, expected=body["expected"], period_id=body["period_id"], group_number=group_number)
     if path == "queues/delete":
         _body(body, {"period_id", "expected", "kind", "id"})
         if type(body["id"]) is not int or body["id"] <= 0 or body["kind"] not in {"apply", "tree", "subscribe"}:
             raise HTTPException(422, "登记格式不正确")
-        return await remove_registration(group_id, body["period_id"], body["kind"], body["id"], body["expected"], actor=member.platform_id)
+        return await remove_registration(group_id, body["period_id"], body["kind"], body["id"], body["expected"], actor=actor)
     if record_route:
         record_id = int(parts[1])
         if action is None:
@@ -122,18 +198,18 @@ async def dispatch(member, method, path, query, body):
                 or body["source_id"] is not None and (type(body["source_id"]) is not int or body["source_id"] <= 0)):
             raise HTTPException(422, "请检查刀型、来源与修正原因")
         result = await change_record(group_id, record_id, {"full": 0, "tail": 1, "comp": .5, "auto": None}[body["flag"]],
-                    body["source_id"], body["reason"], actor=member.platform_id, expected=body.get("expected"),
+                    body["source_id"], body["reason"], actor=actor, expected=body.get("expected"),
                     period_id=body["period_id"], commit=action == "save")
         return wire_data(result)
     if path == "people":
-        data = await people_data(group_id)
+        data = await people_data(group_id, bot, group_number)
         needle, state = query.get("q", "").casefold(), query.get("state", "")
         if state not in {"", "unbound", "invalid", "conflict", "pending", "queue"}:
             raise HTTPException(422, "成员状态不正确")
-        rows = [row for row in data["items"] if (not needle or needle in " ".join([row["name"], row["pcrid"], *row["qq"]]).casefold())
+        rows = [row for row in data["items"] if (not needle or needle in " ".join([row["name"], row["display_name"], row["pcrid"], *row["qq"], *row["user_uuids"]]).casefold())
                 and (not state or state == row["state"] or state == "pending" and row["pending"] or state == "queue" and row["registrations"])]
         return wire_data({**data, "items": rows[offset:offset+limit], "total": len(rows), "editable": admin,
-                          "actor": member.platform_id, "has_more": len(rows) > offset+limit})
+                          "actor": actor, "has_more": len(rows) > offset+limit})
     if path == "records":
         from .sql import game_day_start
         from .settlement import facts, uncertain
@@ -149,23 +225,11 @@ async def dispatch(member, method, path, query, body):
         rows.sort(key=lambda r: (r["time"], r["id"]), reverse=True)
         return wire_data(dict(items=[record_view(r) for r in rows[offset:offset+limit]], total=len(rows),
                          period_id=period.id, editable=admin, has_more=len(rows)>offset+limit, freshness=freshness(period)))
-    if path == "settings":
-        if method == "POST":
-            if set(body or {}) != {"expected", "changes"} or not isinstance(body["expected"], dict) or not isinstance(body["changes"], dict):
-                raise HTTPException(422, "设置格式不正确")
-            if set(body["expected"]) != {"broadcast", "rankline"} or any(type(v) is not bool for v in body["expected"].values()):
-                raise HTTPException(422, "设置格式不正确")
-            settings = await update_push_settings(group_id, bot.self_id, body["changes"], expected=body["expected"], actor=member.platform_id)
-        else:
-            settings = await push_settings(group_id)
-        return {"settings": settings, "editable": admin}
-    offset, limit = int(query.get("offset", 0)), int(query.get("limit", 30))
-    if not 0 <= offset <= 10000 or not 1 <= limit <= 50:
-        raise HTTPException(422, "分页范围不正确")
-    data = await query_report(bot, group_id, path)
+    data = await query_report(bot, group_id, path, group_number=group_number)
     if isinstance(data, str):
         data = dict(title="会战报表", metadata="", cards=[], sections=[], note=data)
     cache_info = data.pop("freshness", None)
+    items = data.pop("items", None)
     totals = []
     if "sections" in data:
         sections = []
@@ -183,7 +247,8 @@ async def dispatch(member, method, path, query, body):
                 groups.append({**group, "members": group["members"][offset:offset+limit]})
             columns.append({**column, "groups": groups})
         data = {**data, "columns": columns}
-    return {"report": wire_data(data), "offset": offset, "limit": limit,
+    return {**({"items": wire_data(items[offset:offset+limit])} if items is not None else {}),
+            "report": wire_data(data), "offset": offset, "limit": limit,
             "has_more": any(total > offset+limit for total in totals), "editable": admin, "freshness": cache_info}
 
 

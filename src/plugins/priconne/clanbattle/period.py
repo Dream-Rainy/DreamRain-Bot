@@ -39,7 +39,7 @@ class BattlePeriod:
                 f"\n{status}｜每日3刀，整期15刀｜累计应出{self.quota(now)}刀/人")
 
 
-def _read_period(now, event_id):
+def _read_period(now, event_id, include_upcoming):
     try:
         with sqlite3.connect(SCHEDULE_DB.resolve().as_uri() + "?mode=ro", uri=True) as db:
             if event_id is not None:
@@ -54,14 +54,17 @@ def _read_period(now, event_id):
             start = datetime.strptime(value, "%Y/%m/%d %H:%M:%S").replace(tzinfo=GAME_TZ)
             end = start.replace(hour=0, minute=0, second=0) + timedelta(days=5)
             period = BattlePeriod(int(identifier), int(start.timestamp()), int(end.timestamp()))
-            if period.id > 0 and (event_id is not None or period.start <= now):
+            if period.id > 0:
                 periods.append(period)
-        if periods:
-            return max(periods, key=lambda period: period.start)
+        started = [p for p in periods if event_id is not None or p.start <= now]
+        if started:
+            return max(started, key=lambda period: period.start)
+        if include_upcoming and periods:
+            return min(periods, key=lambda period: period.start)
     except (sqlite3.Error, ValueError, TypeError, OSError):
         pass
     raise ValueError("会战期次或开战日期缺失，请执行【更新wiki数据库】后重试；未使用其他期战绩。")
 
 
-async def get_period(now=None, event_id=None):
-    return await asyncio.to_thread(_read_period, time.time() if now is None else now, event_id)
+async def get_period(now=None, event_id=None, *, include_upcoming=False):
+    return await asyncio.to_thread(_read_period, time.time() if now is None else now, event_id, include_upcoming)

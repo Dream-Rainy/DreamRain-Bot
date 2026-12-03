@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import nonebot
+from tests.fixtures.clanbattle import create_battle_tables, queue_owners
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -42,15 +43,17 @@ async def console(app, monkeypatch, tmp_path):
 
 
 @pytest_asyncio.fixture
-async def editors(console, monkeypatch):
+async def editors(console, uuid_storage, monkeypatch):
     import asyncio, json, time
     from collections import defaultdict
     from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
     from src.plugins.priconne.clanbattle import sql
     from src.plugins.priconne.clanbattle.period import BattlePeriod
     from src.plugins.priconne.clanbattle.carryover import game_day_start
-    from src.plugins.priconne.orm.models import Record, Apply, Tree, Subscribe
+    from src.plugins.priconne.orm.models import Record, Apply
+    from src.plugins.priconne import storage
     c = console
+    monkeypatch.setattr(storage, 'CLANBATTLE_DATA_DIR', c.path)
     monkeypatch.setattr(sql, '_correction_workers', asyncio.Semaphore(2))
     monkeypatch.setattr(sql, '_group_writes', defaultdict(asyncio.Lock))
     now = int(time.time()); start = game_day_start(now) - 2*86400
@@ -63,10 +66,11 @@ async def editors(console, monkeypatch):
     monkeypatch.setattr(c.clan,'get_period',schedule)
     monkeypatch.setattr(sql,'clan_path',str(c.path))
     engine=create_async_engine('sqlite+aiosqlite:///:memory:');sessions=async_sessionmaker(engine)
+    from src.plugins.platform_adapter import identity
+    monkeypatch.setattr(identity, "get_session", sessions)
     monkeypatch.setattr(sql,'get_session',sessions)
     async with engine.begin() as conn:
-        for model in (Record,Apply,Tree,Subscribe):
-            await conn.run_sync(lambda db,model=model:model.__table__.create(db))
+        await conn.run_sync(create_battle_tables)
     async with sessions() as session:
         for log, killed, uid in [(1,True,123),(2,False,123),(3,False,456)]:
             fields={col.name:0 for col in Record.__table__.columns if col.name!='id'}
@@ -77,7 +81,7 @@ async def editors(console, monkeypatch):
                                       'history_damage':1000000 if killed else 300000000,
                                       **({'manual_flag':1,'report':{'max_hp':1000000,'totals':{'123':1000000},'observed_at':now}} if killed else {})})
             session.add(Record(**fields))
-        session.add(Apply(group_id=789,uid=123,boss=2,time=now-1,text='等待确认'))
+        session.add(Apply(**(await queue_owners(session, 789, 123)),boss=2,time=now-1,text='等待确认'))
         await session.commit()
     c.sql, c.sessions, c.period, c.directory = sql,sessions,period,directory
     try: yield c
@@ -105,11 +109,11 @@ async def live_editors(editors, monkeypatch):
         return dict(user_id=kwargs['user_id'], role=c.roles.get(kwargs['user_id'], 'member'), card='成员'+str(kwargs['user_id']))
     monkeypatch.setattr(c.web, 'get_bot', lambda _:SimpleNamespace(self_id='10000', get_group_member_info=member))
     async with c.sessions() as session:
-        session.add_all([Apply(group_id=789, uid=123, boss=1, time=now-10, text='本期申请'),
-                         Apply(group_id=789, uid=888, boss=1, time=c.period.start-1, text='上期申请'),
-                         Tree(group_id=789, uid=777, boss=2, time=now+60, text='未来挂树'),
-                         Tree(group_id=789, uid=999, boss=3, time=now-10, text='本期挂树'),
-                         Subscribe(group_id=789, uid=999, boss=3, lap=0, text='不限周目预约')])
+        session.add_all([Apply(**(await queue_owners(session, 789, 123)), boss=1, time=now-10, text='本期申请'),
+                         Apply(**(await queue_owners(session, 789, 888)), boss=1, time=c.period.start-1, text='上期申请'),
+                         Tree(**(await queue_owners(session, 789, 777)), boss=2, time=now+60, text='未来挂树'),
+                         Tree(**(await queue_owners(session, 789, 999)), boss=3, time=now-10, text='本期挂树'),
+                         Subscribe(**(await queue_owners(session, 789, 999)), boss=3, lap=0, text='不限周目预约')])
         await session.commit()
     c.calls, c.now, c.snapshot = calls, now, snapshot
     c.login(456)
@@ -157,6 +161,26 @@ async def test_reports_without_damage_context_never_read_records(live_editors, m
         assert response.json()['report']['sections'][0][2] == []
 
 
+async def test_should_show_the_monitors_current_group_card_on_the_web_status_page(live_editors, monkeypatch):
+    from src.plugins.priconne import monitor_accounts as accounts
+
+    c = live_editors
+    monkeypatch.setenv("PRICONNE_CREDENTIAL_KEY", "test-key")
+    async with c.sessions.begin() as db:
+        subjects = await queue_owners(db, 789, 123)
+    room, owner = subjects["group_uuid"], subjects["user_uuid"]
+    await accounts.bind(owner, {}, "701", "fixture-token")
+    await accounts.configure(room, owner, c.period.id, "10000")
+    lease = await accounts.claim(room, c.period.id)
+    await accounts.checkpoint(lease, {**c.snapshot, "monitor_name": "游戏角色"})
+
+    response = await c.client.get("/manage/api/clanbattle/status")
+
+    assert response.status_code == 200
+    sections = response.json()["report"]["sections"]
+    assert next(rows for _, columns, rows, _ in sections if "监控人" in columns)[0][0] == "成员123"
+
+
 async def test_online_status_keeps_damage_colors_and_skips_queue_nicknames(live_editors):
     from src.plugins.priconne.orm.models import Record
     c = live_editors
@@ -192,12 +216,12 @@ async def test_people_self_binding_collision_cleanup_and_failed_save(editors, mo
     c.login(123);body.update(qq='456',uid=None)
     assert (await c.client.post('/manage/api/clanbattle/people/link',json=body)).status_code==403
     c.login(456);data=await people();body.update(expected=data['version'],qq='123',uid=None)
-    old=(c.directory/'member_links.json').read_bytes()
-    async def fail(*args):raise OSError('disk full')
+    from src.plugins.priconne.clanbattle import ownership
+    async def fail(*args, **kwargs):raise OSError('storage unavailable')
     with monkeypatch.context() as patch:
-        patch.setattr(c.clan,'write_config',fail)
+        patch.setattr(ownership,'write_file',fail)
         assert (await c.client.post('/manage/api/clanbattle/people/link',json=body)).status_code==503
-    assert (c.directory/'member_links.json').read_bytes()==old
+    assert (await people())['version']==body['expected']
     assert (await c.client.post('/manage/api/clanbattle/people/link',json=body)).status_code==200
 
 
@@ -233,6 +257,8 @@ async def test_correction_preview_save_undo_and_collection_cannot_revive_old_ove
     preview=await c.client.post(base+'preview',json=body)
     assert preview.status_code==200,preview.text
     assert preview.json()['after']['records'][1]['carry_source_id']==1
+    assert preview.json()['before']['knife_label']=='1～1.5刀'
+    assert preview.json()['after']['knife_label']=='1刀'
     assert (await c.client.get('/manage/api/clanbattle/records/2')).json()['record']['revision']==0
     save=await c.client.post(base+'save',json={**body,'expected':preview.json()['version']})
     assert save.status_code==200,save.text
@@ -479,10 +505,12 @@ async def test_web_damage_tiers_read_real_sql_and_exclude_other_groups_periods_a
     monkeypatch.setattr(c.clan, "load_config", config)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     sessions = async_sessionmaker(engine)
+    from src.plugins.platform_adapter import identity
+    monkeypatch.setattr(identity, "get_session", sessions)
     monkeypatch.setattr(sql, "get_session", sessions)
     try:
         async with engine.begin() as conn:
-            await conn.run_sync(lambda db: Record.__table__.create(db))
+            await conn.run_sync(create_battle_tables)
         async with sessions() as session:
             for log, (group, moment, seconds, damage) in enumerate([
                 (789, period.start + 3600, 90, 50_000_000),
@@ -574,10 +602,10 @@ async def test_correction_rechecks_changes_while_computation_does_not_hold_group
             async with c.sql.group_write_lock(789):
                 if change in ('coverage', 'heartbeat'):
                     file = c.directory/'clanbattle.json'
-                    config = json.loads(file.read_text(encoding='utf-8'))
+                    config = await c.clan.load_config(file)
                     if change == 'coverage':config['record_coverage']['complete'] = False
                     else:config['record_coverage']['through'] += 1
-                    file.write_text(json.dumps(config), encoding='utf-8')
+                    await c.clan.write_config(file, config)
                 async with c.sessions() as session:
                     row = (await session.execute(select(Record).where(Record.id == 3))).scalar_one()
                     if change == 'peer':row.damage += 1
@@ -670,3 +698,147 @@ async def test_people_snapshot_keeps_capture_time_and_releases_group_lock(editor
     assert data['freshness']['game_day'] == c.sql.game_day_start(cutoff-1)
     assert next(row for row in data['items'] if row['pcrid']=='123')['qq'] == []
     assert next(row for row in (await c.client.get('/manage/api/clanbattle/people')).json()['items'] if row['pcrid']=='123')['qq'] == ['123']
+
+
+async def test_should_join_official_registrations_to_the_roster_and_reject_premerge_cleanup(editors):
+    from src import platform_identity as ids
+    from src.qq_identity import OfficialIdentity
+    from src.plugins.priconne.clanbattle import ownership
+    c = editors
+    c.login(456)
+    who = OfficialIdentity("app", "member-A", "room-A")
+    async with c.sessions.begin() as db:
+        group = await ownership.import_group(db, 789, c.path)
+        key = ids.ProviderKey.official(who, "user")
+        native = await ids.resolve(db, key)
+        await ownership.register_game_member(db, group, native, "123", 42)
+    await c.sql.SubscribeDao(group).add_subscribe(native, 3, 30, "原生预约")
+    url = "/manage/api/clanbattle/"
+    original = (await c.client.get(url + "people")).json()["items"]
+    existing = next(e for row in original for e in row["registrations"] if e["text"] == "等待确认")
+    before = dict(kind="apply", id=existing["id"], expected=existing["expected"], period_id=42)
+
+    # 两端都已登记后确认同一人，保留两笔归属与当前版本。
+    async with c.sessions.begin() as db:
+        await ids.merge_verified(db, ids.ProviderKey.onebot("user", "123"), key)
+    rows = (await c.client.get(url + "people")).json()["items"]
+    queue = (await c.client.get(url + "queues")).json()
+    stale = await c.client.post(url + "queues/delete", json=before)
+    c.roles[456] = "member"
+    denied = await c.client.post(url + "queues/delete", json=before)
+
+    first = next(row for row in original if row["pcrid"] == "123")
+    assert first["state"] == "bound" and first["qq"] == []
+    assert [(e["user_uuid"], e["display_name"], e["qq"]) for e in first["registrations"]] == [(native, "成员甲", None)]
+    member = next(row for row in rows if row["pcrid"] == "123")
+    assert member["qq"] == ["123"]
+    assert {e["text"] for e in member["registrations"]} == {"等待确认", "原生预约"}
+    assert {(e["user_uuid"], e["display_name"], e["qq"]) for e in queue["items"]} == {(native, "成员甲", "123")}
+    assert (stale.status_code, denied.status_code) == (409, 403)
+    c.roles[456] = "admin"
+    version = (await c.client.get(url + "people")).json()["version"]
+    assert (await c.client.post(url + "people/link", json=dict(period_id=42, expected=version, qq=native, uid=None))).status_code == 422
+    unlinked = await c.client.post(url + "people/link", json=dict(period_id=42, expected=version, user_uuid=native, uid=None))
+    assert unlinked.status_code == 200
+    refreshed = (await c.client.get(url + "people")).json()["items"]
+    assert next(row for row in refreshed if row["pcrid"] == "123")["state"] == "unbound"
+    current = next(e for e in member["registrations"] if e["id"] == existing["id"] and e["kind"] == "apply")
+    assert (await c.client.post(url + "queues/delete", json={**before, "expected": current["expected"]})).status_code == 200
+    assert await c.sql.SubscribeDao(group).get_subscriber(3) == [(native, 30, "原生预约")]
+
+
+@pytest.mark.parametrize("change", ["stopped", "period_changed"])
+async def test_should_hide_web_status_counts_when_monitor_changes_during_record_read(live_editors, monkeypatch, change):
+    c = live_editors
+    fetch = c.sql.RecordDao.get_report_records
+    async def read(dao, *args):
+        rows = await fetch(dao, *args)
+        if change == "stopped":
+            c.clan.clanbattle_info[789].loop_check = False
+        else:
+            path = c.directory / "clanbattle.json"
+            config = await c.clan.load_config(path)
+            config["clan_battle_id"] = c.period.id + 1
+            await c.clan.write_config(path, config)
+        return rows
+    monkeypatch.setattr(c.sql.RecordDao, "get_report_records", read)
+
+    reply = await c.client.get("/manage/api/clanbattle/status")
+
+    assert reply.status_code == 200
+    bosses = next(section[2] for section in reply.json()["report"]["sections"] if section[0] == "五王进度")
+    assert [(row[2], row[4], row[5]) for row in bosses] == [("历史快照", "未知", "未知")] * 5
+
+
+async def test_should_use_the_same_push_settings_for_a_group_number_and_its_uuid(editors):
+    from src.plugins.priconne.clanbattle.service import battle_group
+    c = editors
+    c.login(456, group=None)
+    room = await battle_group(789)
+    path = "/manage/api/clanbattle/settings"
+    original = (await c.client.get(path, params={"group": "789"})).json()["settings"]
+    first = await c.client.post(path, params={"group": "789"}, json={"expected": original, "changes": {"broadcast": False}})
+    assert first.status_code == 200
+
+    by_uuid = await c.client.get(path, params={"group": room})
+
+    assert by_uuid.json()["settings"] == {"broadcast": False, "rankline": False}
+    changed = await c.client.post(path, params={"group": room}, json={"expected": by_uuid.json()["settings"], "changes": {"rankline": True}})
+    assert changed.status_code == 200
+    assert (await c.client.get(path, params={"group": "789"})).json()["settings"] == {"broadcast": False, "rankline": True}
+
+
+async def test_should_display_only_current_official_group_names_in_the_web_queue(editors, seeded_song_db, qq_transport, monkeypatch):
+    from src import platform_identity as ids, qq_identity as proof
+    from src.plugins.platform_adapter import identity
+    from src.plugins.priconne.clanbattle import service
+    c = editors
+    bot, _ = qq_transport
+    await proof.GroupBinding.create(legacy_group="789", app_id=bot.self_id, group_openid="current", delivery="qq")
+    await proof.UserBinding.create(app_id=bot.self_id, room="current", openid="admin", qq="456", source="manual")
+    monkeypatch.setattr(identity, "get_session", c.sessions)
+    monkeypatch.setattr(c.web, "get_bot", lambda _: bot)
+    async def state(self, *, group_id):
+        assert group_id == "current"
+    async def profile(self, *, group_openid, member_openid):
+        assert group_openid == "current" and member_openid in {"admin", "same"}
+        return SimpleNamespace(member_openid=member_openid, bot=False, username="本群名片", member_role="admin")
+    monkeypatch.setattr(type(bot), "get_group_bot_state", state, raising=False)
+    monkeypatch.setattr(type(bot), "get_group_member", profile, raising=False)
+    group = await service.battle_group(789)
+    async with c.sessions.begin() as db:
+        participants = [await ids.resolve(db, ids.ProviderKey.official(proof.OfficialIdentity(app, "same", room), "user"))
+                        for app, room in [(bot.self_id, "current"), (bot.self_id, "foreign"), ("other-app", "current")]]
+    for index, user in enumerate(participants):
+        await c.sql.SubscribeDao(group).add_subscribe(user, 1, 0, str(index))
+    session = c.portal.sessions.issue(platform_id="private", legacy_qq="456", adapter="qq", label="测试",
+                                      bot_id=bot.self_id, group_id=789)
+    c.client.headers["Authorization"] = "Bearer " + session.key
+
+    reply = await c.client.get("/manage/api/clanbattle/queues")
+
+    assert reply.status_code == 200
+    assert {e["user_uuid"]: (e["display_name"], e["qq"]) for e in reply.json()["items"] if e["kind"] == "subscribe"} == {
+        participants[0]: ("本群名片", None), participants[1]: ("群成员", None), participants[2]: ("群成员", None)}
+
+
+async def test_should_keep_disputed_knives_visible_and_label_only_applications(live_editors):
+    from src.plugins.priconne.clanbattle.reports import encode_declaration
+    from src.plugins.priconne.orm.models import Apply, Tree
+    c = live_editors
+    claim = dict(event=42, lap=39, hp=500000000, kind="full", seconds=90, damage=1000000, note="第一端")
+    first = encode_declaration(claim)
+    second = encode_declaration({**claim, "damage": 2000000, "note": "第二端"})
+    async with c.sessions.begin() as db:
+        owner = await queue_owners(db, 789, 123)
+        second_owner = await queue_owners(db, 789, 456)
+        db.add_all([Apply(**owner, boss=1, time=c.now-20, text=text) for text in (first, second)])
+        # 同时粘贴在申请和挂树里的同一条留言，只在申请上显示伤害申报状态。
+        db.add_all([model(**second_owner, boss=1, time=c.now-20, text=first) for model in (Apply, Tree)])
+
+    reply = await c.client.get("/manage/api/clanbattle/queues")
+
+    assert reply.status_code == 200
+    items = reply.json()["items"]
+    assert {e["text"] for e in items if e["qq"] == "123" and "待核验" in e["status"]} == {first, second}
+    assert {(e["kind"], e["status"]) for e in items if e["qq"] == "456"} == {("tree", ""), ("apply", "有挂树登记，需确认")}

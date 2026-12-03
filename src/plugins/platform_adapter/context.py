@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.adapters.qq.event import Event as QQEvent, InteractionCreateEvent, QQMessageEvent
+
 
 def _call_string_method(obj: Any, name: str) -> str | None:
     method = getattr(obj, name, None)
@@ -46,22 +49,38 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
-def get_user_id(event: Any) -> int | None:
+def get_user_id(event: Any) -> int | str | None:
+    if isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent)):
+        return event.get_user_id()
+    if isinstance(event, InteractionCreateEvent) and event.chat_type in (1, 2):
+        return event.get_user_id()
     return _to_int(_first_attr(event, "user_id", "sender_id", "from_id") or _call_string_method(event, "get_user_id"))
 
 
-def get_group_id(event: Any) -> int | None:
+def raw_group_id(event: Any) -> int | str | None:
+    if isinstance(event, GroupMessageCreateEvent) or (isinstance(event, InteractionCreateEvent) and event.chat_type == 1):
+        return event.group_openid
     value = _first_attr(event, "group_id", "guild_id", "channel_id")
     if value is None:
         value = _first_nested_attr(event, ("chat", "id"), ("channel", "id"), ("guild", "id"))
+    return value
+
+
+def get_group_id(event: Any) -> int | str | None:
+    value = raw_group_id(event)
+    if isinstance(event, GroupMessageCreateEvent) or (isinstance(event, InteractionCreateEvent) and event.chat_type == 1):
+        return value
     return _to_int(value)
 
 
-def get_message_id(event: Any) -> str | None:
-    value = _first_attr(event, "message_id", "id")
-    if value is None:
-        return None
-    return str(value)
+def get_message_id(event: Any) -> int | str | None:
+    return _first_attr(event, "message_id", "id")
+
+
+def get_reply_message(event):
+    if isinstance(event, QQMessageEvent):
+        return event.get_reply_message()
+    return getattr(getattr(event, "reply", None), "message", None)
 
 
 def get_plain_text(event: Any) -> str:
@@ -81,7 +100,9 @@ def get_platform(bot: Any | None = None, event: Any | None = None) -> str:
         except Exception:
             pass
     event_name = event.__class__.__module__ if event is not None else ""
-    if "onebot" in event_name:
+    if isinstance(event, QQEvent):
+        return "qq"
+    if "onebot" in event_name.split("."):
         return "onebot"
     if "telegram" in event_name:
         return "telegram"
@@ -95,27 +116,30 @@ def is_group_event(event: Any) -> bool:
 @dataclass(frozen=True)
 class PlatformContext:
     platform: str
-    user_id: int | None
-    group_id: int | None
+    user_id: int | str | None
+    group_id: int | str | None
     message_id: str | None
     raw_message: str
     is_group: bool
     is_private: bool
+    bot_id: str | None = None
 
     @classmethod
     def from_event(cls, event: Any, bot: Any | None = None) -> "PlatformContext":
         group_id = get_group_id(event)
+        message_id = get_message_id(event)
         return cls(
             platform=get_platform(bot, event),
             user_id=get_user_id(event),
             group_id=group_id,
-            message_id=get_message_id(event),
+            message_id=str(message_id) if message_id is not None else None,
             raw_message=get_plain_text(event),
             is_group=group_id is not None,
             is_private=group_id is None,
+            bot_id=getattr(bot, "self_id", None),
         )
 
-    def require_group_id(self) -> int:
+    def require_group_id(self) -> int | str:
         if self.group_id is None:
             raise ValueError("current event has no group context")
         return self.group_id

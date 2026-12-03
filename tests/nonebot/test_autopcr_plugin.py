@@ -210,39 +210,20 @@ async def test_autopcr_remote_result_rendering(app):
     assert module.startswith(b"\x89PNG")
 
 
-async def test_autopcr_context_can_include_visible_user_ids(app, monkeypatch):
+@pytest.mark.parametrize("command", ["find_ghost", "clean_ghost"])
+async def test_should_decline_roster_cleanup_before_reading_members_or_accounts(app, command):
     _load_autopcr()
-
     from src.plugins.autopcr import handlers
 
-    monkeypatch.setattr(handlers, "ACTIVE_GROUPS", {"100", "not-a-group"})
+    class Chat:
+        def __init__(self):
+            self.replies = []
+        async def send(self, message):
+            self.replies.append(message)
 
-    class FakeBotEvent:
-        async def group_id(self):
-            return "200"
-
-        async def send_qq(self):
-            return "123"
-
-        async def is_admin(self):
-            return True
-
-        async def is_super_admin(self):
-            return False
-
-        async def call_action(self, action, **params):
-            assert action == "get_group_member_list"
-            if params["group_id"] == 100:
-                return [{"user_id": 111}, {"user_id": "222"}]
-            if params["group_id"] == 200:
-                return [{"user_id": "222"}, {"user_id": 333}]
-            raise AssertionError(params)
-
-    context = await handlers._context(FakeBotEvent(), include_visible_user_ids=True)
-
-    assert context["sender_qq"] == "123"
-    assert context["group_id"] == "200"
-    assert context["visible_user_ids"] == ["111", "222", "333"]
+    chat = Chat()
+    await getattr(handlers, command)(chat)
+    assert len(chat.replies) == 1 and "停用" in chat.replies[0]
 
 
 async def test_autopcr_remote_binary_image_response(app):

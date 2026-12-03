@@ -1,11 +1,16 @@
 from nonebot import get_driver, on_command
 from nonebot.adapters import Event, Message
+from nonebot.adapters.qq import C2CMessageCreateEvent
 from nonebot.params import CommandArg
-from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 
+from src.plugin_adapters.context import BOT_ADMIN
+from src.plugin_routing import register_feature
+from src.qq_identity import number, store_ready
+from src.plugins.platform_adapter import identity
 from src.plugins.platform_adapter.context import PlatformContext
 
+from . import store  # Register permission models and their identity merger for the ORM.
 from .config import Config, plugin_config
 from .core import get_permission_manager
 from .privilege import PrivilegeLevel, level_name
@@ -41,13 +46,22 @@ __plugin_meta__ = PluginMetadata(
     ),
 )
 
-_cmd = on_command("perm", permission=SUPERUSER, priority=1, block=True)
+_cmd = on_command("perm", permission=BOT_ADMIN, priority=1, block=True, force_whitespace=True)
+register_feature(_cmd, "permission_admin", stateless=True)
 
 _TICK = "✓"
 _CROSS = "✗"
 
 
-def _help() -> str:
+def _help(official=False) -> str:
+    if official:
+        return (
+            "perm user on|off <plugin_id> <用户UUID或QQ号>\n"
+            "perm matchers <plugin_id>\n"
+            "perm level list|set|reset\n"
+            "perm blacklist add|del <用户UUID或QQ号> | list\n"
+            "perm whitelist add|del <用户UUID或QQ号> | list"
+        )
     return (
         "[perm] SUPERUSER\n"
         "perm list\n"
@@ -63,18 +77,44 @@ def _help() -> str:
     )
 
 
+async def _set_user_rule(rule, target, *, plugin="", enabled):
+    async with identity.get_session() as db, db.begin():
+        legacy = target if target.isascii() and target.isdecimal() else None
+        owner = await identity.verified_user(db, number=number(legacy)) if legacy else target
+        await store.set_rule(db, rule, owner, plugin=plugin, enabled=enabled)
+        return legacy or await identity.provider_address(db, owner, "user", "onebot", "")
+
+
+async def _set_group_rule(plugin, group, *, enabled):
+    if store_ready():
+        async with identity.get_session() as db, db.begin():
+            room = await identity.verified_group(db, number=str(group))
+            await store.set_rule(db, "blocked_groups", room, plugin=plugin, enabled=enabled)
+    mgr = get_permission_manager()
+    (mgr.block_in_group if enabled else mgr.unblock_in_group)(plugin, group)
+
+
+async def _list_uuid_rules():
+    async with identity.get_session() as db, db.begin():
+        return await store.snapshot(db)
+
+
 @_cmd.handle()
 async def _(event: Event, args: Message = CommandArg()) -> None:
     ctx = PlatformContext.from_event(event)
+    official = isinstance(event, C2CMessageCreateEvent)
+    uuid_permissions = official or store_ready()
     parts = args.extract_plain_text().strip().split()
     if not parts:
-        await _cmd.finish(_help())
+        await _cmd.finish(_help(official))
 
     mgr = get_permission_manager()
     sub = parts[0].lower()
 
     if sub in ("help", "h", "帮助"):
-        await _cmd.finish(_help())
+        await _cmd.finish(_help(official))
+    if official and sub not in {"matchers", "level", "user", "blacklist", "whitelist"}:
+        await _cmd.finish("官方好友私聊支持用户权限。群权限请在 OneBot 的目标群或已配置的控制台群操作。")
 
     if sub == "reload":
         summary = mgr.reload_from_disk()
@@ -132,10 +172,10 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
         if sub == "off":
             if pid == "permission_admin":
                 await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-            mgr.block_in_group(pid, gid)
+            await _set_group_rule(pid, gid, enabled=True)
             await _cmd.finish(f"已在当前群禁用：{pid}")
         else:
-            mgr.unblock_in_group(pid, gid)
+            await _set_group_rule(pid, gid, enabled=False)
             await _cmd.finish(f"已在当前群恢复：{pid}")
 
     if sub in ("glob", "g"):
@@ -168,10 +208,10 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
         if action == "off":
             if pid == "permission_admin":
                 await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-            mgr.block_in_group(pid, target_gid)
+            await _set_group_rule(pid, target_gid, enabled=True)
             await _cmd.finish(f"已在群 {target_gid} 禁用：{pid}")
         else:
-            mgr.unblock_in_group(pid, target_gid)
+            await _set_group_rule(pid, target_gid, enabled=False)
             await _cmd.finish(f"已在群 {target_gid} 恢复：{pid}")
 
     if sub == "user":
@@ -183,22 +223,27 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
         pid = parts[2]
         if not mgr.is_plugin_loaded(pid):
             await _cmd.finish(f"插件 {pid} 不存在，请使用 perm list 查看可用的插件 ID。")
+        blocked = action == "off"
+        if blocked and pid == "permission_admin":
+            await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
+        target_uid = parts[3]
         try:
-            target_uid = int(parts[3])
-        except ValueError:
-            await _cmd.finish("UID 无效")
-        if action == "off":
-            if pid == "permission_admin":
-                await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-            mgr.block_user(pid, target_uid)
-            await _cmd.finish(f"已对用户 {target_uid} 禁用：{pid}")
-        else:
-            mgr.unblock_user(pid, target_uid)
-            await _cmd.finish(f"已对用户 {target_uid} 恢复：{pid}")
+            legacy = (
+                await _set_user_rule("blocked_users", target_uid, plugin=pid, enabled=blocked)
+                if uuid_permissions else number(target_uid)
+            )
+        except ValueError as exc:
+            await _cmd.finish(f"无法识别用户：{exc}")
+        if legacy:
+            (mgr.block_user if blocked else mgr.unblock_user)(pid, int(legacy))
+        await _cmd.finish(f"已对用户 {target_uid} {'禁用' if blocked else '恢复'}：{pid}")
 
     if sub == "clear":
         if len(parts) < 2:
             await _cmd.finish("用法：perm clear <plugin_id>")
+        if uuid_permissions:
+            async with identity.get_session() as db, db.begin():
+                await store.clear_blocks(db, parts[1])
         mgr.clear_blocks(parts[1])
         await _cmd.finish(f"已清除禁用记录：{parts[1]}")
 
@@ -207,6 +252,9 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
             await _cmd.finish("用法：perm wl <plugin_id>")
         pid = parts[1]
         snap = mgr.get_snapshot(pid)
+        if uuid_permissions:
+            saved = (await _list_uuid_rules())["plugins"].get(pid, {})
+            snap = {**(snap or {}), **saved} or None
         if snap is None:
             await _cmd.finish(f"{pid}：当前没有已禁用的群或用户，也没有 matcher 等级配置")
         lines = [f"{pid}："]
@@ -265,6 +313,9 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
                 await _cmd.finish("用法：perm level list <plugin_id>")
             pid = parts[2]
             levels = mgr.get_matcher_levels(pid)
+            if uuid_permissions:
+                entry = (await _list_uuid_rules())["plugins"].get(pid, {})
+                levels.update(entry.get("matcher_levels", {}))
             if not levels:
                 await _cmd.finish(f"{pid}：无 matcher 等级配置")
             lines = [f"{pid} matcher 等级："]
@@ -289,9 +340,15 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
                     await _cmd.finish(
                         f"无效等级：{parts[4]}。可用：BLACK, DEFAULT, NORMAL, PRIVATE, ADMIN, OWNER, WHITE, SUPERUSER"
                     )
+                if uuid_permissions:
+                    async with identity.get_session() as db, db.begin():
+                        await store.set_level(db, pid, handler_name, lvl.value)
                 mgr.set_matcher_level(pid, handler_name, lvl.value)
                 await _cmd.finish(f"已设置 {pid}/{handler_name} → {level_name(lvl.value)} ({lvl.value})")
             else:
+                if uuid_permissions:
+                    async with identity.get_session() as db, db.begin():
+                        await store.set_level(db, pid, handler_name, None)
                 mgr.reset_matcher_level(pid, handler_name)
                 await _cmd.finish(f"已重置 {pid}/{handler_name} 的等级配置")
             return
@@ -302,56 +359,39 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
 
     # ── blacklist ─────────────────────────────────────────────
 
-    if sub == "blacklist":
+    if sub in store.GLOBAL:
+        black = sub == "blacklist"
+        label = "全局黑名单" if black else "全局白名单"
+        usage = f"用法：perm {sub} add|del <uid> | list"
         if len(parts) < 2:
-            await _cmd.finish("用法：perm blacklist add|del <uid> | list")
+            await _cmd.finish(usage)
         action = parts[1].lower()
         if action == "list":
-            bl = mgr.get_blacklist()
-            if not bl:
-                await _cmd.finish("全局黑名单为空")
-            await _cmd.finish(f"全局黑名单：{','.join(str(x) for x in bl)}")
+            values = (
+                (await _list_uuid_rules())["global"][sub] if official
+                else mgr.get_blacklist() if black else mgr.get_whitelist()
+            )
+            if not values:
+                await _cmd.finish(f"{label}为空")
+            await _cmd.finish(f"{label}：{','.join(map(str, values))}")
         if action in ("add", "del"):
             if len(parts) < 3:
-                await _cmd.finish(f"用法：perm blacklist {action} <uid>")
+                await _cmd.finish(usage)
+            enabled = action == "add"
+            target = parts[2]
             try:
-                uid = int(parts[2])
-            except ValueError:
-                await _cmd.finish("UID 无效")
-            if action == "add":
-                mgr.add_to_blacklist(uid)
-                await _cmd.finish(f"已添加 {uid} 到全局黑名单")
-            else:
-                mgr.remove_from_blacklist(uid)
-                await _cmd.finish(f"已从全局黑名单移除 {uid}")
-            return
-        await _cmd.finish("用法：perm blacklist add|del <uid> | list")
+                legacy = (
+                    await _set_user_rule(sub, target, enabled=enabled) if uuid_permissions else number(target)
+                )
+            except ValueError as exc:
+                await _cmd.finish(f"无法识别用户：{exc}")
+            if legacy:
+                if black:
+                    update = mgr.add_to_blacklist if enabled else mgr.remove_from_blacklist
+                else:
+                    update = mgr.add_to_whitelist if enabled else mgr.remove_from_whitelist
+                update(int(legacy))
+            await _cmd.finish(f"已添加 {target} 到{label}" if enabled else f"已从{label}移除 {target}")
+        await _cmd.finish(usage)
 
-    # ── whitelist ─────────────────────────────────────────────
-
-    if sub == "whitelist":
-        if len(parts) < 2:
-            await _cmd.finish("用法：perm whitelist add|del <uid> | list")
-        action = parts[1].lower()
-        if action == "list":
-            wl = mgr.get_whitelist()
-            if not wl:
-                await _cmd.finish("全局白名单为空")
-            await _cmd.finish(f"全局白名单：{','.join(str(x) for x in wl)}")
-        if action in ("add", "del"):
-            if len(parts) < 3:
-                await _cmd.finish(f"用法：perm whitelist {action} <uid>")
-            try:
-                uid = int(parts[2])
-            except ValueError:
-                await _cmd.finish("UID 无效")
-            if action == "add":
-                mgr.add_to_whitelist(uid)
-                await _cmd.finish(f"已添加 {uid} 到全局白名单")
-            else:
-                mgr.remove_from_whitelist(uid)
-                await _cmd.finish(f"已从全局白名单移除 {uid}")
-            return
-        await _cmd.finish("用法：perm whitelist add|del <uid> | list")
-
-    await _cmd.finish(_help())
+    await _cmd.finish(_help(official))

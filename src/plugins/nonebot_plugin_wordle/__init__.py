@@ -1,16 +1,20 @@
 import asyncio
+import re
 from asyncio import TimerHandle
 from typing import Annotated, Any
 
 from nonebot import on_regex, require
+from nonebot.adapters import Bot, Event
+from nonebot.adapters.qq.event import QQMessageEvent
 from nonebot.log import logger
 from nonebot.matcher import Matcher
-from nonebot.params import EventToMe, RegexDict
+from nonebot.params import Depends, EventToMe, RegexDict
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 from nonebot.utils import run_sync
+from src.plugin_routing import register_feature
+from src.plugins.platform_adapter.identity import dispatch_subjects
 
 require("nonebot_plugin_alconna")
-require("nonebot_plugin_session")
 
 from nonebot_plugin_alconna import (
     AlcMatches,
@@ -24,8 +28,6 @@ from nonebot_plugin_alconna import (
     UniMessage,
     on_alconna,
 )
-from nonebot_plugin_session import SessionId, SessionIdType
-
 from .data_source import GuessResult, Wordle
 from .utils import dic_list, random_word
 
@@ -46,9 +48,7 @@ __plugin_meta__ = PluginMetadata(
     ),
     type="application",
     homepage="https://github.com/noneplugin/nonebot-plugin-wordle",
-    supported_adapters=inherit_supported_adapters(
-        "nonebot_plugin_alconna", "nonebot_plugin_session"
-    ),
+    supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna"),
     extra={
         "example": "@我 猜单词 -l 6 -d CET6",
     },
@@ -58,22 +58,12 @@ __plugin_meta__ = PluginMetadata(
 games: dict[str, Wordle] = {}
 timers: dict[str, TimerHandle] = {}
 
-UserId = Annotated[str, SessionId(SessionIdType.GROUP)]
+async def game_scope(bot: Bot, event: Event) -> str:
+    subjects = await dispatch_subjects(bot, event)
+    return subjects.group or subjects.user
 
 
-def game_is_running(user_id: UserId) -> bool:
-    return user_id in games
-
-
-def game_not_running(user_id: UserId) -> bool:
-    return user_id not in games
-
-
-def same_user(game_user_id: str):
-    def _same_user(user_id: UserId) -> bool:
-        return user_id in games and user_id == game_user_id
-
-    return _same_user
+GameScope = Annotated[str, Depends(game_scope)]
 
 
 wordle_alc = Alconna(
@@ -85,14 +75,12 @@ wordle_alc = Alconna(
 matcher_wordle = on_alconna(
     wordle_alc,
     aliases=("猜单词",),
-    rule=game_not_running,
     use_cmd_start=True,
     block=True,
     priority=13,
 )
 matcher_hint = on_alconna(
     "提示",
-    rule=game_is_running,
     use_cmd_start=True,
     block=True,
     priority=13,
@@ -100,25 +88,29 @@ matcher_hint = on_alconna(
 matcher_stop = on_alconna(
     "结束",
     aliases=("结束游戏", "结束猜单词"),
-    rule=game_is_running,
     use_cmd_start=True,
     block=True,
     priority=13,
 )
-matchers_word: dict[str, type[Matcher]] = {}
+for command_matcher in (matcher_wordle, matcher_hint, matcher_stop):
+    command_matcher.prefilter_qq_group_text = True
+    register_feature(command_matcher, "wordle", native=True)
+
+word_pattern = re.compile(r"^(?P<word>[a-zA-Z]{3,8})$")
+matcher_word = on_regex(word_pattern.pattern, block=False, priority=14)
+register_feature(matcher_word, "wordle", passive=True, stateless=True,
+                 message_match=lambda text: bool(games) and word_pattern.fullmatch(text) is not None)
 
 
-def stop_game(user_id: str):
-    if timer := timers.pop(user_id, None):
+def stop_game(scope: str):
+    if timer := timers.pop(scope, None):
         timer.cancel()
-    games.pop(user_id, None)
-    if matcher := matchers_word.pop(user_id, None):
-        matcher.destroy()
+    games.pop(scope, None)
 
 
-async def stop_game_timeout(matcher: Matcher, user_id: str):
-    game = games.get(user_id, None)
-    stop_game(user_id)
+async def stop_game_timeout(matcher: Matcher, scope: str):
+    game = games.get(scope)
+    stop_game(scope)
     if game:
         msg = "猜单词超时，游戏结束"
         if len(game.guessed_words) >= 1:
@@ -126,20 +118,20 @@ async def stop_game_timeout(matcher: Matcher, user_id: str):
         await matcher.send(msg)
 
 
-def set_timeout(matcher: Matcher, user_id: str, timeout: float = 300):
-    if timer := timers.get(user_id, None):
+def set_timeout(matcher: Matcher, scope: str, timeout: float = 300):
+    if timer := timers.get(scope):
         timer.cancel()
     loop = asyncio.get_running_loop()
-    timer = loop.call_later(
-        timeout, lambda: asyncio.ensure_future(stop_game_timeout(matcher, user_id))
+    timers[scope] = loop.call_later(
+        timeout, lambda: asyncio.create_task(stop_game_timeout(matcher, scope))
     )
-    timers[user_id] = timer
 
 
 @matcher_wordle.handle()
 async def _(
     matcher: Matcher,
-    user_id: UserId,
+    event: Event,
+    scope: GameScope,
     alc_matches: AlcMatches,
     to_me: bool = EventToMe(),
     length: Query[int] = AlconnaQuery("length", 5),
@@ -147,7 +139,7 @@ async def _(
 ):
     header_match = str(alc_matches.header_match.result)
     command = str(wordle_alc.command)
-    if not (to_me or bool(header_match.rstrip(command))):
+    if scope in games or not (isinstance(event, QQMessageEvent) or to_me or header_match != command):
         logger.debug("Not to me, ignore")
         matcher.block = False
         await matcher.finish()
@@ -161,16 +153,8 @@ async def _(
     word, meaning = random_word(dictionary.result, length.result)
     game = Wordle(word, meaning)
 
-    games[user_id] = game
-    set_timeout(matcher, user_id)
-    matcher_word = on_regex(
-        rf"^(?P<word>[a-zA-Z]{{{length.result}}})$",
-        rule=same_user(user_id),
-        block=True,
-        priority=14,
-    )
-    matcher_word.append_handler(handle_word)
-    matchers_word[user_id] = matcher_word
+    games[scope] = game
+    set_timeout(matcher, scope)
 
     msg = Text(
         f"你有{game.rows}次机会猜出单词，单词长度为{game.length}，请发送单词"
@@ -179,9 +163,11 @@ async def _(
 
 
 @matcher_hint.handle()
-async def _(matcher: Matcher, user_id: UserId):
-    game = games[user_id]
-    set_timeout(matcher, user_id)
+async def _(matcher: Matcher, scope: GameScope):
+    if (game := games.get(scope)) is None:
+        matcher.block = False
+        return
+    set_timeout(matcher, scope)
 
     hint = game.get_hint()
     if not hint.replace("*", ""):
@@ -191,9 +177,11 @@ async def _(matcher: Matcher, user_id: UserId):
 
 
 @matcher_stop.handle()
-async def _(matcher: Matcher, user_id: UserId):
-    game = games[user_id]
-    stop_game(user_id)
+async def _(matcher: Matcher, scope: GameScope):
+    if (game := games.get(scope)) is None:
+        matcher.block = False
+        return
+    stop_game(scope)
 
     msg = "游戏已结束"
     if len(game.guessed_words) >= 1:
@@ -201,17 +189,18 @@ async def _(matcher: Matcher, user_id: UserId):
     await matcher.finish(msg)
 
 
-async def handle_word(
-    matcher: Matcher, user_id: UserId, matched: dict[str, Any] = RegexDict()
-):
-    game = games[user_id]
-    set_timeout(matcher, user_id)
-
+@matcher_word.handle()
+async def handle_word(matcher: Matcher, scope: GameScope, matched: dict[str, Any] = RegexDict()):
     word = str(matched["word"])
+    game = games.get(scope)
+    if game is None or len(word) != game.length:
+        return
+    matcher.block = True
+    set_timeout(matcher, scope)
     result = game.guess(word)
 
     if result in [GuessResult.WIN, GuessResult.LOSS]:
-        stop_game(user_id)
+        stop_game(scope)
         msg = Text(
             (
                 "恭喜你猜出了单词！"

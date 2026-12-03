@@ -64,7 +64,7 @@ def cheru2str(c: str) -> str:
     return rex_cheru_word.sub(lambda w: cheru2word(w.group()), c)
 
 
-@sv.on_prefix('切噜一下')
+@sv.on_prefix('切噜一下', feature="clanbattle", stateless=True)
 async def cherulize(bot, ev):
     s = ev.message.extract_plain_text()
     if len(s) > 500:
@@ -73,7 +73,7 @@ async def cherulize(bot, ev):
     await bot.send(ev, '切噜～♪' + str2cheru(s))
 
 
-@sv.on_prefix('切噜～♪')
+@sv.on_prefix('切噜～♪', feature="clanbattle", stateless=True)
 async def decherulize(bot, ev):
     s = ev.message.extract_plain_text()
     if len(s) > 1501:

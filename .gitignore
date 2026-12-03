@@ -46,3 +46,7 @@ notebooks/
 docs/ai/
 .nonebot-adapter-web/
 /docs/plan
+
+# Optional local copies of the deployment fonts.
+/src/plugins/priconne/fonts/misans/
+/src/plugins/chiffon_bot/shared/render_templates/fonts/misans/

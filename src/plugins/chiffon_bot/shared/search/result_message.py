@@ -8,31 +8,29 @@ from __future__ import annotations
 
 from arcade_helper.search import SongQueryResult
 
-from ..bot_response import BotResponse
-from ..song_data import SongData
+from ..bot_response import BotResponse, CommandChoice, CommandChoices
 
 
-def _get_artist(song_data: SongData) -> str:
-    """从 SongData 子类实例中提取曲师名。"""
-    artist = getattr(song_data, "artist", None)
-    return str(artist or "").strip()
+def _song_key(result: SongQueryResult) -> str:
+    namespace = "catalog" if getattr(result.song_data, "catalog_only", False) else "id"
+    return f"{namespace}:{result.song_id}"
+
+
+def _song_label(result: SongQueryResult, show_artist: bool = True) -> str:
+    artist = result.song_data.artist.strip() if result.song_data.artist else ""
+    return f"{result.title}  {artist}" if show_artist and artist else result.title
 
 
 def _result_label(r: SongQueryResult, *, show_artist: bool = True) -> str:
-    """生成结果条目的显示标签；show_artist=True 时附加曲师。"""
-    song_id = f"catalog:{r.song_id}" if getattr(r.song_data, "catalog_only", False) else r.song_id
-    base = f"[{song_id}] {r.title}"
-    if show_artist:
-        artist = _get_artist(r.song_data)
-        if artist:
-            return f"{base}  {artist}"
-    return base
+    return f"[{_song_key(r).removeprefix('id:')}] {_song_label(r, show_artist)}"
 
 
 def build_fuzzy_list_message(
     results: list[SongQueryResult],
-    message_id: int,
+    message_id: int | str | None,
     not_found_text: str = "未找到该乐曲",
+    *,
+    song_command: tuple[str, str] | None = None,
 ) -> BotResponse | None:
     """根据查询结果决定是否提前返回消息。
 
@@ -47,11 +45,20 @@ def build_fuzzy_list_message(
 
     if len(perfect) > 1 or (len(perfect) == 0 and len(results) > 1):
         lines = ["找到多个结果，请使用明确的歌曲 ID 查询：\n"]
+        choices = []
         for result in results[:5]:
-            lines.append(f"{_result_label(result)} ({result.match_score:.0f}%)")
-        if len(results) > 5:
-            lines.append(f"...还有 {len(results) - 5} 个结果")
-        return BotResponse(text="\n".join(lines), reply_to=message_id)
+            key = _song_key(result)
+            song_id = key.removeprefix("id:")
+            label = _song_label(result)
+            score = f"({result.match_score:.0f}%)"
+            lines.append(f"[{song_id}] {label} {score}")
+            if song_command:
+                choices.append(CommandChoice(key, result.title, label, f"[{song_id}] {score}"))
+        footer = f"...还有 {len(results) - 5} 个结果" if len(results) > 5 else ""
+        if footer:
+            lines.append(footer)
+        return BotResponse(text="\n".join(lines), reply_to=message_id,
+                           choices=CommandChoices(*song_command, tuple(choices), footer) if song_command else None)
 
     return None
 

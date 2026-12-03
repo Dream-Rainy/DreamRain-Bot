@@ -209,44 +209,144 @@ def test_health_uses_only_current_valid_samples_and_has_distinct_blue_shades(rep
     assert len(set(shades)) == 5
 
 
-def test_daily_grouping_marks_pending_in_existing_tiers_without_changing_source_counts(reports, monkeypatch):
+def test_daily_grouping_uses_consensus_total_even_with_unresolved_attack_types(reports):
     from copy import deepcopy
     from src.plugins.priconne.clanbattle.period import BattlePeriod
+    from src.plugins.priconne.clanbattle.settlement import analyse_records
+    from tests.unit.plugins.priconne.clanbattle.test_settlement import row
 
+    # Arrange a known daily total with three interchangeable 90-second follow-ups.
     event, now = BattlePeriod(42, ts(1, 5), ts(6, 0)), ts(3, 19)
-    rows = [record(1, now - i) for i in range(3)] + [record(2, now), record(2, now, 1),
-            dict(record(3, now, None), raw_flag=0),
-            dict(record(3, now, None), raw_flag=1),
-            dict(record(3, now, None), raw_flag=.5),
+    settled = analyse_records([row(i, uid=3, moment=now - 600 + i, killed=i == 1) for i in range(1, 5)])
+    rows = [record(1, now - i) for i in range(3)] + settled + [record(2, now), record(2, now, 1),
             dict(record(5, now, .5), raw_flag=0, kind_issue="补偿来源待核验"),
             record(99, now), record(4, now + 1), record(4, ts(2, 19))]
     before = deepcopy(rows)
-    captured = []
-    monkeypatch.setattr(reports, "_report_image", lambda *args: captured.append(args) or "图片")
-    reports.daily_report(rows, {"member_by_id": {str(i): "同名" for i in range(1, 6)}, "member_updated_at": now}, now, event)
-    rendered = {row[0]["items"][0]: row for row in captured[0][3][0][2]}
-    assert captured[0][2] == [] and set(rendered) == {"3刀", "2刀", "1.5刀", "0.5刀", "暂无记录", "名册外"}
+
+    # Act
+    data = reports.daily_data(rows, {"member_by_id": {str(i): "同名" for i in range(1, 6)}, "member_updated_at": now}, now, event)
+
+    # Assert the member is in the exact tier and the reference flags are untouched.
+    rendered = {row[0]["items"][0]: row for row in data["sections"][0][2]}
+    assert data["cards"] == [] and set(rendered) == {"3刀", "1.5刀", "0.5刀", "暂无记录", "名册外"}
     assert rendered["暂无记录"][1]["items"] == ["同名 (4)"]
-    assert rendered["2刀"][1]["items"] == ["同名 (3) *"]
+    assert set(rendered["3刀"][1]["items"]) == {"同名 (1)", "同名 (3) *"}
     assert rendered["0.5刀"][1]["items"] == ["同名 (5) *"]
     assert rendered["1.5刀"][1]["items"] == ["同名 (2)"]
     assert sum(row[2] for row in rendered.values()) == 6
-    assert "* 刀型待核验" in captured[0][4]
     assert rows == before
-    source = {p["pcrid"]: p for p in reports.daily_members(rows, {"3": "同名"})}
-    assert source["3"]["knife"] == 0 and source["3"]["pending"] == 3
 
 
-def test_daily_unknown_without_raw_type_stays_in_zero_tier_and_keeps_status_hint(reports, monkeypatch):
-    captured = []
-    monkeypatch.setattr(reports, "_report_image", lambda *args: captured.append(args) or "图片")
+def test_daily_unknown_is_distinguished_from_no_records_and_keeps_status_hint(reports):
+    # Arrange an unresolved attack with a legacy raw flag and a member without records.
     now = ts(3, 19)
-    reports.daily_report([record(1, now, None)], {"member_by_id": {"1": "成员", "2": "无记录"},
-                                               "member_updated_at": now}, now, status_hint="同步已过期")
-    rows = captured[0][3][0][2]
-    assert len(rows) == 1 and rows[0][0]["items"] == ["0刀"]
-    assert rows[0][1]["items"] == ["成员 *", "无记录"] and rows[0][2] == 2
-    assert captured[0][4] == "同步已过期 * 刀型待核验"
+    records = [dict(record(1, now, None), raw_flag=0)]
+    config = {"member_by_id": {"1": "成员", "2": "无记录"}, "member_updated_at": now}
+
+    # Act
+    data = reports.daily_data(records, config, now, status_hint="同步已过期")
+
+    # Assert
+    rendered = {row[0]["items"][0]: row[1]["items"] for row in data["sections"][0][2]}
+    assert rendered == {"待核验": ["成员 *"], "暂无记录": ["无记录"]}
+    assert data["note"].startswith("同步已过期")
+
+
+def test_daily_table_lists_out_of_range_records_in_the_existing_review_group(reports):
+    # Arrange old records that would previously form their own abnormal tier.
+    now = ts(3, 19)
+    records = [record(1, now - i) for i in range(4)]
+    config = {"member_by_id": {"1": "成员"}, "member_updated_at": now}
+
+    # Act
+    data = reports.daily_data(records, config, now)
+
+    # Assert the member stays visible in the existing review group.
+    assert [(row[0]["items"], row[1]["items"], row[2]) for row in data["sections"][0][2]] == [
+        (["待核验"], ["成员 *"], 1)
+    ]
+
+
+def test_status_renders_the_japanese_middle_dot_with_a_font_that_lacks_it(reports, monkeypatch):
+    from base64 import b64decode
+    from io import BytesIO
+    from pathlib import Path
+
+    from PIL import Image, ImageChops
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+    from src.plugins.priconne.compat import convert2img
+
+    # Arrange. Inter has no U+30FB, just like the MiSans Regular mount.
+    font = (Path(convert2img.__file__).resolve().parents[2]
+            / "chiffon_bot/shared/render_templates/fonts/Inter-VariableFont_opsz,wght.ttf")
+    monkeypatch.setattr(convert2img, "MISANS_FONT_PATH", font)
+    period = BattlePeriod(42, ts(1, 5), ts(6, 0))
+    now = ts(3, 19)
+
+    def render_name(name):
+        message = reports.status_report({}, False, now, period, 456, monitor_name=name)
+        image = b64decode(message.removeprefix("[CQ:image,file=base64://").removesuffix("]"), validate=True)
+        with Image.open(BytesIO(image)) as png:
+            return png.convert("RGB")
+
+    # Act.
+    with_dot = render_name("A・")
+    without_dot = render_name("A ")
+
+    # Assert. The only added ink is the five-pixel dot from the regular CJK face.
+    diff = ImageChops.difference(with_dot, without_dot)
+    assert diff.getbbox() is not None
+    assert diff.crop(diff.getbbox()).size == (5, 5)
+
+
+def test_status_shows_current_game_day_equivalent_count_instead_of_lowest_lap(reports):
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+    from src.plugins.priconne.clanbattle.settlement import analyse_records
+    from tests.unit.plugins.priconne.clanbattle.test_settlement import row
+
+    # Arrange a three-knife consensus, another half knife, and records outside today.
+    period, now = BattlePeriod(42, ts(1, 5), ts(6, 0)), ts(3, 5, 10)
+    today = analyse_records([row(i, moment=ts(3, 5) + i, killed=i == 1) for i in range(1, 5)])
+    records = [record(2, ts(3, 4, 59)), *today, record(2, now, .5), record(3, now + 1)]
+
+    # Act
+    result = reports.status_data({}, False, now, period, 789, records=records)
+
+    # Assert the status metric uses the settled guild total since 05:00.
+    cards = {label: value for value, label in result["cards"]}
+    assert cards["已出刀数"] == "3.5刀" and "最低周目" not in cards
+
+
+async def test_should_remind_only_the_members_definitely_below_three(reports, monkeypatch):
+    from src.plugins.priconne.clanbattle import base
+    from src.plugins.priconne.clanbattle.settlement import analyse_records
+    from tests.unit.plugins.priconne.clanbattle.test_settlement import row
+
+    # Arrange one finished member, one unfinished member and one whose range includes three.
+    now = ts(3, 19)
+    records = analyse_records([
+        *(row(i, uid=1, moment=now - 900 + i, killed=i == 1) for i in range(1, 5)),
+        row(6, uid=2, moment=now - 600, boss=5, killed=False),
+        *(row(i + 10, uid=3, moment=now - 300 + i, boss=i, killed=i in (1, 4)) for i in range(1, 5)),
+    ])
+    for entry in records:
+        entry["name"] = {1: "已完成", 2: "未完成", 3: "需确认"}[entry["pcrid"]]
+
+    async def config(path):
+        return {"member_by_id": {"1": "已完成", "2": "未完成", "3": "需确认"},
+                "member": {"已完成": 1, "未完成": 2, "需确认": 3}}
+
+    monkeypatch.setattr(base, "load_config", config)
+    monkeypatch.setattr(base, "image_draw", str)
+
+    # Act
+    message = await base.cuidao(base.day_report(records), 789)
+
+    # Assert
+    unfinished, confirmation = message.split("需确认三刀进度", 1)
+    assert "未完成" in unfinished and "需确认\n" not in unfinished
+    assert "需确认（2.5～3刀）" in confirmation
+    assert "已完成" not in message
 
 
 def test_status_separates_fighters_from_applicants_and_limits_action_hints(reports, monkeypatch):
@@ -300,6 +400,38 @@ def test_status_masks_old_or_foreign_live_data_and_gives_relevant_next_step(repo
         assert "会战复盘" in text and "出刀监控" not in text
     else:
         assert "出刀监控" in text
+
+
+@pytest.mark.parametrize("kind", ["subscribe", "tree"])
+def test_should_show_both_members_on_a_tied_registration_list(reports, monkeypatch, kind):
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+
+    now = ts(3, 19)
+    event = BattlePeriod(42, ts(1, 5), ts(6, 0))
+    value = 30 if kind == "subscribe" else now
+    entries = {1: [(7, value, "旧成员留言"), ("07879e43-4315-4096-9022-aa576c45af59", value, "新成员留言")]}
+    rows = []
+    def render(title, metadata, cards, sections, note):
+        rows.extend(sections[0][2])
+        return "图"
+    monkeypatch.setattr(reports, "_report_image", render)
+
+    reports.registration_report(kind, entries, {}, now, event, 123)
+
+    assert [(r[1], r[3]) for r in rows] == [("QQ 7", "旧成员留言"), ("群成员", "新成员留言")]
+
+
+def test_should_render_tied_registrations_for_native_and_onebot_members(reports):
+    moment = ts(10, 10)
+    native = "07879e43-4315-4096-9022-aa576c45af59"
+    bosses = [dict(order=1, lap_num=30, stage="D", current_hp=100, max_hp=200, available=True)]
+    queues = {1: {"apply": [(7, moment, "甲"), (native, moment, "乙")], "tree": [],
+                  "subscribe": [(7, 30, "甲"), (native, 30, "乙")]}}
+
+    _, details = reports.control_report(bosses, [], queues, {}, moment, True, 42)
+
+    assert "QQ 7" in details and "群成员" in details and native not in details
+    assert native not in details
 
 
 def test_control_report_separates_queues_and_does_not_infer_offline_challenges(reports, monkeypatch):
@@ -366,8 +498,10 @@ def test_declaration_drops_spent_stale_wrong_target_and_conflicting_knives(repor
     queues[5]["apply"] = [(9, now - 1800, declaration())]
     applications = reports.declared_applications(bosses, queues, now, True, 42)
     eligible = [row for row in applications[1] if not row["issue"]]
-    assert [row["uid"] for row in eligible] == [1]
-    assert eligible[0]["declaration"]["damage"] == 9000000
+    assert eligible == []
+    conflicts = [row for row in applications[1] if row["uid"] == 1]
+    assert [row["declaration"]["damage"] for row in conflicts] == [10000000, 9000000]
+    assert all("待核验" in row["issue"] for row in conflicts)
     issues = {row["uid"]: row["issue"] for row in applications[1]}
     assert "血量" in issues[2] and "30分钟" in issues[3] and "周目" in issues[4]
     assert "会战" in issues[5] and "多王" in issues[6] and "挂树" in issues[7]

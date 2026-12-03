@@ -16,7 +16,6 @@ from nonebot import logger
 
 from . import _pcr_data
 from .compat.util import normalize_str, pic2b64
-from .pcr_data_runtime import apply_pcr_data_override
 from .storage import ICON_CACHE_DIR, ICON_WARMUP_STATE_FILE
 
 UNKNOWN = 1000
@@ -95,7 +94,6 @@ async def warmup_icons(
     force: bool = False,
     stars: tuple[int, ...] = (1, 3, 6),
     concurrency: int = 16,
-    rebuild_arena_dic: bool = True,
 ) -> dict:
     stars = tuple(sorted(set(stars)))
     unit_ids = sorted(
@@ -138,15 +136,9 @@ async def warmup_icons(
     tasks = [_worker(uid, star) for uid in unit_ids for star in stars]
     await asyncio.gather(*tasks)
 
-    arena_msg = ""
-    if rebuild_arena_dic:
-        try:
-            from .arena.record import update_dic
+    from .arena.screenshot import refresh_portraits
 
-            arena_msg = update_dic()
-        except Exception as e:
-            arena_msg = f"update_dic failed: {e}"
-            logger.error(arena_msg)
+    indexed = await asyncio.to_thread(refresh_portraits)
 
     new_state = {
         "completed": True,
@@ -157,7 +149,7 @@ async def warmup_icons(
         "attempted": expected_attempts,
         "success_count": success,
         "fail_count": failed,
-        "arena_rebuild_message": arena_msg,
+        "arena_rebuild_message": f"已索引 {indexed} 张竞技场头像。",
     }
     _save_warmup_state(new_state)
     logger.info(
@@ -167,28 +159,19 @@ async def warmup_icons(
 
 
 class Roster:
-    def __init__(self):
+    def __init__(self, names: dict[int, list[str]] | None = None):
         self._roster = pygtrie.CharTrie()
         self._all_names: list[str] = []
-        self._build()
-
-    def _build(self):
-        self._roster.clear()
-        self._all_names = []
-        for idx, names in _pcr_data.CHARA_NAME.items():
+        for idx, names in (_pcr_data.CHARA_NAME if names is None else names).items():
             for n in names:
                 norm = normalize_str(n)
                 if norm and norm not in self._roster:
                     self._roster[norm] = idx
                     self._all_names.append(norm)
 
-    def update(self):
-        import importlib
-        if not apply_pcr_data_override():
-            importlib.reload(_pcr_data)
-            apply_pcr_data_override()
-        self._build()
-        return {"success": len(self._all_names), "duplicate": 0}
+    @property
+    def alias_count(self) -> int:
+        return len(self._all_names)
 
     def get_id(self, name: str) -> int:
         norm = normalize_str(name)

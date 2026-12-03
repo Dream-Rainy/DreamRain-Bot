@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 from nonebot.adapters import Bot, Event, Message
+from nonebot.adapters.qq import C2CMessageCreateEvent
 from nonebot.params import CommandArg
-from nonebot.permission import SUPERUSER
+
+from src.plugin_adapters.context import BOT_ADMIN
+from src.plugin_routing import register_feature
 
 from ....integrations.lxns.client import lxns_client
 from ....infra.html_render import _clear_background_cache
@@ -21,7 +25,14 @@ from ....shared.search.search_audit import (
 )
 
 
-def _search_help() -> str:
+def _search_help(*, official: bool = False) -> str:
+    if official:
+        return (
+            "官方私聊只开放只读搜索诊断。\n"
+            "/admin.search pending [数量]\n"
+            "/admin.search show <编号>\n"
+            "/admin.search embedding status"
+        )
     return (
         "搜索审核命令：\n"
         "/admin.search pending [数量]\n"
@@ -61,13 +72,15 @@ def _format_candidate(candidate: dict, index: int | None = None) -> str:
     )
 
 
-def _format_history_row(row: dict) -> str:
+def _format_history_row(row: dict, *, local_details: bool = True) -> str:
     candidate = alias_candidate_from_row(row)
     lines = [
-        f"#{row.get('_line')} {row.get('game')} query={row.get('query')!r}",
+        f"#{row.get('_line')} {row.get('game')}",
         f"top=[{row.get('top_song_id')}] score={row.get('top_score')} type={row.get('top_match_type')}",
-        f"trace={row.get('trace_id')}",
     ]
+    if local_details:
+        lines[0] += f" query={row.get('query')!r}"
+        lines.append(f"trace={row.get('trace_id')}")
     if candidate:
         lines.append(_format_candidate(candidate))
     results = row.get("results") or []
@@ -81,36 +94,46 @@ def _format_history_row(row: dict) -> str:
     return "\n".join(lines)
 
 
-def _format_embedding_status() -> str:
+def _format_embedding_status(*, local_details: bool = True) -> str:
     status = embedding_status()
     songs = status["songs"] or {}
     song_text = "，".join(f"{game}: {count}" for game, count in songs.items()) or "无"
     models = "，".join(status["models"]) or "无"
-    return (
-        "Embedding 缓存状态：\n"
-        f"path={status['path']}\n"
-        f"exists={status['exists']}\n"
-        f"songs={song_text}\n"
-        f"models={models}"
-    )
+    lines = ["Embedding 缓存状态："]
+    if local_details:
+        lines.append(f"path={status['path']}")
+    lines.extend((f"exists={status['exists']}", f"songs={song_text}", f"models={models}"))
+    return "\n".join(lines)
 
 
 def register_admin_commands(admin_group) -> None:
     """Register cross-domain admin commands."""
 
-    update_cmd = admin_group.command("update", force_whitespace=True, permission=SUPERUSER)
+    update_cmd = admin_group.command("update", force_whitespace=True, permission=BOT_ADMIN)
+    register_feature(update_cmd, "management", stateless=True)
 
     @update_cmd.handle()
-    async def _update():
+    async def _update(event: Event, args: Message = CommandArg()):
+        catalog = lxns_client.catalog
+        action = args.extract_plain_text().strip().lower()
+        if action == "status":
+            await update_cmd.finish(catalog.refresh_status())
+        if action:
+            await update_cmd.finish("用法：/admin.update 或 /admin.update status")
+        if isinstance(event, C2CMessageCreateEvent):
+            message = "已受理曲库刷新。" if catalog.start_background_refresh() else "曲库同步进行中。"
+            await update_cmd.finish(message + " 可用 /admin.update status 查询结果。")
+
         try:
-            _is_updated, message = await lxns_client.catalog.refresh_song_data(manual=True)
+            _is_updated, message = await catalog.refresh_song_data(manual=True)
             await update_cmd.send(message)
-            message = await lxns_client.catalog.wait_for_refresh() or "后台同步任务未找到"
+            message = await catalog.wait_for_refresh() or "后台同步任务未找到"
         except Exception as e:
             message = f"更新失败: {e}"
         await update_cmd.finish(message)
 
-    clean_cmd = admin_group.command("clean", force_whitespace=True, permission=SUPERUSER)
+    clean_cmd = admin_group.command("clean", force_whitespace=True, permission=BOT_ADMIN)
+    register_feature(clean_cmd, "management", stateless=True)
 
     @clean_cmd.handle()
     async def _clean():
@@ -122,20 +145,27 @@ def register_admin_commands(admin_group) -> None:
         names = "、".join(adapter.display_name for adapter in adapters) or "无"
         await clean_cmd.finish(f"已清除以下 domain 的图片缓存：{names}")
 
-    search_cmd = admin_group.command("search", force_whitespace=True, permission=SUPERUSER)
+    search_cmd = admin_group.command("search", force_whitespace=True, permission=BOT_ADMIN)
+    register_feature(search_cmd, "management", stateless=True)
 
     @search_cmd.handle()
     async def _search(bot: Bot, event: Event, args: Message = CommandArg()):
+        official = isinstance(event, C2CMessageCreateEvent)
         text = args.extract_plain_text().strip()
         parts = text.split()
         if not parts:
-            await search_cmd.finish(_search_help())
+            await search_cmd.finish(_search_help(official=official))
 
         action = parts[0].lower()
+        if official and not (
+            action in {"pending", "show"}
+            or (action == "embedding" and [part.lower() for part in parts[1:]] in ([], ["status"]))
+        ):
+            await search_cmd.finish(_search_help(official=True))
         try:
             if action == "pending":
                 limit = _parse_limit(parts[1] if len(parts) > 1 else None)
-                candidates = list_alias_candidates(status="pending", limit=limit)
+                candidates = await asyncio.to_thread(list_alias_candidates, status="pending", limit=limit)
                 if not candidates:
                     await search_cmd.finish("暂无待审核搜索候选。")
                 lines = ["待审核搜索候选："]
@@ -143,10 +173,10 @@ def register_admin_commands(admin_group) -> None:
                 await search_cmd.finish("\n".join(lines))
 
             if action == "show" and len(parts) >= 2:
-                row = get_search_history_row(int(parts[1]))
+                row = await asyncio.to_thread(get_search_history_row, int(parts[1]))
                 if row is None:
                     await search_cmd.finish(f"未找到搜索记录 #{parts[1]}")
-                await search_cmd.finish(_format_history_row(row))
+                await search_cmd.finish(_format_history_row(row, local_details=not official))
 
             if action in {"accept", "reject"} and len(parts) >= 2:
                 await search_cmd.finish("旧 JSONL 审核入口已停用。使用 /admin.search submit <旧编号> 转为新版请求，再由另一位审核员 /admin.alias 审核。")
@@ -207,7 +237,7 @@ def register_admin_commands(admin_group) -> None:
             if action == "embedding":
                 sub_action = parts[1].lower() if len(parts) > 1 else "status"
                 if sub_action == "status":
-                    await search_cmd.finish(_format_embedding_status())
+                    await search_cmd.finish(await asyncio.to_thread(_format_embedding_status, local_details=not official))
                 if sub_action == "rebuild" and len(parts) >= 3:
                     try:
                         result = await lxns_client.catalog.rebuild_search_embeddings(parts[2])
@@ -221,4 +251,4 @@ def register_admin_commands(admin_group) -> None:
         except ValueError as exc:
             await search_cmd.finish(str(exc))
 
-        await search_cmd.finish(_search_help())
+        await search_cmd.finish(_search_help(official=official))

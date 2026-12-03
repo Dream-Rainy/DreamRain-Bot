@@ -1,6 +1,7 @@
-"""DEBUG timings for live message dispatch and search stages."""
+"""Timings for message dispatch, song searches and QQ replies."""
 
 from contextlib import contextmanager
+from hashlib import blake2s
 from time import perf_counter
 
 from nonebot import logger
@@ -8,6 +9,12 @@ from nonebot.adapters import Event
 from nonebot.matcher import Matcher, current_event
 from nonebot.message import event_preprocessor, run_preprocessor, run_postprocessor
 from nonebot.typing import T_State
+
+
+def log_qq_song_timing(event, **seconds: float) -> None:
+    trace = blake2s(event.id.encode(), digest_size=6).hexdigest()
+    durations = " ".join(f"{stage}_ms={value * 1000:.1f}" for stage, value in seconds.items())
+    logger.info("[QQ 查歌耗时] trace={} {}", trace, durations)
 
 
 @contextmanager

@@ -11,7 +11,7 @@ from tests.fixtures.song_seed import MAI_SONG_ID, MAI_SONG_TITLE
 from tools.migrate_aliases import migrate_accepted_aliases
 
 
-async def test_native_identity_scopes_and_legacy_migration(seeded_song_db):
+async def test_native_identity_scopes_and_legacy_migration(seeded_song_db, monkeypatch):
     from src.plugins.chiffon_bot.integrations.lxns.client import lxns_client as client
     internal_id = await client.catalog.internal_song_id("maimai", MAI_SONG_ID)
     assert internal_id != MAI_SONG_ID
@@ -24,7 +24,9 @@ async def test_native_identity_scopes_and_legacy_migration(seeded_song_db):
     generic_id = report.song_ids["77"]
     alice = (await client.data.users.from_platform("qq", "123")).user_id
     admin = (await client.data.users.from_platform("qq", "456")).user_id
-    client._alias_actors.update({alice: False, admin: True})
+    from arcade_helper.aliases import AliasService
+    monkeypatch.setattr(client.data, "aliases", AliasService(client.identities,
+        policy=lambda actor, action, game: actor == admin or (actor == alice and action == "submit")))
     for scope, text in [("work", "共同别名"), ("game_song", "舞萌限定")]:
         request = await client.data.aliases.submit(actor_id=alice, operation="ADD_ALIAS", idempotency_key=scope,
                                                   payload={"game_song_id": internal_id, "text": text, "scope": scope})
@@ -57,11 +59,13 @@ async def test_native_identity_scopes_and_legacy_migration(seeded_song_db):
     assert not await client.catalog.query_alias_exact("maimai", "旧审核简称")
 
 
-async def test_review_target_change_requires_confirmation(seeded_song_db):
+async def test_review_target_change_requires_confirmation(seeded_song_db, monkeypatch):
     from src.plugins.chiffon_bot.integrations.lxns.client import lxns_client as client
     alice = (await client.data.users.from_platform("qq", "123")).user_id
     admin = (await client.data.users.from_platform("qq", "456")).user_id
-    client._alias_actors.update({alice: False, admin: True})
+    from arcade_helper.aliases import AliasService
+    monkeypatch.setattr(client.data, "aliases", AliasService(client.identities,
+        policy=lambda actor, action, game: actor == admin or (actor == alice and action == "submit")))
     internal_id = await client.catalog.internal_song_id("maimai", MAI_SONG_ID)
     request = await client.data.aliases.submit(actor_id=alice, operation="ADD_ALIAS", idempotency_key="conflict",
                                               payload={"game_song_id": internal_id, "text": "目标变更简称"})
@@ -80,7 +84,9 @@ async def test_semantic_cache_invalidated_by_alias_decision(seeded_song_db, monk
     from src.plugins.chiffon_bot.shared.search import embedding_cache
     alice = (await client.data.users.from_platform("qq", "123")).user_id
     admin = (await client.data.users.from_platform("qq", "456")).user_id
-    client._alias_actors.update({alice: False, admin: True})
+    from arcade_helper.aliases import AliasService
+    monkeypatch.setattr(client.data, "aliases", AliasService(client.identities,
+        policy=lambda actor, action, game: actor == admin or (actor == alice and action == "submit")))
     path = tmp_path / "embeddings.jsonl"
     monkeypatch.setattr(embedding_cache, "embedding_enabled", lambda: True)
     monkeypatch.setattr(embedding_cache, "embedding_path", lambda: path)

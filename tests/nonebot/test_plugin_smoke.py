@@ -64,6 +64,7 @@ nonebot.init(
     db_engine="sqlite",
     db_url="data/test.sqlite3",
     permission_admin_path="data/test-permissions.json",
+    plugin_adapters='{{"crazy_thursday":["qq"]}}',
 )
 nonebot.get_driver().register_adapter(OnebotAdapter)
 nonebot.load_plugin("nonebot_plugin_saa")
@@ -72,10 +73,26 @@ nonebot.load_plugins("src/plugins")
 loaded_names = {{plugin.name for plugin in get_loaded_plugins()}}
 missing_local_plugins = {LOCAL_PLUGIN_DIRS!r} - loaded_names
 missing_core_plugins = {CORE_LOCAL_PLUGINS!r} - loaded_names
+assert "nonebot_plugin_crazy_thursday" not in loaded_names
 assert not missing_local_plugins, f"missing local plugins: {{sorted(missing_local_plugins)}}"
 assert not missing_core_plugins, f"missing core plugins: {{sorted(missing_core_plugins)}}"
 """
     _run_clean_nonebot_script(script)
+
+
+def test_should_register_orm_when_arena_loads_before_other_business_plugins():
+    _run_clean_nonebot_script("""
+import nonebot
+from nonebot.adapters.onebot.v11 import Adapter
+
+nonebot.init(driver="~fastapi", lxns_api_key="test", db_engine="sqlite")
+nonebot.get_driver().register_adapter(Adapter)
+nonebot.load_plugin("nonebot_plugin_saa")
+
+nonebot.require("src.plugins.nonebot_plugin_pcrjjc")
+
+assert {"nonebot_plugin_orm", "nonebot_plugin_pcrjjc"} <= {p.name for p in nonebot.get_loaded_plugins()}
+""")
 
 
 def test_orm_can_resolve_known_migration_revisions_in_clean_process():
