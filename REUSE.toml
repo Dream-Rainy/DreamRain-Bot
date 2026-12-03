@@ -34,6 +34,15 @@ SPDX-FileCopyrightText = "student_2333"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
+path = [
+    "src/plugins/nonebot_plugin_picstatus/res/assets/default_avatar.webp",
+    "src/plugins/nonebot_plugin_picstatus/res/assets/default_bg.webp",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 DreamRain"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
 path = "src/plugins/nonebot_plugin_wordle/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "noneplugin/nonebot-plugin-wordle contributors"

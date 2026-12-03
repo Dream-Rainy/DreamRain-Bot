@@ -72,6 +72,12 @@ build. [Deployment](docs/deployment.md#竞技场源码)
 - Bundled MIT license with the 2022 LgCookie copyright notice.
   [Local license](src/plugins/nonebot_plugin_picstatus/LICENSE) · [Upstream license at `0112714`](https://github.com/lgc-NB2Dev/nonebot-plugin-picstatus/blob/0112714ae5f128007e7a17f692e17083a67bed37/LICENSE)
 - Local changes: included as local plugin code with project-specific changes.
+  The local provider is the default for status backgrounds.
+- DreamRain generates `res/assets/default_avatar.webp` and
+  `res/assets/default_bg.webp` from geometric shapes and a color gradient
+  using [the asset generator](tools/generate_picstatus_assets.py). Both files
+  are distributed under the project's [MIT license](LICENSE),
+  copyright (c) 2026 DreamRain.
 
 ### nonebot_plugin_wordle
 

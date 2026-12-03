@@ -124,6 +124,8 @@ PLUGIN_ADAPTERS={"whateat.eat":["qq"]}
 | `picstatus` | `运行状态` | 运行状态沿用 `PS_COMMAND` 和 `PS_ONLY_SU`。在官方 QQ 群，`状态` 用于会战。 |
 | `githubcard`、`bilibili` | GitHub 仓库链接、B 站链接、`搜视频 <标题>` | 全量群直接发链接即可。B 站沿用原有名单与 `analysis_enable_search` 设置。 |
 
+运行状态图默认使用内置的本地背景。配置 `PS_BG_LOCAL_PATH` 可用自己的图片文件或目录，命令附带或引用的图片优先。需要指定其它背景源时，显式设置 `PS_BG_PROVIDER`，例如 `loli`、`lolicon` 或 `none`。取不到 Bot 平台头像时，从 `PS_DEFAULT_AVATAR` 读取自定义头像，路径不存在时使用内置头像。
+
 抽签的标题和签文默认使用镜像内的思源黑体 CN。已有自定义字体时，分别优先读取 `fortune_path/font/Mamelon.otf` 和 `fortune_path/font/sakura.ttf`。主题底图由部署者放在 `fortune_path/img/<主题>/`，首次启动从上游下载签文。
 
 部署时在共享身份库执行 `scripts/orm.py upgrade`、`check` 和 `current`，确认修订 `be716e02a9dc` 已生效。各实例应使用同一身份库、群路由和聊天记录库，挂载原有 localstore、菜单和猜歌素材。表情与词云继续使用原有的 uninfo 会话表、使用记录和消息表。
