@@ -1,6 +1,7 @@
 from base64 import b64decode
 
 import nonebot
+import pytest
 import pytest_asyncio
 from nonebot.adapters.qq.models.payload import Dispatch
 
@@ -12,6 +13,117 @@ def full_group(bot, text, message_id, *, role='member'):
     data["id"] = message_id
     data["author"]["member_role"] = role
     return bot.adapter.payload_to_event(Dispatch.model_validate({"op": 0, "t": "GROUP_MESSAGE_CREATE", "d": data}))
+
+
+_FORTUNE_COPYWRITING = {
+    "version": 1,
+    "copywriting": [{"good-luck": "上上签", "content": ["云开见月春风满枝"]}],
+}
+
+
+@pytest.fixture
+def fortune_plugin(app, tmp_path, monkeypatch):
+    from tests.conftest import load_nonebot_plugin
+
+    plugin = load_nonebot_plugin("src.plugins.nonebot_plugin_fortune", "nonebot_plugin_fortune").module
+    monkeypatch.setattr(plugin.fortune_config, "fortune_path", tmp_path)
+    return plugin
+
+
+def _write_fortune_test_background(root):
+    from PIL import Image
+
+    theme = root / "img" / "genshin"
+    theme.mkdir(parents=True)
+    Image.new("RGB", (280, 440), (128, 128, 128)).save(theme / "sample.png")
+
+
+async def test_should_start_and_draw_fortune_with_builtin_fonts_in_an_empty_data_directory(
+    fortune_plugin, tmp_path, monkeypatch,
+):
+    import json
+
+    import httpx
+    from nonebot.config import Config, Env
+    from nonebot.drivers.fastapi import Driver
+    from PIL import Image
+
+    from src.plugins.nonebot_plugin_fortune.config import fortune_check
+
+    # Arrange a fresh directory and the upstream's resource responses.
+    resource_url = (
+        "https://raw.githubusercontent.com/MinatoAquaCrews/nonebot_plugin_fortune/"
+        "master/nonebot_plugin_fortune/resource"
+    )
+    rules = {"顺利": ["genshin/sample.png"]}
+    responses = {
+        f"{resource_url}/fortune/copywriting.json": _FORTUNE_COPYWRITING,
+        f"{resource_url}/specific_rules.json": rules,
+    }
+    requests = []
+
+    async def download(self, request, **kwargs):
+        url = str(request.url)
+        requests.append(url)
+        return httpx.Response(200, json=responses[url], request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", download)
+    driver = Driver(Env(), Config())
+    driver.on_startup(fortune_check)
+    server = driver.server_app
+
+    # Act through the startup hook, then render a supplied theme background.
+    async with server.router.lifespan_context(server):
+        _write_fortune_test_background(tmp_path)
+        output = fortune_plugin.drawing("room", "member", "genshin")
+
+    # Assert that startup initialized data and both text regions were drawn.
+    assert requests == list(responses)
+    assert json.loads((tmp_path / "fortune_data.json").read_text()) == {}
+    assert json.loads((tmp_path / "fortune" / "copywriting.json").read_text()) == _FORTUNE_COPYWRITING
+    assert json.loads((tmp_path / "specific_rules.json").read_text()) == rules
+    assert list((tmp_path / "font").glob("*")) == []
+    with Image.open(output) as result:
+        assert (result.format, result.size) == ("PNG", (280, 440))
+        grayscale = result.convert("L")
+        assert grayscale.crop((0, 0, 280, 160)).getextrema() == (128, 245)
+        assert grayscale.crop((0, 160, 280, 440)).getextrema() == (50, 128)
+
+
+@pytest.mark.parametrize(
+    ("filename", "unchanged"),
+    [("Mamelon.otf", (False, True)), ("sakura.ttf", (True, False))],
+)
+def test_should_prefer_an_existing_fortune_font_for_its_own_text(fortune_plugin, tmp_path, filename, unchanged):
+    import json
+    from pathlib import Path
+    from shutil import copyfile
+
+    from PIL import Image, ImageChops
+
+    # Arrange a reference slip with the built-in fonts.
+    writing = tmp_path / "fortune" / "copywriting.json"
+    writing.parent.mkdir()
+    writing.write_text(json.dumps(_FORTUNE_COPYWRITING, ensure_ascii=False), encoding="utf-8")
+    _write_fortune_test_background(tmp_path)
+    builtin = fortune_plugin.drawing("room", "builtin", "genshin")
+    custom_path = tmp_path / "font" / filename
+    custom_path.parent.mkdir()
+    font = (
+        Path(__file__).resolve().parents[2]
+        / "src/plugins/chiffon_bot/shared/render_templates/fonts/GenSenRounded2-ttc/GenSenRounded2-TW-B.ttf"
+    )
+    copyfile(font, custom_path)
+
+    # Act with one of the two existing operator font overrides.
+    custom = fortune_plugin.drawing("room", "custom", "genshin")
+
+    # Assert that only the matching text region changes.
+    with Image.open(builtin) as original, Image.open(custom) as rendered:
+        difference = ImageChops.difference(original, rendered)
+        title = difference.crop((0, 0, 280, 160))
+        body = difference.crop((0, 160, 280, 440))
+        assert (title.getbbox() is None, body.getbbox() is None) == unchanged
 
 
 async def test_concurrent_dispatch_readers_share_one_uuid_transaction_per_message(uuid_storage, seeded_song_db, qq_transport):

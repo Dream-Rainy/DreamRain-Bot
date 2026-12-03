@@ -1,5 +1,8 @@
 version = 1
 
+# Installed Python packages and their font assets are documented in
+# THIRD_PARTY_NOTICES.md. Additional license texts are shipped from LICENSES/.
+
 [[annotations]]
 path = [
     "REUSE.toml",

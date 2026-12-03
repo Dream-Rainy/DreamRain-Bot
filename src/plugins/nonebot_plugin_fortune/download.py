@@ -36,11 +36,11 @@ async def download_url(url: str) -> dict[str, Any] | None:
 async def download_resource(
     resource_dir: Path, name: str, _type: str | None = None
 ) -> bool:
-    """
-    Try to download resources, json but not images.
-    For fonts & copywriting, download and save into files when missing. Otherwise, raise ResourceError.
-    """
-    base_url: str = "https://raw.fgit.ml/MinatoAquaCrews/nonebot_plugin_fortune/master/nonebot_plugin_fortune/resource"
+    """Download a JSON resource and save it at the supplied path."""
+    base_url = (
+        "https://raw.githubusercontent.com/MinatoAquaCrews/nonebot_plugin_fortune/"
+        "master/nonebot_plugin_fortune/resource"
+    )
 
     if isinstance(_type, str):
         url: str = base_url + "/" + _type + "/" + name

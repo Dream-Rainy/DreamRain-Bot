@@ -32,6 +32,8 @@ RUN mkdir -p src/submodule/arcade-helper/src/arcade_helper && \
     touch src/submodule/arcade-helper/src/arcade_helper/__init__.py
 RUN --mount=type=cache,target=/app/.cache/uv \
     uv sync --locked --no-dev --no-install-project && \
+    rm -f /app/.venv/lib/python*/site-packages/nonebot_plugin_whateat_pic/menu_res/FZSJ-QINGCRJ.TTF \
+          /app/.venv/lib/python*/site-packages/nonebot_plugin_whateat_pic/menu_res/menu_bg.jpg && \
     uvx pip-licenses \
         --python /app/.venv/bin/python \
         --format=json \
@@ -40,8 +42,14 @@ RUN --mount=type=cache,target=/app/.cache/uv \
         --with-description \
         --output-file /app/DEPENDENCY_LICENSES.json
 
+COPY scripts/python_package_sources.py /app/python_package_sources.py
+RUN /app/.venv/bin/python /app/python_package_sources.py /app/uv.lock > /app/PYTHON_PACKAGE_SOURCES.json
+
 FROM scratch AS dependency-licenses
 COPY --from=builder /app/DEPENDENCY_LICENSES.json /DEPENDENCY_LICENSES.json
+COPY --from=builder /app/PYTHON_PACKAGE_SOURCES.json /PYTHON_PACKAGE_SOURCES.json
+COPY LICENSE THIRD_PARTY_NOTICES.md /
+COPY LICENSES/ /LICENSES/
 
 FROM astral/uv:python3.12-bookworm-slim AS source
 COPY src /app/src
@@ -76,6 +84,9 @@ RUN sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.li
     gosu nobody true && \
     command -v fc-cache && \
     fc-cache -fv && \
+    mkdir -p /usr/share/doc/dreamrain-bot && \
+    dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' \
+        > /usr/share/doc/dreamrain-bot/DEBIAN_PACKAGE_SOURCES.tsv && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
@@ -113,7 +124,9 @@ COPY --from=source --chown=${UID}:${GID} /app/src/ /app/src/
 COPY --chown=${UID}:${GID} scripts /app/scripts
 COPY --chown=${UID}:${GID} bot.py /app/bot.py
 COPY --chown=${UID}:${GID} LICENSE README.md THIRD_PARTY_NOTICES.md REUSE.toml /usr/share/doc/dreamrain-bot/
+COPY LICENSES/ /usr/share/doc/dreamrain-bot/licenses/
 COPY --from=builder --chown=${UID}:${GID} /app/DEPENDENCY_LICENSES.json /usr/share/doc/dreamrain-bot/DEPENDENCY_LICENSES.json
+COPY --from=builder --chown=${UID}:${GID} /app/PYTHON_PACKAGE_SOURCES.json /usr/share/doc/dreamrain-bot/PYTHON_PACKAGE_SOURCES.json
 
 # 复制并设置入口脚本
 COPY entrypoint.sh /app/entrypoint.sh

@@ -7,6 +7,21 @@ from PIL import Image, ImageDraw, ImageFont
 from .config import fortune_config, themes_flag_config
 
 
+_BUILTIN_FONT = (
+    Path(__file__).resolve().parents[1]
+    / "chiffon_bot/shared/render_templates/fonts/SourceHanSansCN-VF.ttf"
+)
+
+
+def _load_font(filename: str, size: int, weight: str) -> ImageFont.FreeTypeFont:
+    custom_font = fortune_config.fortune_path / "font" / filename
+    if custom_font.is_file():
+        return ImageFont.truetype(custom_font, size)
+    font = ImageFont.truetype(_BUILTIN_FONT, size)
+    font.set_variation_by_name(weight)
+    return font
+
+
 def get_copywriting() -> tuple[str, str]:
     """
     Read the copywriting.json, choice a luck with a random content
@@ -62,12 +77,8 @@ def drawing(gid: str, uid: str, theme: str, spec_path: str | None = None) -> Pat
     font_size = 45
     color = "#F5F5F5"
     image_font_center = [140, 99]
-    fontPath = {
-        "title": f"{fortune_config.fortune_path}/font/Mamelon.otf",
-        "text": f"{fortune_config.fortune_path}/font/sakura.ttf",
-    }
-    ttfront = ImageFont.truetype(fontPath["title"], font_size)
-    font_length = ttfront.getbbox(title)
+    title_font = _load_font("Mamelon.otf", font_size, "Medium")
+    font_length = title_font.getbbox(title)
     draw.text(
         (
             image_font_center[0] - (font_length[2] - font_length[0]) / 2,
@@ -75,14 +86,14 @@ def drawing(gid: str, uid: str, theme: str, spec_path: str | None = None) -> Pat
         ),
         title,
         fill=color,
-        font=ttfront,
+        font=title_font,
     )
 
     # Text rendering
     font_size = 25
     color = "#323232"
     image_font_center = [140, 297]
-    ttfront = ImageFont.truetype(fontPath["text"], font_size)
+    body_font = _load_font("sakura.ttf", font_size, "Regular")
     slices, result = decrement(text)
 
     for i in range(slices):
@@ -95,7 +106,7 @@ def drawing(gid: str, uid: str, theme: str, spec_path: str | None = None) -> Pat
             - i * (font_size + 4)
         )
         y: int = int(image_font_center[1] - font_height / 2)
-        draw.text((x, y), textVertical, fill=color, font=ttfront)
+        draw.text((x, y), textVertical, fill=color, font=body_font)
 
     # Save
     outDir: Path = fortune_config.fortune_path / "out"

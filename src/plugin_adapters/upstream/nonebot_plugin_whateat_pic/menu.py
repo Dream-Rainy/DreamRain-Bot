@@ -1,8 +1,15 @@
-from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
-from importlib.metadata import distribution
 from typing import Literal, Iterator
+
+from PIL import Image, ImageDraw, ImageFont
+
 from .config import config
+
+
+MENU_FONT_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "plugins/chiffon_bot/shared/render_templates/fonts/SourceHanSansCN-VF.ttf"
+)
 
 
 class Menu:
@@ -20,15 +27,12 @@ class Menu:
         # 获取所有菜品的名字
         self.all_dish_name = [i.stem for i in self.dish_path.iterdir()]
         # 菜单背景图
-        self.menu_background = Image.open(
-            Path(distribution("nonebot-plugin-whateat-pic").locate_file("nonebot_plugin_whateat_pic/menu_res")) / "menu_bg.jpg"
-        )
+        self.menu_background = Image.new("RGB", (474, 675), (255, 252, 245))
         # 字体大小
         self.font_size = 30
         # 加载字体
-        self.menu_font = ImageFont.truetype(
-            str(Path(distribution("nonebot-plugin-whateat-pic").locate_file("nonebot_plugin_whateat_pic/menu_res")) / "FZSJ-QINGCRJ.TTF"), self.font_size
-        )
+        self.menu_font = ImageFont.truetype(MENU_FONT_PATH, self.font_size)
+        self.menu_font.set_variation_by_name("Regular")
 
     @property
     def menu_bg_size(self) -> tuple:
