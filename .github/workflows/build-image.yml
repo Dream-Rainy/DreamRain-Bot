@@ -11,6 +11,10 @@ on:
       - master
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ghcr-pr-{0}', github.run_id) || 'ghcr-publish' }}
+  queue: max
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -83,6 +87,7 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build Docker image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -103,37 +108,13 @@ jobs:
             type=gha,scope=dependency-licenses
           cache-to: type=gha,scope=image,mode=max
 
-      - name: Clean up old untagged images
-        if: github.event_name != 'pull_request'
+      - name: Clean up old GHCR versions
+        if: success() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISHED_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
-          # ghcr.io 包名必须小写
-          PACKAGE_NAME=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
-          ORG="${{ github.repository_owner }}"
-          KEEP=3
-
-          # 判断 owner 是用户还是组织（API 路径不同）
-          OWNER_TYPE=$(gh api "/users/${ORG}" --jq '.type' 2>/dev/null || echo "User")
-          if [ "$OWNER_TYPE" = "Organization" ]; then
-            SCOPE="orgs"
-          else
-            SCOPE="users"
-          fi
-          echo "Owner: ${ORG}, type: ${OWNER_TYPE}, package: ${PACKAGE_NAME}"
-
-          # 获取所有 container package versions（分页处理）
-          versions=$(gh api -H "Accept: application/vnd.github+json" \
-            "/${SCOPE}/${ORG}/packages/container/${PACKAGE_NAME}/versions?per_page=100")
-
-          # 筛选 untagged 版本，按创建时间排序，跳过最近 KEEP 个
-          echo "$versions" | jq -r '
-            [.[] | select(.metadata.container.tags | length == 0)]
-            | sort_by(.created_at)
-            | reverse
-            | .['"${KEEP}"':] | .[].id
-          ' | while read -r id; do
-            echo "Deleting untagged version: $id"
-            gh api --silent -X DELETE \
-              "/${SCOPE}/${ORG}/packages/container/${PACKAGE_NAME}/versions/${id}" || true
-          done
+          python3 scripts/ghcr_retention.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --published-digest "$PUBLISHED_DIGEST" \
+            --apply

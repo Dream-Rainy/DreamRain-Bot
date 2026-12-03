@@ -49,6 +49,12 @@ mkdir -p runtime/data runtime/logs
 > [!TIP]
 > 如果你使用浮动标签（`nightly` / `latest` / `master`），新镜像拉取后旧镜像可能变成 dangling（`<none>:<none>`）。需要清理时可执行 `docker image prune`。
 
+### GHCR 镜像保留
+
+每次成功发布后，GHCR 按 digest 保留最近 3 个带发布标签的镜像版本。同一镜像的多个标签只算一版。本次推送和 `latest`、`next`、`master`、`nightly` 当前指向的版本也保留，连同这些镜像引用的平台清单和构建证明。
+
+被清理的旧版本会同时失去固定版本号、构建时间和 `sha-*` 等标签。回滚前在 GHCR 包的版本列表里确认目标标签或 digest 仍可拉取。
+
 ### 生产环境数据库迁移
 
 更新镜像或插件后，应在启动 Bot 前执行迁移。若日志出现 `目标数据库未更新到最新迁移, 是否更新? [y/N]`，说明数据库仍有未执行的迁移；后台容器无法回答确认提示，会因 `click.exceptions.Abort` 而启动失败。
