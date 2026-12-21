@@ -4,16 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import re
 from typing import Any
 
 from nonebot import get_driver, on_command
 from nonebot.adapters import Bot, Event, Message
+from nonebot.adapters.qq import GroupMessageCreateEvent
+from nonebot.adapters.qq.event import Event as QQEvent
 from nonebot.params import CommandArg
 from nonebot_plugin_orm import get_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.plugin_routing import register_feature
 from src.plugins.permission_admin.core import PermissionManager, get_permission_manager
-from src.plugins.platform_adapter import PlatformContext, send_rendered
+from src.plugins.platform_adapter import PlatformContext, identity, send_rendered
+from src.qq_identity import OfficialIdentity, legacy_user, official_superuser, store_ready
 
 from ..domain import (
     InvalidStateError,
@@ -104,6 +109,7 @@ def get_runtime() -> TourRuntime:
 
 
 tour_command = on_command("tour", aliases={"赛事"}, priority=5, block=True)
+register_feature(tour_command, "tournament", native=True)
 
 
 @dataclass(frozen=True)
@@ -135,16 +141,56 @@ def _platform_name(context: PlatformContext) -> str:
     return name or "qq"
 
 
-def _actor(context: PlatformContext) -> ActorContext:
+async def _actor(bot: Any, event: Any, context: PlatformContext) -> ActorContext:
     if context.user_id is None:
         raise InvalidStateError("无法识别用户身份")
-    superusers = {str(user_id) for user_id in get_driver().config.superusers}
-    user_id = str(context.user_id)
+    keys = getattr(event, "_dreamrain_legacy_keys", None)
+    user_id = str(keys.qq) if keys and keys.qq else str(context.user_id)
+    group_id = (
+        str(keys.group)
+        if keys and keys.group
+        else (str(context.group_id) if context.group_id is not None else None)
+    )
+    if isinstance(event, QQEvent):
+        is_superuser = official_superuser(bot, event)
+    else:
+        superusers = {
+            str(uid)
+            for uid in getattr(
+                getattr(bot, "config", None),
+                "superusers",
+                get_driver().config.superusers,
+            )
+        }
+        adapter_name = context.platform.split(maxsplit=1)[0] if context.platform else ""
+        is_superuser = user_id in superusers or (
+            bool(adapter_name) and f"{adapter_name}:{user_id}" in superusers
+        )
+    subjects: tuple[str, ...] = ()
+    group_subject: str | None = None
+    aliases: tuple[str, ...] = ()
+    if store_ready() or isinstance(event, QQEvent):
+        try:
+            event_subjects = await identity.dispatch_subjects(bot, event)
+            group_subject = event_subjects.group
+            async with identity.get_session() as db:
+                subjects = await identity.same_user_subjects(
+                    db,
+                    event_subjects.user,
+                    app_id=str(bot.self_id) if isinstance(event, QQEvent) else None,
+                    openid=str(context.user_id) if isinstance(event, QQEvent) else None,
+                )
+                aliases = await identity.user_aliases(db, subjects)
+        except Exception:
+            pass
     return ActorContext(
         user_id=user_id,
         platform=_platform_name(context),
-        is_superuser=user_id in superusers,
-        group_id=str(context.group_id) if context.group_id is not None else None,
+        is_superuser=is_superuser,
+        group_id=group_id,
+        subjects=subjects,
+        group_subject=group_subject,
+        aliases=aliases,
     )
 
 
@@ -153,7 +199,7 @@ def _tokens(message: Message) -> list[_Token]:
     for segment in message:
         segment_type = getattr(segment, "type", None)
         data = getattr(segment, "data", None) or {}
-        if segment_type == "at":
+        if segment_type in {"at", "mention_user"}:
             user_id = data.get("qq") or data.get("user_id")
             if user_id is not None:
                 tokens.append(_Token(str(user_id), mention=str(user_id)))
@@ -168,6 +214,10 @@ def _display_name(event: Any, context: PlatformContext) -> str:
     nickname = getattr(sender, "nickname", None)
     if nickname:
         return str(nickname)
+    author = getattr(event, "author", None)
+    member_nickname = getattr(author, "member_nickname", None)
+    if member_nickname:
+        return str(member_nickname)
     return f"选手{context.user_id}"
 
 
@@ -251,6 +301,9 @@ def _resolve_task(
     raise InvalidStateError(f"课题不存在: {reference}")
 
 
+_USER_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def _mention_target(token: _Token) -> str | None:
     if token.mention is not None:
         return token.mention
@@ -259,9 +312,35 @@ def _mention_target(token: _Token) -> str | None:
         return None
     if text.startswith("@"):
         text = text[1:]
-    if not text.isdigit():
-        raise InvalidStateError(f"QQ 号无效: {token.text}")
+    if not _USER_TARGET_RE.fullmatch(text):
+        raise InvalidStateError(f"用户标识无效: {token.text}")
     return text
+
+
+def _is_register_user_token(token: _Token, known_tracks: set[str], remaining_count: int) -> bool:
+    if token.mention is not None or token.text.startswith("@") or token.text.isdigit():
+        return True
+    if token.text in known_tracks:
+        return False
+    if remaining_count >= 2:
+        return True
+    return len(token.text) >= 16 and bool(_USER_TARGET_RE.fullmatch(token.text))
+
+
+async def _resolve_mention_target(bot: Any, event: Any, token: _Token) -> str | None:
+    target = _mention_target(token)
+    if (
+        target is not None
+        and token.mention is not None
+        and isinstance(event, GroupMessageCreateEvent)
+        and store_ready()
+    ):
+        bound = await legacy_user(
+            OfficialIdentity(str(bot.self_id), token.mention, event.group_openid)
+        )
+        if bound:
+            return str(bound)
+    return target
 
 
 def _parse_payload_value(field: Any, text: str) -> Any:
@@ -388,7 +467,7 @@ async def _handle_team(
         async with runtime.session_factory() as session:
             repo = TournamentRepository(session)
             participant = await repo.get_participant_by_identity(
-                tournament.id, actor.platform, actor.user_id
+                tournament.id, actor.platform, actor.identity_ids
             )
             if participant is None:
                 raise ParticipantError("尚未报名该赛事")
@@ -436,7 +515,7 @@ async def _handle_me(
             participant = await TournamentRepository(
                 session
             ).get_participant_by_identity(
-                tournament.id, actor.platform, actor.user_id
+                tournament.id, actor.platform, actor.identity_ids
             )
         if participant is None:
             raise ParticipantError("尚未报名该赛事")
@@ -448,7 +527,7 @@ async def _handle_me(
                 found = await TournamentRepository(
                     session
                 ).get_participant_by_identity(
-                    candidate.id, actor.platform, actor.user_id
+                    candidate.id, actor.platform, actor.identity_ids
                 )
             if found is not None:
                 tournament, participant = candidate, found
@@ -625,20 +704,19 @@ async def _dispatch(
     if subcommand == "register":
         if len(rest) < 2:
             raise InvalidStateError(
-                "用法：/tour register <赛事> <昵称> [@|QQ|-] [赛道]"
+                "用法：/tour register <赛事> <昵称> [@|QQ/OpenID/UUID|-] [赛道]"
             )
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
+        known_tracks = {
+            track.track_id for track in RuleSpec.model_validate(tournament.rule_spec).tracks
+        }
         display_name = rest[1].text
         remaining = rest[2:]
         user_id: str | None = None
-        if remaining and (
-            remaining[0].mention is not None
-            or remaining[0].text.startswith("@")
-            or remaining[0].text.isdigit()
-        ):
-            user_id = _mention_target(remaining.pop(0))
-        elif remaining and remaining[0].text in {"-", "无", "offline"}:
+        if remaining and remaining[0].text in {"-", "无", "offline"}:
             remaining.pop(0)
+        elif remaining and _is_register_user_token(remaining[0], known_tracks, len(remaining)):
+            user_id = await _resolve_mention_target(bot, event, remaining.pop(0))
         track_id = remaining[0].text if remaining else None
         if len(remaining) > 1:
             raise InvalidStateError("register 参数过多")
@@ -649,7 +727,14 @@ async def _dispatch(
             user_id=user_id,
             track_id=track_id,
         )
-        binding = f"已绑定 QQ {participant.user_id}" if participant.user_id else "未绑定 QQ"
+        if participant.user_id:
+            binding = (
+                f"已绑定 QQ {participant.user_id}"
+                if participant.user_id.isdigit()
+                else f"已绑定 {participant.user_id}"
+            )
+        else:
+            binding = "未绑定 QQ"
         return RenderedView(
             f"已创建选手 {participant.display_name}（ID {participant.id}，{binding}）",
             f"已创建选手 **{participant.display_name}**（ID {participant.id}，{binding}）",
@@ -657,7 +742,7 @@ async def _dispatch(
 
     if subcommand == "bind":
         if len(rest) < 3:
-            raise InvalidStateError("用法：/tour bind <赛事> <选手ID或昵称> <@|QQ>")
+            raise InvalidStateError("用法：/tour bind <赛事> <选手ID或昵称> <@|QQ/OpenID/UUID>")
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         await _require_perm(
             runtime, actor, tournament.id, TournamentPerm.MANAGE_PARTICIPANTS
@@ -665,15 +750,16 @@ async def _dispatch(
         participant = await _resolve_participant(
             runtime, tournament.id, rest[1].text
         )
-        user_id = _mention_target(rest[2])
+        user_id = await _resolve_mention_target(bot, event, rest[2])
         if user_id is None:
-            raise InvalidStateError("必须提供要绑定的 QQ 号")
+            raise InvalidStateError("必须提供要绑定的用户标识")
         bound = await runtime.participants.bind_participant_identity(
             actor, tournament.id, participant.id, user_id=user_id
         )
+        prefix = "QQ " if bound.user_id and bound.user_id.isdigit() else ""
         return RenderedView(
-            f"已将 {bound.display_name}（ID {bound.id}）绑定到 QQ {bound.user_id}",
-            f"已将 **{bound.display_name}**（ID {bound.id}）绑定到 QQ `{bound.user_id}`",
+            f"已将 {bound.display_name}（ID {bound.id}）绑定到 {prefix}{bound.user_id}",
+            f"已将 **{bound.display_name}**（ID {bound.id}）绑定到 {prefix}`{bound.user_id}`",
         )
 
     if subcommand == "score":
@@ -754,7 +840,7 @@ async def handle_tour(
 ) -> None:
     context = PlatformContext.from_event(event, bot)
     try:
-        actor = _actor(context)
+        actor = await _actor(bot, event, context)
         view = await _dispatch(
             get_runtime(), bot, event, context, actor, _tokens(args)
         )

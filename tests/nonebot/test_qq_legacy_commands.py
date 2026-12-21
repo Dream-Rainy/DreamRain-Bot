@@ -293,3 +293,97 @@ async def test_official_link_preview_inherits_a_legacy_group_blocklist(
     [(path, body)] = requests
     assert path == "/v2/groups/group-008/messages"
     assert body["msg_id"] == "allowed" and "标题：测试视频" in body["content"]
+
+
+async def test_should_grant_revoke_list_perm_cap_and_user_block_for_plain_openid_across_c2c_and_group(
+    app, seeded_song_db, uuid_storage, qq_transport, monkeypatch,
+):
+    from nonebot.matcher import Matcher
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.permission_admin import _cmd, core, store
+    from src.plugins.platform_adapter import identity
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange a 32-hex plain OpenID user who shares the same openid in C2C and group.
+    bot, requests = qq_transport
+    openid = "0123456789ABCDEF0123456789ABCDEF"
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:000123"})
+    monkeypatch.setattr(Matcher, "run", Matcher.run)
+    monkeypatch.setattr(Matcher, core._RUN_PATCH_FLAG, False, raising=False)
+    monkeypatch.setattr(core, "_ORIGINAL_MATCHER_RUN", core._ORIGINAL_MATCHER_RUN)
+    core.install_global_matcher_guard()
+
+    # Act: grant, list, then block chiffon_bot using the plain OpenID directly.
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(bot, qq_message(False, f"/perm cap grant tournament.admin {openid}"))
+        ctx.receive_event(bot, qq_message(False, "/perm cap list tournament.admin"))
+        ctx.receive_event(bot, qq_message(False, f"/perm user off chiffon_bot {openid}"))
+
+    # Assert capability applies across same-openid group scope too.
+    async with identity.get_session() as db, db.begin():
+        group_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity(bot.self_id, openid, "group-007"), "user")
+        )
+        all_subjects = await identity.same_user_subjects(
+            db, group_subject, app_id=bot.self_id, openid=openid
+        )
+        assert await store.has_capability(db, "tournament.admin", all_subjects) is True
+
+    # Verify plain-openid user block takes effect in the official group.
+    group_event = full_group(bot, "arcade help", "blocked-openid")
+    group_event.author.member_openid = openid
+    plugin = load_nonebot_plugin("src.plugins.chiffon_bot", "chiffon_bot")
+    before_group = len(requests)
+    async with app.test_matcher(list(plugin.matcher)) as ctx:
+        ctx.receive_event(bot, group_event)
+    assert len(requests) == before_group
+
+    # Act: revoke capability by plain OpenID and confirm cleanup across all scopes.
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(bot, qq_message(False, f"/perm cap revoke tournament.admin {openid}"))
+    async with identity.get_session() as db, db.begin():
+        assert await store.has_capability(db, "tournament.admin", all_subjects) is False
+
+    contents = [body["content"] for _, body in requests]
+    assert f"已授予 {openid} 全局能力 tournament.admin" in contents[0]
+    assert "tournament.admin" in contents[1] and openid in contents[1]
+    assert f"已对用户 {openid} 禁用：chiffon_bot" in contents[2]
+    assert f"已撤销 {openid} 的全局能力 tournament.admin" in contents[3]
+
+
+async def test_should_support_perm_list_and_glob_for_group_openid_and_uuid_in_official_c2c(
+    app, seeded_song_db, uuid_storage, qq_transport, monkeypatch,
+):
+    from src.plugins.permission_admin import _cmd
+    from src.plugins.platform_adapter import identity
+
+    # Arrange official C2C superuser and an official group_openid (32-hex).
+    bot, requests = qq_transport
+    group_openid = "ABCDEF0123456789ABCDEF0123456789"
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:000123"})
+    plugin = load_nonebot_plugin("src.plugins.chiffon_bot", "chiffon_bot")
+    chiffon_matcher = next(m for m in plugin.matcher if m is not _cmd)
+    matchers = [_cmd, chiffon_matcher]
+
+    # Act: disable via plain group_openid, inspect with perm list, then re-enable via group UUID.
+    async with app.test_matcher(matchers) as ctx:
+        ctx.receive_event(bot, qq_message(False, f"/perm glob off chiffon_bot {group_openid}"))
+        ctx.receive_event(bot, qq_message(False, f"/perm list {group_openid}"))
+
+    async with identity.get_session() as db, db.begin():
+        group_uuid, legacy_gid = await identity.resolve_group_target(
+            db, group_openid, app_id=bot.self_id
+        )
+    assert legacy_gid is None
+
+    async with app.test_matcher(matchers) as ctx:
+        ctx.receive_event(bot, qq_message(False, f"/perm glob on chiffon_bot {group_uuid}"))
+        ctx.receive_event(bot, qq_message(False, f"/perm list {group_uuid}"))
+
+    # Assert disable/enable status reflects accurately for both group_openid and group UUID.
+    contents = [body["content"] for _, body in requests]
+    assert contents[0] == f"已在群 {group_openid} 禁用：chiffon_bot"
+    assert "- chiffon_bot ✗" in contents[1]
+    assert contents[2] == f"已在群 {group_uuid} 恢复：chiffon_bot"
+    assert "- chiffon_bot ✓" in contents[3]
+

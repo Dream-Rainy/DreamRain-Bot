@@ -30,13 +30,16 @@ PilotFeature = Literal[
     "mai.song", "chuni.song", "whateat.eat", "openid", "accounts", "events", "clanbattle",
     "arena", "autopcr", "calendar", "management", "aliases", "arcade.query", "fortune",
     "memes", "wordcloud", "guess_song", "wordle", "tarot", "picstatus",
-    "githubcard", "bilibili", "permission_admin",
+    "githubcard", "bilibili", "permission_admin", "tournament",
 ]
 ENTERTAINMENT_PLUGINS = {key: "nonebot_plugin_" + key for key in ("fortune", "memes", "wordcloud", "guess_song")}
 ENTERTAINMENT_PLUGINS["whateat.eat"] = "nonebot_plugin_whateat_pic"
 ENTERTAINMENT = set(ENTERTAINMENT_PLUGINS)
-BOUND_FEATURES = ENTERTAINMENT | {"accounts", "events", "clanbattle", "arena", "autopcr", "calendar", "management", "aliases", "wordle"}
-NATIVE_FEATURES = {"accounts", "calendar", "management", "aliases"}
+BOUND_FEATURES = ENTERTAINMENT | {
+    "accounts", "events", "clanbattle", "arena", "autopcr", "calendar",
+    "management", "aliases", "wordle", "tournament",
+}
+NATIVE_FEATURES = {"accounts", "calendar", "management", "aliases", "tournament"}
 SONG_LOOKUPS = {"mai.song", "chuni.song", "arcade.query"}
 
 

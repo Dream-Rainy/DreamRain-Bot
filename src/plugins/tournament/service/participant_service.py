@@ -404,7 +404,7 @@ class ParticipantService:
         actor: ActorContext,
     ) -> TournamentParticipant:
         participant = await repo.get_participant_by_identity(
-            event.id, actor.platform, actor.user_id
+            event.id, actor.platform, actor.identity_ids
         )
         if participant is None:
             raise ParticipantError("尚未报名该赛事")
@@ -615,7 +615,7 @@ class ParticipantService:
             if participant.team_id is None:
                 return participant
             team = await repo.get_team(participant.team_id)
-            if team is not None and team.captain_user_id == actor.user_id:
+            if team is not None and actor.matches_user(team.captain_user_id):
                 team.captain_user_id = None
                 team.updated_at = _now()
             participant.team_id = None
@@ -689,7 +689,7 @@ class ParticipantService:
                     raise ParticipantError("选手不存在")
             if not is_staff and (
                 participant.platform != actor.platform
-                or participant.user_id != actor.user_id
+                or not actor.matches_user(participant.user_id)
             ):
                 raise PermissionDeniedError("只能修改自己的选报")
             if force_unlock and not is_staff:
@@ -783,7 +783,7 @@ class ParticipantService:
             is_staff = TournamentPerm.MANAGE_PARTICIPANTS in member_perms
             if not is_staff and (
                 participant.platform != actor.platform
-                or participant.user_id != actor.user_id
+                or not actor.matches_user(participant.user_id)
             ):
                 raise PermissionDeniedError("只能查看自己的阶段详情")
             entry = await repo.get_stage_entry(tournament_id, stage_id, participant_id)

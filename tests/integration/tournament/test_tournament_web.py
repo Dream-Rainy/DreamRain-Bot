@@ -124,6 +124,7 @@ async def console(app, tmp_path, monkeypatch):
 
     management.portal.sessions.clear()
     monkeypatch.setattr(nonebot.get_driver().config, "superusers", {"999"})
+    monkeypatch.setattr("src.qq_identity.store_ready", lambda: False)
     Model = nonebot.require("nonebot_plugin_orm").Model
     engine = None
     provider = MockProvider()
@@ -190,6 +191,8 @@ async def console(app, tmp_path, monkeypatch):
                 seeded=seeded,
                 provider=provider,
                 portal=management.portal,
+                engine=engine,
+                sessions=sessions,
             )
     finally:
         clear_score_providers()
@@ -502,3 +505,76 @@ async def test_tournament_web_rpc_workflow(console):
     assert applied["dry_run"] is False
     assert applied["games"][0]["decisions"][0]["outcome"] == "applied"
     assert console.provider.calls == 2
+
+
+async def test_should_authorize_and_create_tournament_for_plain_openid_user_with_db_capability(
+    console, monkeypatch
+):
+    from src import platform_identity
+    from src.plugins.permission_admin import store
+    from src.plugins.platform_adapter import identity
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange a pure-OpenID user with no legacy QQ, granted tournament.admin in the identity DB.
+    async with console.engine.begin() as connection:
+        for table in (*platform_identity.TABLES, *store.TABLES):
+            await connection.run_sync(table.create, checkfirst=True)
+    monkeypatch.setattr(identity, "get_session", console.sessions)
+
+    openid = "0123456789ABCDEF0123456789ABCDEF"
+    unprivileged_openid = "FEDCBA9876543210FEDCBA9876543210"
+    async with identity.get_session() as db, db.begin():
+        admin_subject = await identity.verified_user(
+            db, who=OfficialIdentity("test-app", openid)
+        )
+        guest_subject = await identity.verified_user(
+            db, who=OfficialIdentity("test-app", unprivileged_openid)
+        )
+        await store.set_capability(db, "tournament.admin", admin_subject, enabled=True)
+
+    admin_member = console.portal.sessions.issue(
+        platform_id=openid,
+        adapter="qq",
+        label="openid-admin",
+        bot_id="test-app",
+        subject=admin_subject,
+        legacy_qq=None,
+    )
+    guest_member = console.portal.sessions.issue(
+        platform_id=unprivileged_openid,
+        adapter="qq",
+        label="openid-guest",
+        bot_id="test-app",
+        subject=guest_subject,
+        legacy_qq=None,
+    )
+
+    # Act: verify unprivileged OpenID is denied, while granted OpenID enters portal and creates a tournament.
+    console.client.headers["Authorization"] = f"Bearer {guest_member.key}"
+    guest_me = await console.client.get("/manage/api/me")
+    guest_list = await console.client.get("/manage/api/tournament/list")
+
+    console.client.headers["Authorization"] = f"Bearer {admin_member.key}"
+    admin_me = await console.client.get("/manage/api/me")
+    admin_list = await console.client.get("/manage/api/tournament/list")
+    created = await console.client.post(
+        "/manage/api/tournament/create",
+        json={
+            "slug": "openid-cup",
+            "name": "OpenID 公开赛",
+            "rule_spec": _rule_payload(),
+        },
+    )
+
+    # Assert
+    assert guest_me.status_code == 200
+    assert "tournament" not in [m["id"] for m in guest_me.json()["modules"]]
+    assert guest_list.status_code == 403
+
+    assert admin_me.status_code == 200
+    assert "tournament" in [m["id"] for m in admin_me.json()["modules"]]
+    assert admin_list.status_code == 200 and admin_list.json()["can_create"] is True
+    assert created.status_code == 200, created.text
+    assert created.json()["slug"] == "openid-cup"
+    assert created.json()["created_by"] == openid
+

@@ -1,9 +1,11 @@
 from nonebot import get_driver, on_command
-from nonebot.adapters import Event, Message
+from nonebot.adapters import Bot, Event, Message
 from nonebot.adapters.qq import C2CMessageCreateEvent
 from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
+from sqlalchemy import select
 
+from src.platform_identity import ProviderAlias
 from src.plugin_adapters.context import BOT_ADMIN
 from src.plugin_routing import register_feature
 from src.qq_identity import number, store_ready
@@ -57,18 +59,20 @@ _CROSS = "✗"
 def _help(official=False) -> str:
     if official:
         return (
-            "perm user on|off <plugin_id> <用户UUID或QQ号>\n"
+            "perm list <群号/群UUID/group_openid>\n"
+            "perm glob|g on|off <plugin_id> <群号/群UUID/group_openid>\n"
+            "perm user on|off <plugin_id> <QQ号/OpenID/用户UUID>\n"
             "perm matchers <plugin_id>\n"
             "perm level list|set|reset\n"
-            "perm blacklist add|del <用户UUID或QQ号> | list\n"
-            "perm whitelist add|del <用户UUID或QQ号> | list\n"
-            "perm cap grant|revoke <capability> <uid> | list [capability]"
+            "perm blacklist add|del <QQ号/OpenID/用户UUID> | list\n"
+            "perm whitelist add|del <QQ号/OpenID/用户UUID> | list\n"
+            "perm cap grant|revoke <capability> <QQ号/OpenID/用户UUID> | list [capability]"
         )
     return (
         "[perm] SUPERUSER\n"
-        "perm list\n"
+        "perm list [群号/群UUID/group_openid]\n"
         "perm on|off <plugin_id>（在目标群内发送）\n"
-        "perm glob|g on|off <plugin_id> <目标群号>（须在控制台群，见 control_groups）\n"
+        "perm glob|g on|off <plugin_id> <目标群>（须在控制台群，见 control_groups）\n"
         "perm user on|off <plugin_id> <uid>\n"
         "perm wl <plugin_id>\n"
         "perm clear <plugin_id>\n"
@@ -80,21 +84,80 @@ def _help(official=False) -> str:
     )
 
 
-async def _set_user_rule(rule, target, *, plugin="", enabled):
+async def _set_user_rule(rule, target, *, plugin="", enabled, app_id=None):
     async with identity.get_session() as db, db.begin():
-        legacy = target if target.isascii() and target.isdecimal() else None
-        owner = await identity.verified_user(db, number=number(legacy)) if legacy else target
-        await store.set_rule(db, rule, owner, plugin=plugin, enabled=enabled)
-        return legacy or await identity.provider_address(db, owner, "user", "onebot", "")
+        owners, legacy = await identity.resolve_user_target(db, target, app_id=app_id)
+        for owner in owners:
+            await store.set_rule(db, rule, owner, plugin=plugin, enabled=enabled)
+        return legacy
 
 
-async def _set_group_rule(plugin, group, *, enabled):
-    if store_ready():
+async def _set_capability(capability, target, *, enabled, app_id=None):
+    async with identity.get_session() as db, db.begin():
+        owners, legacy = await identity.resolve_user_target(db, target, app_id=app_id)
+        for owner in owners:
+            await store.set_capability(db, capability, owner, enabled=enabled)
+        return legacy
+
+
+async def _list_capabilities_display(cap_arg, mgr, *, uuid_permissions):
+    caps: dict[str, list[str]] = {
+        name: [str(uid) for uid in uids]
+        for name, uids in mgr.list_capabilities(cap_arg).items()
+    }
+    if not uuid_permissions:
+        return caps
+    async with identity.get_session() as db, db.begin():
+        db_caps = await store.list_capabilities(db, cap_arg)
+        subjects = sorted({owner for owners in db_caps.values() for owner in owners})
+        labels: dict[str, str] = {}
+        if subjects:
+            aliases = (
+                await db.execute(
+                    select(
+                        ProviderAlias.subject,
+                        ProviderAlias.provider,
+                        ProviderAlias.external,
+                    ).where(
+                        ProviderAlias.kind == "user",
+                        ProviderAlias.subject.in_(subjects),
+                    )
+                )
+            ).all()
+            by_subject: dict[str, list[tuple[str, str]]] = {}
+            for subj, provider, external in aliases:
+                by_subject.setdefault(subj, []).append((provider, external))
+            for subj in subjects:
+                entries = by_subject.get(subj, [])
+                onebot_ids = [ext for prov, ext in entries if prov == "onebot"]
+                qq_ids = [ext for prov, ext in entries if prov == "qq"]
+                labels[subj] = (
+                    onebot_ids[0]
+                    if onebot_ids
+                    else qq_ids[0]
+                    if qq_ids
+                    else subj
+                )
+        for name, owners in db_caps.items():
+            target_list = caps.setdefault(name, [])
+            for owner in owners:
+                label = labels.get(owner, owner)
+                if label not in target_list:
+                    target_list.append(label)
+    return {name: values for name, values in sorted(caps.items()) if values}
+
+
+async def _set_group_rule(plugin, target, *, enabled, app_id=None, uuid_permissions=True):
+    legacy_gid = None
+    if uuid_permissions:
         async with identity.get_session() as db, db.begin():
-            room = await identity.verified_group(db, number=str(group))
+            room, legacy_gid = await identity.resolve_group_target(db, str(target), app_id=app_id)
             await store.set_rule(db, "blocked_groups", room, plugin=plugin, enabled=enabled)
-    mgr = get_permission_manager()
-    (mgr.block_in_group if enabled else mgr.unblock_in_group)(plugin, group)
+    else:
+        legacy_gid = int(number(str(target)))
+    if legacy_gid is not None:
+        mgr = get_permission_manager()
+        (mgr.block_in_group if enabled else mgr.unblock_in_group)(plugin, legacy_gid)
 
 
 async def _list_uuid_rules():
@@ -103,10 +166,11 @@ async def _list_uuid_rules():
 
 
 @_cmd.handle()
-async def _(event: Event, args: Message = CommandArg()) -> None:
+async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
     ctx = PlatformContext.from_event(event)
     official = isinstance(event, C2CMessageCreateEvent)
     uuid_permissions = official or store_ready()
+    app_id = identity.official_app_id(bot)
     parts = args.extract_plain_text().strip().split()
     if not parts:
         await _cmd.finish(_help(official))
@@ -116,8 +180,8 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
 
     if sub in ("help", "h", "帮助"):
         await _cmd.finish(_help(official))
-    if official and sub not in {"matchers", "level", "user", "blacklist", "whitelist", "cap"}:
-        await _cmd.finish("官方好友私聊支持用户权限。群权限请在 OneBot 的目标群或已配置的控制台群操作。")
+    if official and sub not in {"list", "glob", "g", "matchers", "level", "user", "blacklist", "whitelist", "cap"}:
+        await _cmd.finish("官方好友私聊支持用户权限与远程群权限（list/glob）。当前群内开关请在目标群操作。")
 
     if sub == "reload":
         summary = mgr.reload_from_disk()
@@ -129,30 +193,45 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
         await _cmd.finish("\n".join(lines))
 
     if sub == "list":
-        if not ctx.is_group:
-            await _cmd.finish("perm list 请在群内使用，以查看各插件在本群是否可用。")
+        db_blocked: set[str] = set()
         if len(parts) >= 2:
+            if not official:
+                if not ctx.is_group:
+                    await _cmd.finish("perm list 请在群内使用，以查看各插件在本群是否可用。")
+                control = set(plugin_config.control_groups)
+                if not control:
+                    await _cmd.finish(
+                        "未配置 permission_admin_control_groups，"
+                        "已禁用 perm list <群号>。"
+                    )
+                here = ctx.require_group_id()
+                if here not in control:
+                    await _cmd.finish(
+                        f"当前群 {here} 不是控制台群，无法查看其他群状态。"
+                    )
+            target_group = parts[1]
             try:
-                target_gid = int(parts[1])
-            except ValueError:
-                await _cmd.finish("群号无效")
-            control = set(plugin_config.control_groups)
-            if not control:
-                await _cmd.finish(
-                    "未配置 permission_admin_control_groups，"
-                    "已禁用 perm list <群号>。"
-                )
-            here = ctx.require_group_id()
-            if here not in control:
-                await _cmd.finish(
-                    f"当前群 {here} 不是控制台群，无法查看其他群状态。"
-                )
-            gid = target_gid
-            header = f"群 {gid}"
+                if uuid_permissions:
+                    async with identity.get_session() as db, db.begin():
+                        room, gid = await identity.resolve_group_target(db, target_group, app_id=app_id)
+                        db_blocked = await store.blocked_plugins_for_group(db, room)
+                else:
+                    gid = int(number(target_group))
+            except ValueError as exc:
+                await _cmd.finish(f"群号无效：{exc}")
+            header = f"群 {target_group}"
         else:
+            if not ctx.is_group:
+                if official:
+                    await _cmd.finish("用法：perm list <群号/群UUID/group_openid>")
+                await _cmd.finish("perm list 请在群内使用，以查看各插件在本群是否可用。")
             gid = ctx.require_group_id()
+            if uuid_permissions:
+                async with identity.get_session() as db, db.begin():
+                    room = await identity.verified_group(db, number=str(gid))
+                    db_blocked = await store.blocked_plugins_for_group(db, room)
             header = f"当前群 {gid}"
-        rows = mgr.list_loaded_plugins_for_group(gid)
+        rows = mgr.list_loaded_plugins_for_group(gid, extra_blocked=db_blocked)
         if not rows:
             await _cmd.finish("当前没有已加载的插件。")
         lines = [
@@ -175,47 +254,53 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
         if sub == "off":
             if pid == "permission_admin":
                 await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-            await _set_group_rule(pid, gid, enabled=True)
+            await _set_group_rule(pid, gid, enabled=True, app_id=app_id, uuid_permissions=uuid_permissions)
             await _cmd.finish(f"已在当前群禁用：{pid}")
         else:
-            await _set_group_rule(pid, gid, enabled=False)
+            await _set_group_rule(pid, gid, enabled=False, app_id=app_id, uuid_permissions=uuid_permissions)
             await _cmd.finish(f"已在当前群恢复：{pid}")
 
     if sub in ("glob", "g"):
         if len(parts) < 4:
             await _cmd.finish(
-                "用法：perm glob on|off <plugin_id> <目标群号>\n"
-                "须在配置项 control_groups 内的控制台群中发送。"
+                "用法：perm glob on|off <plugin_id> <群号/群UUID/group_openid>\n"
+                "OneBot 须在配置项 control_groups 内的控制台群中发送；官方通道可在私聊发送。"
             )
         action = parts[1].lower()
         if action not in ("on", "off"):
-            await _cmd.finish("用法：perm glob on|off <plugin_id> <目标群号>")
+            await _cmd.finish("用法：perm glob on|off <plugin_id> <群号/群UUID/group_openid>")
         pid = parts[2]
         if not mgr.is_plugin_loaded(pid):
             await _cmd.finish(f"插件 {pid} 不存在，请使用 perm list 查看可用的插件 ID。")
+        target_group = parts[3]
+        if not official:
+            if not ctx.is_group:
+                await _cmd.finish("远程设置也须在群聊内发送（控制台群）。")
+            control = set(plugin_config.control_groups)
+            if not control:
+                await _cmd.finish(
+                    "未配置 permission_admin_control_groups，已禁用 perm glob。"
+                    "在 .env 中设置后再试。"
+                )
+            here = ctx.require_group_id()
+            if here not in control:
+                await _cmd.finish(f"当前群 {here} 不是控制台群，无法使用 perm glob。")
+        if action == "off" and pid == "permission_admin":
+            await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
         try:
-            target_gid = int(parts[3])
-        except ValueError:
-            await _cmd.finish("目标群号无效")
-        if not ctx.is_group:
-            await _cmd.finish("远程设置也须在群聊内发送（控制台群）。")
-        control = set(plugin_config.control_groups)
-        if not control:
-            await _cmd.finish(
-                "未配置 permission_admin_control_groups，已禁用 perm glob。"
-                "在 .env 中设置后再试。"
+            await _set_group_rule(
+                pid,
+                target_group,
+                enabled=(action == "off"),
+                app_id=app_id,
+                uuid_permissions=uuid_permissions,
             )
-        here = ctx.require_group_id()
-        if here not in control:
-            await _cmd.finish(f"当前群 {here} 不是控制台群，无法使用 perm glob。")
+        except ValueError as exc:
+            await _cmd.finish(f"目标群号无效：{exc}")
         if action == "off":
-            if pid == "permission_admin":
-                await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-            await _set_group_rule(pid, target_gid, enabled=True)
-            await _cmd.finish(f"已在群 {target_gid} 禁用：{pid}")
+            await _cmd.finish(f"已在群 {target_group} 禁用：{pid}")
         else:
-            await _set_group_rule(pid, target_gid, enabled=False)
-            await _cmd.finish(f"已在群 {target_gid} 恢复：{pid}")
+            await _cmd.finish(f"已在群 {target_group} 恢复：{pid}")
 
     if sub == "user":
         if len(parts) < 4:
@@ -232,7 +317,7 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
         target_uid = parts[3]
         try:
             legacy = (
-                await _set_user_rule("blocked_users", target_uid, plugin=pid, enabled=blocked)
+                await _set_user_rule("blocked_users", target_uid, plugin=pid, enabled=blocked, app_id=app_id)
                 if uuid_permissions else number(target_uid)
             )
         except ValueError as exc:
@@ -384,7 +469,8 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
             target = parts[2]
             try:
                 legacy = (
-                    await _set_user_rule(sub, target, enabled=enabled) if uuid_permissions else number(target)
+                    await _set_user_rule(sub, target, enabled=enabled, app_id=app_id)
+                    if uuid_permissions else number(target)
                 )
             except ValueError as exc:
                 await _cmd.finish(f"无法识别用户：{exc}")
@@ -409,32 +495,37 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
                 await _cmd.finish(usage)
             cap_arg = parts[2] if len(parts) == 3 else None
             try:
-                caps = mgr.list_capabilities(cap_arg)
+                caps = await _list_capabilities_display(cap_arg, mgr, uuid_permissions=uuid_permissions)
             except ValueError as exc:
                 await _cmd.finish(str(exc))
             if not caps:
                 if cap_arg is not None:
                     await _cmd.finish(f"能力 {cap_arg.strip().lower()} 暂无授权用户")
                 await _cmd.finish("全局能力列表为空")
-            lines = [f"{name}：{','.join(str(uid) for uid in uids)}" for name, uids in caps.items()]
+            lines = [f"{name}：{','.join(uids)}" for name, uids in caps.items()]
             await _cmd.finish("\n".join(lines))
         if action in ("grant", "revoke"):
             if len(parts) < 4:
                 await _cmd.finish(usage)
             cap_name = parts[2]
+            target = parts[3]
+            enabled = action == "grant"
             try:
-                uid = int(parts[3])
-            except ValueError:
-                await _cmd.finish("用户 ID 无效")
-            try:
-                if action == "grant":
-                    mgr.grant_capability(cap_name, uid)
-                    await _cmd.finish(f"已授予 {uid} 全局能力 {cap_name.strip().lower()}")
+                cap_norm = store._capability(cap_name)
+                if uuid_permissions:
+                    legacy = await _set_capability(cap_norm, target, enabled=enabled, app_id=app_id)
                 else:
-                    mgr.revoke_capability(cap_name, uid)
-                    await _cmd.finish(f"已撤销 {uid} 的全局能力 {cap_name.strip().lower()}")
+                    legacy = number(target)
+                if legacy:
+                    if enabled:
+                        mgr.grant_capability(cap_norm, int(legacy))
+                    else:
+                        mgr.revoke_capability(cap_norm, int(legacy))
             except ValueError as exc:
-                await _cmd.finish(str(exc))
+                await _cmd.finish(f"无法设置能力：{exc}")
+            if enabled:
+                await _cmd.finish(f"已授予 {target} 全局能力 {cap_norm}")
+            await _cmd.finish(f"已撤销 {target} 的全局能力 {cap_norm}")
         await _cmd.finish(usage)
 
     await _cmd.finish(_help(official))

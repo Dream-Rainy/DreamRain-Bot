@@ -107,7 +107,7 @@ class TournamentService:
         allowed_group_ids: list[str] | None = None,
         timezone: str = "Asia/Shanghai",
     ) -> TournamentEvent:
-        self._permissions.require_create_tournament(actor)
+        await self._permissions.require_create_tournament(actor)
         if not slug.strip():
             raise RuleValidationError("赛事短码不能为空")
         if visibility_mode not in _VALID_VISIBILITY:

@@ -62,14 +62,24 @@ class TournamentRepository:
         return await self._add(member)
 
     async def get_member(
-        self, tournament_id: int, user_id: str
+        self, tournament_id: int, user_id: str | tuple[str, ...] | list[str]
     ) -> TournamentMember | None:
+        if isinstance(user_id, str):
+            criteria = TournamentMember.user_id == user_id
+        else:
+            candidates = tuple(dict.fromkeys(item for item in user_id if item))
+            if not candidates:
+                return None
+            criteria = TournamentMember.user_id.in_(candidates)
         return (
             await self.session.execute(
-                select(TournamentMember).where(
+                select(TournamentMember)
+                .where(
                     TournamentMember.tournament_id == tournament_id,
-                    TournamentMember.user_id == user_id,
+                    criteria,
                 )
+                .order_by(TournamentMember.id)
+                .limit(1)
             )
         ).scalar_one_or_none()
 
@@ -159,15 +169,28 @@ class TournamentRepository:
         )
 
     async def get_participant_by_identity(
-        self, tournament_id: int, platform: str, user_id: str
+        self,
+        tournament_id: int,
+        platform: str,
+        user_id: str | tuple[str, ...] | list[str],
     ) -> TournamentParticipant | None:
+        if isinstance(user_id, str):
+            criteria = TournamentParticipant.user_id == user_id
+        else:
+            candidates = tuple(dict.fromkeys(item for item in user_id if item))
+            if not candidates:
+                return None
+            criteria = TournamentParticipant.user_id.in_(candidates)
         return (
             await self.session.execute(
-                select(TournamentParticipant).where(
+                select(TournamentParticipant)
+                .where(
                     TournamentParticipant.tournament_id == tournament_id,
                     TournamentParticipant.platform == platform,
-                    TournamentParticipant.user_id == user_id,
+                    criteria,
                 )
+                .order_by(TournamentParticipant.id)
+                .limit(1)
             )
         ).scalar_one_or_none()
 

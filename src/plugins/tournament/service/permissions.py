@@ -58,6 +58,16 @@ class ActorContext:
     platform: str = "qq"
     is_superuser: bool = False
     group_id: str | None = None
+    subjects: tuple[str, ...] = ()
+    group_subject: str | None = None
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def identity_ids(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((self.user_id, *self.aliases, *self.subjects)))
+
+    def matches_user(self, value: str | None) -> bool:
+        return value is not None and value in self.identity_ids
 
 
 def permissions_for_preset(preset: str) -> frozenset[TournamentPerm]:
@@ -87,25 +97,52 @@ class PermissionService:
     def manager(self) -> PermissionManager:
         return self._permission_manager_getter()
 
-    def _context_allowed(self, actor: ActorContext) -> bool:
-        return self.manager.is_context_allowed(
+    async def _context_allowed(self, actor: ActorContext) -> bool:
+        if not self.manager.is_context_allowed(
             TOURNAMENT_PLUGIN_ID,
             _int_or_none(actor.user_id),
             _int_or_none(actor.group_id),
             check_blacklist=True,
-        )
-
-    def can_create_tournament(self, actor: ActorContext) -> bool:
-        if not self._context_allowed(actor):
+        ):
             return False
-        return self.manager.has_capability(
+        if actor.subjects or actor.group_subject:
+            from src.plugins.permission_admin import store
+            from src.plugins.platform_adapter import identity
+
+            async with identity.get_session() as db, db.begin():
+                if not await store.is_allowed(
+                    db,
+                    TOURNAMENT_PLUGIN_ID,
+                    user=actor.subjects or None,
+                    group=actor.group_subject,
+                ):
+                    return False
+        return True
+
+    async def can_create_tournament(self, actor: ActorContext) -> bool:
+        if not await self._context_allowed(actor):
+            return False
+        if actor.is_superuser:
+            return True
+        if self.manager.has_capability(
             _int_or_none(actor.user_id),
             TOURNAMENT_ADMIN_CAPABILITY,
-            is_superuser=actor.is_superuser,
-        )
+            is_superuser=False,
+        ):
+            return True
+        if actor.subjects:
+            from src.plugins.permission_admin import store
+            from src.plugins.platform_adapter import identity
 
-    def require_create_tournament(self, actor: ActorContext) -> None:
-        if not self.can_create_tournament(actor):
+            async with identity.get_session() as db, db.begin():
+                if await store.has_capability(
+                    db, TOURNAMENT_ADMIN_CAPABILITY, actor.subjects
+                ):
+                    return True
+        return False
+
+    async def require_create_tournament(self, actor: ActorContext) -> None:
+        if not await self.can_create_tournament(actor):
             raise PermissionDeniedError("需要赛事管理员权限才能创建赛事")
 
     async def get_member_permissions(
@@ -114,12 +151,12 @@ class PermissionService:
         actor: ActorContext,
         tournament_id: int,
     ) -> frozenset[TournamentPerm]:
-        if not self._context_allowed(actor):
+        if not await self._context_allowed(actor):
             return frozenset()
         if actor.is_superuser:
             return ALL_TOURNAMENT_PERMS
         member = await TournamentRepository(session).get_member(
-            tournament_id, actor.user_id
+            tournament_id, actor.identity_ids
         )
         if member is None:
             return frozenset()
@@ -153,6 +190,7 @@ class PermissionService:
             return False
         if event.visibility_mode == "public":
             return True
-        return actor.group_id is not None and actor.group_id in (
-            event.allowed_group_ids or []
-        )
+        group_ids = {
+            gid for gid in (actor.group_id, actor.group_subject) if gid is not None
+        }
+        return bool(group_ids.intersection(event.allowed_group_ids or ()))

@@ -179,7 +179,7 @@ async def open_harness(tmp_path, monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def command_harness(app, tmp_path, monkeypatch) -> CommandHarness:
+async def command_harness(app, seeded_song_db, tmp_path, monkeypatch) -> CommandHarness:
     async with open_harness(tmp_path, monkeypatch) as harness:
         yield harness
 
@@ -390,3 +390,136 @@ async def test_unauthorized_score_and_register_return_permission_errors(
     assert "manage_participants" in views[0].plain_text
     assert "赛事操作失败" in views[1].plain_text
     assert "submit_score" in views[1].plain_text
+
+
+async def test_should_handle_official_qq_group_and_private_commands_after_legacy_restriction(
+    app, command_harness, qq_transport
+):
+    from types import SimpleNamespace
+    from src.plugin_routing import restrict_legacy_matchers
+    from src.plugins.tournament.commands.handlers import tour_command
+    from tests.fixtures.qq import qq_message
+
+    # Arrange official QQ bot with legacy matcher restriction applied as in bootstrap.py.
+    bot, sent = qq_transport
+    restrict_legacy_matchers([SimpleNamespace(matcher={tour_command})])
+
+    group_event = qq_message(True, "/tour help")
+    private_event = qq_message(False, "/赛事 列表").model_copy(
+        update={"id": "msg-0008"}
+    )
+
+    # Act
+    async with app.test_matcher(tour_command) as ctx:
+        ctx.receive_event(bot, group_event)
+        ctx.receive_event(bot, private_event)
+
+    # Assert both official QQ channels enter the handler and send Markdown replies.
+    assert [path for path, _ in sent] == [
+        "/v2/groups/group-007/messages",
+        "/v2/users/000123/messages",
+    ]
+    assert "## 赛事系统指令" in sent[0][1]["markdown"]["content"]
+    assert "/tour list" in sent[0][1]["markdown"]["content"]
+    assert "星空杯" in sent[1][1]["markdown"]["content"]
+
+
+async def test_should_resolve_official_superuser_legacy_keys_and_mention_user_on_qq(
+    app, command_harness, uuid_storage, qq_transport, monkeypatch
+):
+    from nonebot.adapters.qq import Message as QQMessage, MessageSegment as QQSegment
+    from src.plugins.tournament.commands.handlers import tour_command
+    from src.plugins.tournament.storage.repository import TournamentRepository
+    from src.qq_identity import GroupBinding, UserBinding
+    from tests.fixtures.qq import qq_message
+
+    # Arrange official C2C superuser + bound official group admin with mention_user segment.
+    bot, sent = qq_transport
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:000123"})
+    await GroupBinding.create(
+        app_id=bot.self_id,
+        group_openid="group-007",
+        legacy_group="456",
+        delivery="qq",
+    )
+    await UserBinding.create(
+        app_id=bot.self_id,
+        room="group-007",
+        openid="member-A",
+        qq="1001",
+        source="manual",
+    )
+
+    register_event = qq_message(False, "/tour register star-cup 官方选手 -").model_copy(
+        update={"id": "msg-qq-reg"}
+    )
+    bind_event = qq_message(True, "/tour bind star-cup 官方选手").model_copy(
+        update={"id": "msg-qq-bind"}
+    )
+    bind_event.message = (
+        QQMessage("/tour bind star-cup 官方选手 ") + QQSegment.mention_user("member-B")
+    )
+
+    # Act
+    async with app.test_matcher(tour_command) as ctx:
+        ctx.receive_event(bot, register_event)
+        ctx.receive_event(bot, bind_event)
+
+    # Assert official superuser created participant and bound admin bound the mentioned member.
+    assert len(sent) == 2
+    assert "已创建选手" in sent[0][1]["markdown"]["content"]
+    assert "member-B" in sent[1][1]["markdown"]["content"]
+    async with command_harness.sessions() as session:
+        participants = await TournamentRepository(session).list_participants(
+            command_harness.tournament_id
+        )
+    bound = next(item for item in participants if item.display_name == "官方选手")
+    assert bound.user_id == "member-B"
+
+
+async def test_should_register_and_bind_plain_openid_and_uuid_for_pure_openid_staff(
+    app, command_harness, uuid_storage, qq_transport
+):
+    from src.plugins.tournament.commands.handlers import tour_command
+    from src.plugins.tournament.storage.repository import TournamentRepository
+    from tests.fixtures.qq import qq_message
+
+    # Arrange a pure-OpenID referee granted membership via their OpenID (same across C2C & group).
+    bot, sent = qq_transport
+    referee_openid = "AAAABBBBCCCCDDDD1111222233334444"
+    player_openid = "11223344556677889900AABBCCDDEEFF"
+    player_uuid = "550e8400-e29b-41d4-a716-446655440000"
+    await command_harness.runtime.tournaments.upsert_member(
+        command_harness.admin,
+        command_harness.tournament_id,
+        target_user_id=referee_openid,
+        role_preset="referee",
+    )
+
+    reg_event = qq_message(
+        True, f"/tour register star-cup 纯OpenID选手 {player_openid}"
+    ).model_copy(update={"id": "msg-openid-reg"})
+    reg_event.author.member_openid = referee_openid
+
+    bind_event = qq_message(
+        True, f"/tour bind star-cup 纯OpenID选手 {player_uuid}"
+    ).model_copy(update={"id": "msg-uuid-bind"})
+    bind_event.author.member_openid = referee_openid
+
+    # Act
+    async with app.test_matcher(tour_command) as ctx:
+        ctx.receive_event(bot, reg_event)
+        ctx.receive_event(bot, bind_event)
+
+    # Assert both plain 32-hex OpenID registration and UUID rebinding succeeded.
+    assert len(sent) == 2
+    assert f"已绑定 {player_openid}" in sent[0][1]["markdown"]["content"]
+    assert player_uuid in sent[1][1]["markdown"]["content"]
+    async with command_harness.sessions() as session:
+        participants = await TournamentRepository(session).list_participants(
+            command_harness.tournament_id
+        )
+    bound = next(item for item in participants if item.display_name == "纯OpenID选手")
+    assert bound.user_id == player_uuid
+
+

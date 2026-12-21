@@ -32,7 +32,6 @@ from src.plugins.tournament.providers.registry import list_score_providers
 from src.plugins.tournament.service import (
     ActorContext,
     ROLE_PRESETS,
-    TOURNAMENT_ADMIN_CAPABILITY,
     TournamentPerm,
 )
 from src.plugins.tournament.storage.models import (
@@ -59,13 +58,35 @@ def _wire(value: Any) -> Any:
     return value
 
 
-def _actor(member) -> ActorContext:
+async def _actor(member) -> ActorContext:
     adapter = str(getattr(member, "adapter", "") or "")
+    user_id = getattr(member, "business_id", None) or member.platform_id
+    subjects: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = (str(member.platform_id),)
+    if getattr(member, "subject", None):
+        try:
+            from src.plugins.platform_adapter import identity
+
+            async with identity.get_session() as db, db.begin():
+                current = await member.current_subject(db)
+                subjects = await identity.same_user_subjects(
+                    db,
+                    current,
+                    app_id=str(member.bot_id) if getattr(member, "bot_id", None) else None,
+                    openid=str(member.platform_id) if adapter == "qq" else None,
+                )
+                aliases = tuple(
+                    dict.fromkeys((str(member.platform_id), *await identity.user_aliases(db, subjects)))
+                )
+        except (SQLAlchemyError, RuntimeError, ValueError):
+            pass
     return ActorContext(
-        user_id=str(member.platform_id),
+        user_id=str(user_id),
         platform="qq" if adapter in {"onebot", "qq"} else adapter,
         is_superuser=portal.sessions.admin(member),
         group_id=str(member.group_id) if member.group_id is not None else None,
+        subjects=subjects,
+        aliases=aliases,
     )
 
 
@@ -297,7 +318,7 @@ async def _has_any_member_permission(runtime, actor: ActorContext) -> bool:
 async def _list(actor: ActorContext, query, body) -> dict[str, Any]:
     _query(query, set())
     runtime = get_runtime()
-    can_create = runtime.permission_service.can_create_tournament(actor)
+    can_create = await runtime.permission_service.can_create_tournament(actor)
     items: list[dict[str, Any]] = []
     async with runtime.session_factory() as session:
         repo = TournamentRepository(session)
@@ -308,7 +329,7 @@ async def _list(actor: ActorContext, query, body) -> dict[str, Any]:
             if (
                 not actor.is_superuser
                 and not permissions
-                and event.created_by != actor.user_id
+                and not actor.matches_user(event.created_by)
             ):
                 continue
             items.append(_event_payload(event, permissions))
@@ -413,7 +434,7 @@ async def _test_rule(actor: ActorContext, query, body) -> dict[str, Any]:
     if tournament_id is not None:
         await _load_event(runtime, tournament_id)
         await _require(runtime, actor, tournament_id, TournamentPerm.MANAGE_EVENT)
-    elif not runtime.permission_service.can_create_tournament(
+    elif not await runtime.permission_service.can_create_tournament(
         actor
     ) and not await _has_any_member_permission(runtime, actor):
         raise HTTPException(403, "没有规则试算权限")
@@ -1005,7 +1026,7 @@ _POST_ROUTES = {
 
 
 async def dispatch(member, method: str, path: str, query, body):
-    actor = _actor(member)
+    actor = await _actor(member)
     try:
         if method == "GET" and path in _GET_ROUTES:
             return await _GET_ROUTES[path](actor, query, body)
@@ -1037,20 +1058,15 @@ async def authorize(member) -> bool:
     runtime = get_runtime()
     if portal.sessions.admin(member):
         return True
-    try:
-        platform_id = int(member.platform_id)
-    except (TypeError, ValueError):
-        platform_id = None
-    if platform_id is not None and runtime.permission_service.manager.has_capability(
-        platform_id, TOURNAMENT_ADMIN_CAPABILITY
-    ):
+    actor = await _actor(member)
+    if await runtime.permission_service.can_create_tournament(actor):
         return True
     try:
         async with runtime.session_factory() as session:
             found = (
                 await session.execute(
                     select(TournamentMember.id)
-                    .where(TournamentMember.user_id == str(member.platform_id))
+                    .where(TournamentMember.user_id.in_(actor.identity_ids))
                     .limit(1)
                 )
             ).scalar_one_or_none()

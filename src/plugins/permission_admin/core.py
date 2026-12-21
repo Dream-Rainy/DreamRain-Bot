@@ -411,11 +411,10 @@ class PermissionManager:
                 result["matcher_levels"] = dict(sorted(e.matcher_levels.items()))
             return result
 
-    def list_loaded_plugins_for_group(self, group_id: int) -> list[dict[str, Any]]:
-        """各已加载插件在指定群是否可用（未在 blocked 中即为可用）。
-
-        仅列出注册了 Matcher 的插件，纯工具/基础设施插件不显示。
-        """
+    def list_loaded_plugins_with_blocks(
+        self, blocked_plugins: set[str] | frozenset[str]
+    ) -> list[dict[str, Any]]:
+        """各已加载插件结合指定禁用集合计算可用状态。"""
         from nonebot.matcher import matchers
         from nonebot.plugin import get_loaded_plugins
 
@@ -429,20 +428,32 @@ class PermissionManager:
         loaded_ids = sorted(
             {p.id_ for p in get_loaded_plugins() if p.id_ in with_matchers}
         )
-        gid = int(group_id)
-        with self._lock:
-            by = dict(self._by_plugin)
-        rows: list[dict[str, Any]] = []
-        for pid in loaded_ids:
-            e = by.get(pid)
-            blocked = e.blocked_groups if e else set()
-            rows.append(
-                {
-                    "plugin_id": pid,
-                    "available": gid not in blocked,
-                }
-            )
-        return rows
+        return [
+            {
+                "plugin_id": pid,
+                "available": pid not in blocked_plugins,
+            }
+            for pid in loaded_ids
+        ]
+
+    def list_loaded_plugins_for_group(
+        self,
+        group_id: int | None,
+        *,
+        extra_blocked: set[str] | frozenset[str] = frozenset(),
+    ) -> list[dict[str, Any]]:
+        """各已加载插件在指定群是否可用（未在 blocked 中即为可用）。
+
+        仅列出注册了 Matcher 的插件，纯工具/基础设施插件不显示。
+        """
+        blocked = set(extra_blocked)
+        if group_id is not None:
+            gid = int(group_id)
+            with self._lock:
+                for pid, e in self._by_plugin.items():
+                    if gid in e.blocked_groups:
+                        blocked.add(pid)
+        return self.list_loaded_plugins_with_blocks(blocked)
 
     def is_context_allowed(self, plugin_id: str, user_id: int | str | None, group_id: int | str | None = None,
                            *, check_blacklist: bool = True) -> bool:
@@ -524,6 +535,8 @@ async def matcher_event_allowed(matcher: Matcher | type[Matcher], bot: Bot, even
             legacy = await resolve_event(bot, event)
             keys.append(ProviderKey.official(who, "user"))
             if who.group:
+                # Same app shares one personal openid across C2C and groups.
+                keys.append(ProviderKey.official(OfficialIdentity(who.app, who.member), "user"))
                 keys.append(ProviderKey.official(who, "group"))
             if legacy.qq:
                 keys.append(ProviderKey.onebot("user", legacy.qq))
