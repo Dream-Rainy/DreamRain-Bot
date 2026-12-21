@@ -1,9 +1,9 @@
 "use strict";
 (()=>{
  const $=id=>document.getElementById(id),el=(...a)=>window.clanUI.el(...a);
- let profile,view="status",offset=0,generation=0,aliasMounted=false,settings,revision=0,closed=false,expiryTimer;
+ let profile,view="status",offset=0,generation=0,aliasMounted=false,tournamentMounted=null,settings,revision=0,closed=false,expiryTimer;
  const cached=new Map(),pending=new Map();
- const routes={clanbattle:"/manage/clanbattle/",aliases:"/manage/aliases/"};
+ const routes={clanbattle:"/manage/clanbattle/",aliases:"/manage/aliases/",tournament:"/manage/tournament/"};
  const tabs={status:"会战状态",daily:"今日出刀",members:"五日明细",ranges:"刀伤分档",queues:"登记队列",carryover:"补偿库存",settings:"播报设置",people:"人员管理",records:"出刀纠正"};
  const readable=path=>/^clanbattle\/(status|daily|members|ranges|queues|carryover|people|records)\?/.test(path);
  function notice(text,error=false){$("notice").textContent=text;$("notice").className=error?"error":"";$("notice").hidden=!text;}
@@ -77,12 +77,14 @@
    if(closed||!profile)return;
    const stamp=++generation,allowed=!!routes[module]&&profile.modules.some(m=>m.id===module);
    clearTimeout(expiryTimer);$("welcome").hidden=true;
-   $("clan-panel").hidden=!allowed||module!=="clanbattle";$("aliases-panel").hidden=!allowed||module!=="aliases";
+   $("clan-panel").hidden=!allowed||module!=="clanbattle";$("aliases-panel").hidden=!allowed||module!=="aliases";$("tournament-panel").hidden=!allowed||module!=="tournament";
+   if(tournamentMounted){tournamentMounted.close();tournamentMounted=null;}
    for(const b of $("modules").children)b.setAttribute("aria-current",allowed&&b.dataset.module===module?"page":"false");
    if(!allowed){$("page-title").textContent="管理工作台";notice(module?"当前账号无此模块访问权限":"当前没有可访问的模块",true);return;}
    if(push&&location.pathname!==routes[module])history.pushState(null,"",routes[module]);
-   notice("");$("page-title").textContent=module==="clanbattle"?"公会战指挥台":"别名工作台";
+   notice("");$("page-title").textContent=module==="clanbattle"?"公会战指挥台":module==="aliases"?"别名工作台":"赛事管理";
    if(module==="clanbattle"){if($("group-id").value)await load();}
+   else if(module==="tournament"){tournamentMounted=window.mountTournament($("tournament-panel"),(path,body)=>api("tournament/"+path,body),profile);}
    else if(!aliasMounted){aliasMounted=true;try{await window.mountAliasPortal($("aliases-panel"),{request:(path,body)=>window.editorRelay.request("aliases/"+path,body),socket:window.editorRelay.socket},logout);}catch(e){aliasMounted=false;if(stamp===generation&&!closed)notice(e.message,true);}}
  }
  async function followLocation(){
@@ -90,15 +92,16 @@
    if(location.pathname==="/manage/")return select((profile.modules.find(m=>m.id==="clanbattle")||profile.modules[0])?.id,false);
    const module=Object.keys(routes).find(id=>routes[id]===location.pathname);
    if(module)return select(module,false);
-   generation++;clearTimeout(expiryTimer);$("welcome").hidden=$("clan-panel").hidden=$("aliases-panel").hidden=true;
+   generation++;clearTimeout(expiryTimer);$("welcome").hidden=$("clan-panel").hidden=$("aliases-panel").hidden=$("tournament-panel").hidden=true;
+   if(tournamentMounted){tournamentMounted.close();tournamentMounted=null;}
    $("page-title").textContent="管理工作台";notice("页面不存在",true);
  }
- async function logout(){invalidate();generation++;try{await api("logout",{});}finally{closed=true;window.editorRelay.socket?.close();$("clan-panel").hidden=$("aliases-panel").hidden=true;$("report").replaceChildren();$("modules").replaceChildren();notice("会话已退出，请重新获取链接。");}}
+ async function logout(){invalidate();generation++;if(tournamentMounted){tournamentMounted.close();tournamentMounted=null;}try{await api("logout",{});}finally{closed=true;window.editorRelay.socket?.close();$("clan-panel").hidden=$("aliases-panel").hidden=$("tournament-panel").hidden=true;$("report").replaceChildren();$("modules").replaceChildren();notice("会话已退出，请重新获取链接。");}}
  function chooseView(id,pcrid=''){view=id;offset=0;for(const b of $("clan-tabs").children)b.setAttribute("aria-current",b.dataset.view===id?"page":"false");
    window.clanUI.editorFilters(view,$("editor-filters"),()=>{offset=0;load();});if(pcrid)$("editor-filters").elements.pcrid.value=pcrid;load();}
  for(const [id,title] of Object.entries(tabs)){const button=el("button",title);button.dataset.view=id;button.setAttribute("aria-current",id===view?"page":"false");button.onclick=()=>chooseView(id);$("clan-tabs").append(button);}
  $("group-form").onsubmit=e=>{e.preventDefault();offset=0;load();};$("refresh").onclick=load;$("previous").onclick=()=>{offset=Math.max(0,offset-30);load();};$("next").onclick=()=>{offset+=30;load();};$("logout").onclick=logout;
- window.addEventListener("editorclosed",()=>{closed=true;invalidate();generation++;$("report").replaceChildren();$("clan-panel").hidden=$("aliases-panel").hidden=true;$("modules").replaceChildren();$("logout").hidden=true;});
+ window.addEventListener("editorclosed",()=>{closed=true;invalidate();generation++;if(tournamentMounted){tournamentMounted.close();tournamentMounted=null;}$("report").replaceChildren();$("clan-panel").hidden=$("aliases-panel").hidden=$("tournament-panel").hidden=true;$("modules").replaceChildren();$("logout").hidden=true;});
  window.addEventListener("popstate",()=>followLocation());
  (async()=>{try{profile=await api("me");$("identity").textContent=profile.label;$("logout").hidden=false;$("group-id").value=profile.group_id||"";for(const m of profile.modules){const b=el("button",m.title);b.dataset.module=m.id;b.onclick=()=>select(m.id);$("modules").append(b);}await followLocation();}catch(e){notice(e.message,true);}})();
 })();

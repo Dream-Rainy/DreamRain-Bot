@@ -15,7 +15,7 @@ from .session import Sessions, group_identifier
 from .portal import Portal, PATH, context_allowed
 from .bridge import EditorBridge
 
-__plugin_meta__ = PluginMetadata(name="管理后台", description="通用临时管理工作台", usage="私聊【管理后台 [公会战/别名] [群号或群 UUID]】", config=Config)
+__plugin_meta__ = PluginMetadata(name="管理后台", description="通用临时管理工作台", usage="私聊【管理后台 [公会战/别名/赛事] [群号或群 UUID]】", config=Config)
 driver = get_driver()
 config = get_plugin_config(Config)
 portal = Portal(Sessions(superusers=lambda: driver.config.superusers))
@@ -31,7 +31,7 @@ async def open_management(bot: Bot, event: Event, args: Message = CommandArg()):
     global bridge
     context = PlatformContext.from_event(event, bot)
     arguments = args.extract_plain_text().split()
-    module_id = {"公会战": "clanbattle", "别名": "aliases"}.get(arguments[0]) if arguments else None
+    module_id = {"公会战": "clanbattle", "别名": "aliases", "赛事": "tournament", "tournament": "tournament"}.get(arguments[0]) if arguments else None
     if module_id:
         arguments = arguments[1:]
     valid = len(arguments) <= 1
@@ -43,13 +43,13 @@ async def open_management(bot: Bot, event: Event, args: Message = CommandArg()):
             valid = False
     message = ""
     if not context.is_private:
-        message = "请私聊机器人发送【管理后台 [公会战/别名] [群号或群 UUID]】获取临时链接。"
+        message = "请私聊机器人发送【管理后台 [公会战/别名/赛事] [群号或群 UUID]】获取临时链接。"
     elif not config.management_web_enabled:
         message = "管理后台尚未启用。"
     elif not config.management_web_relay_url or not config.management_web_relay_token:
         message = "请配置 management_web_relay_url 和 management_web_relay_token。"
     elif not valid:
-        message = "格式：【管理后台 [公会战/别名] [群号或群 UUID]】。"
+        message = "格式：【管理后台 [公会战/别名/赛事] [群号或群 UUID]】。"
     else:
         try:
             if bridge is None:
@@ -67,7 +67,7 @@ async def open_management(bot: Bot, event: Event, args: Message = CommandArg()):
                 if not await context_allowed("management", probe):
                     raise ValueError("后台访问已被禁用")
                 required = {module_id} if module_id else set()
-                if group_id:
+                if group_id and module_id != "tournament":
                     required.add("clanbattle")
                 for name in required:
                     module = portal.modules.get(name)

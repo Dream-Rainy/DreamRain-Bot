@@ -9,6 +9,8 @@ import pytest
     ('公会战', '/manage/clanbattle/', None, 'allow'),
     ('公会战 789', '/manage/clanbattle/', 789, 'allow'),
     ('别名', '/manage/aliases/', None, 'allow'),
+    ('赛事', '/manage/tournament/', None, 'allow'),
+    ('tournament 789', '/manage/tournament/', 789, 'allow'),
     ('未知模块', None, None, 'allow'),
     ('别名 789 extra', None, None, 'allow'),
     ('公会战 0789', None, None, 'allow'),
@@ -41,6 +43,7 @@ async def test_group_never_receives_credentials_and_private_link_binds_identity(
     monkeypatch.setattr(management.portal, 'modules', {
         'clanbattle':SimpleNamespace(plugin='priconne', authorize=authorize),
         'aliases':SimpleNamespace(plugin='chiffon_bot', authorize=authorize),
+        'tournament':SimpleNamespace(plugin='tournament', authorize=authorize),
     })
     event = _group_event("/管理后台" + (' '+argument if argument else ''), 952)
     async with app.test_matcher(management.command) as ctx:

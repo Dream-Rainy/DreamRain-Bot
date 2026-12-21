@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import nonebot
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from src.plugins.tournament.providers.contracts import (
+    IncomingScoreCandidate,
+    SyncContext,
+)
+from src.plugins.tournament.providers.registry import (
+    clear_score_providers,
+    register_score_provider,
+)
+from tests.integration.tournament.test_tournament_permissions_and_lifecycle import (
+    build_rule,
+)
+
+
+class MockProvider:
+    provider_id = "mock"
+    display_name = "Mock 拉分"
+    supported_game_codes = frozenset({"mock"})
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def fetch_candidates(
+        self, context: SyncContext
+    ) -> list[IncomingScoreCandidate]:
+        self.calls += 1
+        return [
+            IncomingScoreCandidate(
+                participant_id=context.participants[0].participant_id,
+                game_id="g3",
+                task_id="t1",
+                raw_payload={"difficulty": "2", "score": 100},
+                achieved_at=context.now,
+                external_record_id="mock-record-1",
+            )
+        ]
+
+
+def _rule_payload():
+    rule = build_rule(
+        game_count=8,
+        tasks_per_game=1,
+        min_games=3,
+        max_games=3,
+        quota_mode="updates_only",
+        max_count=3,
+    )
+    payload = rule.model_dump(mode="json")
+    payload["stages"][0]["sync_policies"] = {
+        "g3": {"provider_id": "mock", "auto_sync_enabled": False}
+    }
+    return payload
+
+
+def _patch_aiosqlite_inline() -> list[tuple[str, Any]] | None:
+    from aiosqlite.core import Connection
+
+    if getattr(Connection, "_tournament_inline", False):
+        return None
+    originals = [
+        (name, getattr(Connection, name))
+        for name in ("_connect", "_execute", "start", "_stop_running")
+    ]
+
+    async def _connect(self):
+        if self._connection is None:
+            self._connection = self._connector()
+        return self
+
+    async def _execute(self, function, *args, **kwargs):
+        if not self._running or not self._connection:
+            raise ValueError("Connection closed")
+        return function(*args, **kwargs)
+
+    def _start(self):
+        return None
+
+    def _stop_running(self):
+        self._running = False
+
+    Connection._connect = _connect
+    Connection._execute = _execute
+    Connection.start = _start
+    Connection._stop_running = _stop_running
+    Connection._tournament_inline = True
+    return originals
+
+
+def _restore_aiosqlite_inline(originals: list[tuple[str, Any]] | None) -> None:
+    if originals is None:
+        return
+    from aiosqlite.core import Connection
+
+    for name, value in originals:
+        setattr(Connection, name, value)
+    Connection._tournament_inline = False
+
+
+@pytest_asyncio.fixture
+async def console(app, tmp_path, monkeypatch):
+    aiosqlite_patch = _patch_aiosqlite_inline()
+    nonebot.require("src.plugins.management")
+    nonebot.require("nonebot_plugin_orm")
+    from src.plugins import management
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.tournament.commands.handlers import (
+        TourRuntime,
+        configure_runtime,
+        reset_runtime,
+    )
+    from src.plugins.tournament.service import ActorContext
+    from src.plugins.tournament.storage import TOURNAMENT_TABLES
+    from src.plugins.tournament.web import register
+
+    management.portal.sessions.clear()
+    monkeypatch.setattr(nonebot.get_driver().config, "superusers", {"999"})
+    Model = nonebot.require("nonebot_plugin_orm").Model
+    engine = None
+    provider = MockProvider()
+    try:
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'tournament-web.db'}"
+        )
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                Model.metadata.create_all, tables=TOURNAMENT_TABLES
+            )
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        manager = PermissionManager()
+        monkeypatch.setattr(
+            PermissionManager, "_persist_to_disk", lambda self: None
+        )
+        manager.grant_capability("tournament.admin", 1001)
+        manager.grant_capability("tournament.admin", 9001)
+        runtime = TourRuntime.create(
+            session_factory=sessions,
+            permission_manager_getter=lambda: manager,
+        )
+        configure_runtime(runtime)
+        register()
+        register_score_provider(provider, replace=True)
+
+        seeded = await runtime.tournaments.create_tournament(
+            ActorContext(user_id="1001"),
+            slug="seed-cup",
+            name="种子赛事",
+            rule_spec=_rule_payload(),
+        )
+        await runtime.tournaments.upsert_member(
+            ActorContext(user_id="1001"),
+            seeded.id,
+            target_user_id="3003",
+            role_preset="scorer",
+        )
+
+        api = FastAPI()
+        api.include_router(management.portal.router)
+        async with AsyncClient(
+            transport=ASGITransport(app=api),
+            base_url="http://console.internal",
+        ) as client:
+
+            def login(uid: int, group: int | None = 789):
+                member = management.portal.sessions.issue(
+                    platform_id=str(uid),
+                    adapter="onebot",
+                    label=f"成员{uid}",
+                    bot_id="10000",
+                    group_id=group,
+                )
+                client.headers["Authorization"] = "Bearer " + member.key
+                return member
+
+            yield SimpleNamespace(
+                client=client,
+                login=login,
+                runtime=runtime,
+                manager=manager,
+                seeded=seeded,
+                provider=provider,
+                portal=management.portal,
+            )
+    finally:
+        clear_score_providers()
+        reset_runtime()
+        management.portal.sessions.clear()
+        if engine is not None:
+            await engine.dispose()
+        _restore_aiosqlite_inline(aiosqlite_patch)
+
+
+async def test_web_authorization_requires_capability_or_tournament_membership(
+    console,
+):
+    # Arrange
+    outsider = console.client
+    console.login(2002)
+
+    # Act
+    profile = await outsider.get("/manage/api/me")
+    denied = await outsider.get("/manage/api/tournament/list")
+
+    # Assert
+    assert denied.status_code == 403
+    assert "tournament" not in [item["id"] for item in profile.json()["modules"]]
+
+    # Arrange
+    console.login(9001)
+    capability_profile = await console.client.get("/manage/api/me")
+    capability_list = await console.client.get("/manage/api/tournament/list")
+
+    # Assert
+    assert "tournament" in [
+        item["id"] for item in capability_profile.json()["modules"]
+    ]
+    assert capability_list.status_code == 200
+    assert capability_list.json()["can_create"] is True
+
+    # Arrange
+    console.login(3003)
+    member_list = await console.client.get("/manage/api/tournament/list")
+
+    # Assert
+    assert member_list.status_code == 200
+    item = next(
+        row
+        for row in member_list.json()["items"]
+        if row["id"] == console.seeded.id
+    )
+    assert item["permissions"] == ["submit_score"]
+
+
+async def test_tournament_web_rpc_workflow(console):
+    # Arrange
+    console.login(1001)
+    client = console.client
+    rule = _rule_payload()
+    created_response = await client.post(
+        "/manage/api/tournament/create",
+        json={
+            "slug": "web-cup",
+            "name": "Web 杯",
+            "description": "接口验收",
+            "visibility_mode": "public",
+            "allowed_group_ids": ["789"],
+            "timezone": "Asia/Shanghai",
+            "rule_spec": rule,
+        },
+    )
+
+    # Assert
+    assert created_response.status_code == 200, created_response.text
+    created = created_response.json()
+    tournament_id = created["id"]
+    assert created["status"] == "draft"
+    assert created["permissions"] == [
+        "manage_event",
+        "manage_participants",
+        "override_score",
+        "submit_score",
+        "sync_score",
+    ]
+    assert [provider["provider_id"] for provider in created["providers"]] == [
+        "mock"
+    ]
+
+    # Arrange
+    detail_response = await client.get(
+        f"/manage/api/tournament/detail?id={tournament_id}"
+    )
+    detail = detail_response.json()
+    rule["stages"][0]["track_pools"]["default"]["g1"][0]["title"] = "新课题"
+    updated_response = await client.post(
+        "/manage/api/tournament/update-rule",
+        json={
+            "id": tournament_id,
+            "expected_version": detail["rule_version"],
+            "rule_spec": rule,
+        },
+    )
+    updated = updated_response.json()
+    stale_response = await client.post(
+        "/manage/api/tournament/update-rule",
+        json={
+            "id": tournament_id,
+            "expected_version": detail["rule_version"],
+            "rule_spec": rule,
+        },
+    )
+    active_response = await client.post(
+        "/manage/api/tournament/update-meta",
+        json={
+            "id": tournament_id,
+            "expected_version": updated["rule_version"],
+            "status": "active",
+        },
+    )
+    sandbox_response = await client.post(
+        "/manage/api/tournament/test-rule",
+        json={
+            "id": tournament_id,
+            "rule_spec": active_response.json()["rule_spec"],
+            "stage_id": "qual",
+            "track_id": "default",
+            "game_id": "g1",
+            "task_id": "t1",
+            "raw_payload": {"difficulty": "1", "score": 100},
+        },
+    )
+
+    # Assert
+    assert detail_response.status_code == 200
+    assert detail["role_presets"]["owner"] == [
+        "manage_event",
+        "manage_participants",
+        "override_score",
+        "submit_score",
+        "sync_score",
+    ]
+    assert updated_response.status_code == 200
+    assert (
+        updated["rule_spec"]["stages"][0]["track_pools"]["default"]["g1"][0][
+            "title"
+        ]
+        == "新课题"
+    )
+    assert stale_response.status_code == 409
+    assert active_response.status_code == 200
+    assert sandbox_response.status_code == 200, sandbox_response.text
+    sandbox = sandbox_response.json()
+    assert sandbox["components"] == {"diff_pt": 1.0, "score_pt": 1.0}
+    assert sandbox["total_points"] == 2.0
+
+    # Arrange
+    member_response = await client.post(
+        "/manage/api/tournament/member-upsert",
+        json={
+            "id": tournament_id,
+            "user_id": "3003",
+            "role_preset": "scorer",
+        },
+    )
+    console.login(3003)
+    scorer_denied = await client.post(
+        "/manage/api/tournament/participant-upsert",
+        json={"id": tournament_id, "display_name": "越权选手"},
+    )
+
+    # Assert
+    assert member_response.status_code == 200
+    assert member_response.json()["permissions"] == ["submit_score"]
+    assert scorer_denied.status_code == 403
+
+    # Arrange
+    console.login(1001)
+    participant_response = await client.post(
+        "/manage/api/tournament/participant-upsert",
+        json={
+            "id": tournament_id,
+            "display_name": "线下选手",
+            "external_code": "OFFLINE-1",
+        },
+    )
+    participant = participant_response.json()
+    bound_response = await client.post(
+        "/manage/api/tournament/participant-bind",
+        json={
+            "id": tournament_id,
+            "participant_id": participant["id"],
+            "user_id": "8888",
+        },
+    )
+    selection_response = await client.post(
+        "/manage/api/tournament/stage-entry-update",
+        json={
+            "id": tournament_id,
+            "stage_id": "qual",
+            "participant_id": participant["id"],
+            "selected_games": ["g1", "g2", "g3"],
+            "track_id": "default",
+            "lock": False,
+        },
+    )
+
+    # Assert
+    assert participant_response.status_code == 200, participant_response.text
+    assert bound_response.json()["user_id"] == "8888"
+    assert selection_response.json()["selected_games"] == ["g1", "g2", "g3"]
+
+    # Arrange
+    console.login(3003)
+    score = {
+        "id": tournament_id,
+        "stage_id": "qual",
+        "participant_id": participant["id"],
+        "game_id": "g1",
+        "task_id": "t1",
+        "raw_payload": {"difficulty": "1", "score": 100},
+    }
+    preview_response = await client.post(
+        "/manage/api/tournament/score-preview", json=score
+    )
+    submit_response = await client.post(
+        "/manage/api/tournament/score-submit", json=score
+    )
+
+    # Assert
+    assert preview_response.status_code == 200, preview_response.text
+    assert preview_response.json()["total_points"] == 2.0
+    assert preview_response.json()["would_consume_quota"] is False
+    assert submit_response.status_code == 200, submit_response.text
+    assert submit_response.json()["action"] == "create"
+
+    # Arrange
+    console.login(1001)
+    override_response = await client.post(
+        "/manage/api/tournament/score-override",
+        json={
+            **score,
+            "game_id": "g2",
+            "raw_payload": {"difficulty": "2", "score": 100},
+            "reason": "仲裁改分",
+            "lock_record": True,
+        },
+    )
+    override = override_response.json()
+    void_response = await client.post(
+        "/manage/api/tournament/score-void",
+        json={
+            "id": tournament_id,
+            "score_record_id": override["record_id"],
+            "reason": "误录作废",
+        },
+    )
+    scores_response = await client.get(
+        f"/manage/api/tournament/scores?id={tournament_id}&stage=qual"
+    )
+    logs_response = await client.get(
+        f"/manage/api/tournament/score-logs?id={tournament_id}&stage=qual"
+    )
+    leaderboard_response = await client.get(
+        f"/manage/api/tournament/leaderboard?id={tournament_id}&leaderboard=individual"
+    )
+
+    # Assert
+    assert override_response.status_code == 200, override_response.text
+    assert override["action"] == "override" and override["record_id"] > 0
+    assert void_response.status_code == 200
+    scores = scores_response.json()["items"]
+    assert {item["status"] for item in scores} == {"active", "voided"}
+    assert next(item for item in scores if item["status"] == "voided")[
+        "locked_by_override"
+    ] is True
+    assert {item["action"] for item in logs_response.json()["items"]} >= {
+        "create",
+        "override",
+        "void",
+    }
+    board = leaderboard_response.json()
+    assert board["leaderboard"]["leaderboard_id"] == "individual"
+    assert board["rows"] == [
+        {
+            "participant_id": str(participant["id"]),
+            "display_name": "线下选手",
+            "rank": 1,
+            "total_points": 2.0,
+            "raw_sum": {"score": 100.0},
+            "tie_sum": {"score": 100.0},
+            "task_count": 1,
+            "last_achieved_at": board["rows"][0]["last_achieved_at"],
+            "team_id": None,
+            "member_ids": [],
+            "above_cutoff": False,
+        }
+    ]
+
+    # Arrange
+    sync_body = {"id": tournament_id, "stage_id": "qual", "game_ids": ["g3"]}
+    sync_preview_response = await client.post(
+        "/manage/api/tournament/sync-preview", json=sync_body
+    )
+    sync_apply_response = await client.post(
+        "/manage/api/tournament/sync-apply", json=sync_body
+    )
+
+    # Assert
+    preview = sync_preview_response.json()
+    applied = sync_apply_response.json()
+    assert preview["dry_run"] is True
+    assert preview["games"][0]["decisions"][0]["outcome"] == "would_apply"
+    assert applied["dry_run"] is False
+    assert applied["games"][0]["decisions"][0]["outcome"] == "applied"
+    assert console.provider.calls == 2

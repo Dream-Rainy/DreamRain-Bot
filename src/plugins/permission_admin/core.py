@@ -19,7 +19,7 @@ from src.plugins.platform_adapter.context import get_group_id, get_user_id
 from src.request_timing import timed_stage
 
 _RUN_PATCH_FLAG = "_dreamrain_perm_run_patched"
-_STORE_VERSION = 3
+_STORE_VERSION = 4
 _STORE_NAME = "permissions.json"
 _ORIGINAL_MATCHER_RUN: Callable[..., Awaitable[Any]] | None = None
 
@@ -66,6 +66,13 @@ def _group_id_from_event(event: Event) -> int | str | None:
     return get_group_id(event)
 
 
+def _normalize_capability(capability: str) -> str:
+    normalized = capability.strip().lower()
+    if not normalized:
+        raise ValueError("capability 不能为空")
+    return normalized
+
+
 def is_group_event_allowed(event: Event, whitelist: Iterable[int], *, allow_private: bool = True) -> bool:
     group_whitelist = whitelist if isinstance(whitelist, set) else normalize_group_whitelist(list(whitelist))
     return _is_group_allowed(event, group_whitelist, allow_private=allow_private)
@@ -92,13 +99,14 @@ class _PluginEntry:
 class PermissionManager:
     """按 plugin id 记录「在哪些群禁用」。未出现在表中的插件 = 全群可用。"""
 
-    __slots__ = ("_lock", "_by_plugin", "_global_blacklist", "_global_whitelist")
+    __slots__ = ("_lock", "_by_plugin", "_global_blacklist", "_global_whitelist", "_capabilities")
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._by_plugin: dict[str, _PluginEntry] = {}
         self._global_blacklist: set[int] = set()
         self._global_whitelist: set[int] = set()
+        self._capabilities: dict[str, set[int]] = {}
 
     def _snapshot_for_json(self) -> dict[str, Any]:
         plugins: dict[str, Any] = {}
@@ -117,6 +125,11 @@ class PermissionManager:
         result["global"] = {
             "blacklist": sorted(self._global_blacklist),
             "whitelist": sorted(self._global_whitelist),
+        }
+        result["capabilities"] = {
+            cap: sorted(uids)
+            for cap, uids in sorted(self._capabilities.items())
+            if uids
         }
         return result
 
@@ -146,11 +159,13 @@ class PermissionManager:
 
         plugins = data.get("plugins")
         global_section = data.get("global")
+        capabilities = data.get("capabilities")
 
         with self._lock:
             self._by_plugin.clear()
             self._global_blacklist.clear()
             self._global_whitelist.clear()
+            self._capabilities.clear()
 
             if isinstance(global_section, dict):
                 bl = global_section.get("blacklist", [])
@@ -159,6 +174,24 @@ class PermissionManager:
                 wl = global_section.get("whitelist", [])
                 if isinstance(wl, list):
                     self._global_whitelist = {int(x) for x in wl}
+
+            if isinstance(capabilities, dict):
+                for raw_cap, raw_uids in capabilities.items():
+                    if not isinstance(raw_cap, str) or not isinstance(raw_uids, list):
+                        continue
+                    cap = raw_cap.strip().lower()
+                    if not cap:
+                        continue
+                    uids: set[int] = set()
+                    for raw_uid in raw_uids:
+                        try:
+                            uids.add(int(raw_uid))
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                f"permission_admin 跳过损坏的能力用户记录: {cap!r} {raw_uid!r}"
+                            )
+                    if uids:
+                        self._capabilities.setdefault(cap, set()).update(uids)
 
             if isinstance(plugins, dict):
                 for pid, row in plugins.items():
@@ -301,6 +334,64 @@ class PermissionManager:
     def get_whitelist(self) -> list[int]:
         with self._lock:
             return sorted(self._global_whitelist)
+
+    # ── 全局能力 ──────────────────────────────────────────────
+
+    def grant_capability(self, capability: str, user_id: int) -> None:
+        cap = _normalize_capability(capability)
+        uid = int(user_id)
+        with self._lock:
+            self._capabilities.setdefault(cap, set()).add(uid)
+        self._persist_to_disk()
+
+    def revoke_capability(self, capability: str, user_id: int) -> None:
+        cap = _normalize_capability(capability)
+        uid = int(user_id)
+        with self._lock:
+            uids = self._capabilities.get(cap)
+            if uids is None:
+                return
+            uids.discard(uid)
+            if not uids:
+                self._capabilities.pop(cap, None)
+        self._persist_to_disk()
+
+    def list_capabilities(self, capability: str | None = None) -> dict[str, list[int]]:
+        cap = _normalize_capability(capability) if capability is not None else None
+        with self._lock:
+            if cap is not None:
+                uids = self._capabilities.get(cap)
+                return {cap: sorted(uids)} if uids else {}
+            return {
+                name: sorted(uids)
+                for name, uids in sorted(self._capabilities.items())
+                if uids
+            }
+
+    def list_user_capabilities(self, user_id: int) -> list[str]:
+        uid = int(user_id)
+        with self._lock:
+            return sorted(
+                cap for cap, uids in self._capabilities.items() if uid in uids
+            )
+
+    def has_capability(
+        self,
+        user_id: int | None,
+        capability: str,
+        *,
+        is_superuser: bool = False,
+    ) -> bool:
+        cap = _normalize_capability(capability)
+        uid = int(user_id) if user_id is not None else None
+        with self._lock:
+            if uid is not None and uid in self._global_blacklist:
+                return False
+            if is_superuser:
+                return True
+            if uid is None:
+                return False
+            return uid in self._capabilities.get(cap, set())
 
     def get_snapshot(self, plugin_id: str) -> dict[str, Any] | None:
         with self._lock:

@@ -15,6 +15,7 @@ def create_app(*, token, public_url):
 
     @app.get("/manage/clanbattle/")
     @app.get("/manage/aliases/")
+    @app.get("/manage/tournament/")
     async def module_page():
         return FileResponse(directory / "index.html", media_type="text/html")
 

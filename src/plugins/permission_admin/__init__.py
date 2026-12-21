@@ -42,7 +42,8 @@ __plugin_meta__ = PluginMetadata(
         "perm matchers <plugin_id> — 列出插件所有 matcher 的 handler 名\n"
         "perm level list|set|reset — 管理 matcher 级最低特权等级\n"
         "perm blacklist add|del|list — 管理全局黑名单\n"
-        "perm whitelist add|del|list — 管理全局白名单"
+        "perm whitelist add|del|list — 管理全局白名单\n"
+        "perm cap grant|revoke <capability> <uid> | list [capability] — 管理全局能力授权"
     ),
 )
 
@@ -60,7 +61,8 @@ def _help(official=False) -> str:
             "perm matchers <plugin_id>\n"
             "perm level list|set|reset\n"
             "perm blacklist add|del <用户UUID或QQ号> | list\n"
-            "perm whitelist add|del <用户UUID或QQ号> | list"
+            "perm whitelist add|del <用户UUID或QQ号> | list\n"
+            "perm cap grant|revoke <capability> <uid> | list [capability]"
         )
     return (
         "[perm] SUPERUSER\n"
@@ -73,7 +75,8 @@ def _help(official=False) -> str:
         "perm matchers <plugin_id>\n"
         "perm level list|set <pid> <handler> <level>|reset <pid> <handler>\n"
         "perm blacklist add|del <uid> | list\n"
-        "perm whitelist add|del <uid> | list"
+        "perm whitelist add|del <uid> | list\n"
+        "perm cap grant|revoke <capability> <uid> | list [capability]"
     )
 
 
@@ -113,7 +116,7 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
 
     if sub in ("help", "h", "帮助"):
         await _cmd.finish(_help(official))
-    if official and sub not in {"matchers", "level", "user", "blacklist", "whitelist"}:
+    if official and sub not in {"matchers", "level", "user", "blacklist", "whitelist", "cap"}:
         await _cmd.finish("官方好友私聊支持用户权限。群权限请在 OneBot 的目标群或已配置的控制台群操作。")
 
     if sub == "reload":
@@ -392,6 +395,46 @@ async def _(event: Event, args: Message = CommandArg()) -> None:
                     update = mgr.add_to_whitelist if enabled else mgr.remove_from_whitelist
                 update(int(legacy))
             await _cmd.finish(f"已添加 {target} 到{label}" if enabled else f"已从{label}移除 {target}")
+        await _cmd.finish(usage)
+
+    # ── cap ───────────────────────────────────────────────────
+
+    if sub == "cap":
+        usage = "用法：perm cap grant|revoke <capability> <uid> | list [capability]"
+        if len(parts) < 2:
+            await _cmd.finish(usage)
+        action = parts[1].lower()
+        if action == "list":
+            if len(parts) > 3:
+                await _cmd.finish(usage)
+            cap_arg = parts[2] if len(parts) == 3 else None
+            try:
+                caps = mgr.list_capabilities(cap_arg)
+            except ValueError as exc:
+                await _cmd.finish(str(exc))
+            if not caps:
+                if cap_arg is not None:
+                    await _cmd.finish(f"能力 {cap_arg.strip().lower()} 暂无授权用户")
+                await _cmd.finish("全局能力列表为空")
+            lines = [f"{name}：{','.join(str(uid) for uid in uids)}" for name, uids in caps.items()]
+            await _cmd.finish("\n".join(lines))
+        if action in ("grant", "revoke"):
+            if len(parts) < 4:
+                await _cmd.finish(usage)
+            cap_name = parts[2]
+            try:
+                uid = int(parts[3])
+            except ValueError:
+                await _cmd.finish("用户 ID 无效")
+            try:
+                if action == "grant":
+                    mgr.grant_capability(cap_name, uid)
+                    await _cmd.finish(f"已授予 {uid} 全局能力 {cap_name.strip().lower()}")
+                else:
+                    mgr.revoke_capability(cap_name, uid)
+                    await _cmd.finish(f"已撤销 {uid} 的全局能力 {cap_name.strip().lower()}")
+            except ValueError as exc:
+                await _cmd.finish(str(exc))
         await _cmd.finish(usage)
 
     await _cmd.finish(_help(official))

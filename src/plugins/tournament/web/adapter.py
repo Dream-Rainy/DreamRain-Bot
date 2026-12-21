@@ -1,0 +1,1073 @@
+"""Tournament management RPC mounted through the shared management portal."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, is_dataclass
+from datetime import datetime
+from enum import Enum
+from typing import Any
+
+from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from src.plugins.management import portal
+from src.plugins.management.portal import Module
+from src.plugins.tournament.commands.handlers import get_runtime
+from src.plugins.tournament.domain import (
+    InvalidStateError,
+    ParticipantError,
+    PermissionDeniedError,
+    QuotaExceededError,
+    RecordLockedError,
+    RuleSpec,
+    RuleValidationError,
+    RuleVersionConflictError,
+    ScoreValidationError,
+    TournamentError,
+    compute_task_score,
+)
+from src.plugins.tournament.providers.registry import list_score_providers
+from src.plugins.tournament.service import (
+    ActorContext,
+    ROLE_PRESETS,
+    TOURNAMENT_ADMIN_CAPABILITY,
+    TournamentPerm,
+)
+from src.plugins.tournament.storage.models import (
+    TournamentEvent,
+    TournamentMember,
+    TournamentScoreRecord,
+)
+from src.plugins.tournament.storage.repository import TournamentRepository
+
+_UNSET = object()
+
+
+def _wire(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if is_dataclass(value):
+        return _wire(asdict(value))
+    if isinstance(value, dict):
+        return {str(key): _wire(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_wire(item) for item in value]
+    return value
+
+
+def _actor(member) -> ActorContext:
+    adapter = str(getattr(member, "adapter", "") or "")
+    return ActorContext(
+        user_id=str(member.platform_id),
+        platform="qq" if adapter in {"onebot", "qq"} else adapter,
+        is_superuser=portal.sessions.admin(member),
+        group_id=str(member.group_id) if member.group_id is not None else None,
+    )
+
+
+def _providers() -> list[dict[str, Any]]:
+    return [
+        {
+            "provider_id": provider.provider_id,
+            "display_name": provider.display_name,
+            "supported_game_codes": sorted(provider.supported_game_codes),
+        }
+        for provider in list_score_providers()
+    ]
+
+
+def _role_presets() -> dict[str, list[str]]:
+    return {
+        name: sorted(permission.value for permission in permissions)
+        for name, permissions in ROLE_PRESETS.items()
+    }
+
+
+def _event_payload(
+    event: TournamentEvent, permissions: frozenset[TournamentPerm]
+) -> dict[str, Any]:
+    return {
+        "id": event.id,
+        "slug": event.slug,
+        "name": event.name,
+        "description": event.description,
+        "status": event.status,
+        "visibility_mode": event.visibility_mode,
+        "allowed_group_ids": list(event.allowed_group_ids or []),
+        "timezone": event.timezone,
+        "rule_version": event.rule_version,
+        "created_by": event.created_by,
+        "created_at": _wire(event.created_at),
+        "updated_at": _wire(event.updated_at),
+        "permissions": sorted(permission.value for permission in permissions),
+    }
+
+
+def _member_payload(member: TournamentMember) -> dict[str, Any]:
+    return {
+        "id": member.id,
+        "tournament_id": member.tournament_id,
+        "user_id": member.user_id,
+        "role_preset": member.role_preset,
+        "permissions": list(member.permissions or []),
+        "granted_by": member.granted_by,
+        "created_at": _wire(member.created_at),
+        "updated_at": _wire(member.updated_at),
+    }
+
+
+def _participant_payload(participant) -> dict[str, Any]:
+    return {
+        "id": participant.id,
+        "display_name": participant.display_name,
+        "platform": participant.platform,
+        "user_id": participant.user_id,
+        "external_code": participant.external_code,
+        "team_id": participant.team_id,
+        "default_track_id": participant.default_track_id,
+        "status": participant.status,
+    }
+
+
+def _team_payload(team) -> dict[str, Any]:
+    return {
+        "id": team.id,
+        "code": team.code,
+        "name": team.name,
+        "captain_user_id": team.captain_user_id,
+    }
+
+
+def _record_payload(record: TournamentScoreRecord) -> dict[str, Any]:
+    return {
+        "id": record.id,
+        "stage_id": record.stage_id,
+        "participant_id": record.participant_id,
+        "game_id": record.game_id,
+        "task_id": record.task_id,
+        "raw_payload": dict(record.raw_payload or {}),
+        "computed_components": dict(record.computed_components or {}),
+        "total_points": record.total_points,
+        "tie_metrics": dict(record.tie_metrics or {}),
+        "revision": record.revision,
+        "source": record.source,
+        "status": record.status,
+        "locked_by_override": record.locked_by_override,
+        "achieved_at": _wire(record.achieved_at),
+        "updated_by": record.updated_by,
+        "updated_at": _wire(record.updated_at),
+    }
+
+
+async def _member_permissions(
+    runtime, actor: ActorContext, tournament_id: int
+) -> frozenset[TournamentPerm]:
+    async with runtime.session_factory() as session:
+        return await runtime.permission_service.get_member_permissions(
+            session, actor, tournament_id
+        )
+
+
+async def _require_any(
+    runtime,
+    actor: ActorContext,
+    tournament_id: int,
+    allowed: set[TournamentPerm],
+) -> frozenset[TournamentPerm]:
+    permissions = await _member_permissions(runtime, actor, tournament_id)
+    if not permissions.intersection(allowed):
+        raise HTTPException(403, "没有该赛事的操作权限")
+    return permissions
+
+
+async def _require(
+    runtime,
+    actor: ActorContext,
+    tournament_id: int,
+    permission: TournamentPerm,
+) -> frozenset[TournamentPerm]:
+    permissions = await _member_permissions(runtime, actor, tournament_id)
+    if permission not in permissions:
+        raise HTTPException(403, "没有该赛事的操作权限")
+    return permissions
+
+
+async def _detail_payload(runtime, actor: ActorContext, event: TournamentEvent):
+    permissions = await _member_permissions(runtime, actor, event.id)
+    if not permissions:
+        raise HTTPException(403, "没有该赛事的访问权限")
+    return {
+        **_event_payload(event, permissions),
+        "rule_spec": dict(event.rule_spec or {}),
+        "role_presets": _role_presets(),
+        "providers": _providers(),
+    }
+
+
+def _query(query, allowed: set[str]) -> None:
+    extra = set(query) - allowed
+    if extra:
+        raise HTTPException(422, "查询参数不正确")
+
+
+def _query_int(query, key: str, *, required: bool = False) -> int | None:
+    raw = query.get(key)
+    if raw is None or raw == "":
+        if required:
+            raise HTTPException(422, f"缺少参数: {key}")
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, f"参数格式不正确: {key}") from exc
+    if value < 0:
+        raise HTTPException(422, f"参数格式不正确: {key}")
+    return value
+
+
+def _paging(query) -> tuple[int, int]:
+    offset = _query_int(query, "offset") or 0
+    limit = _query_int(query, "limit") or 50
+    if offset > 10000 or not 1 <= limit <= 50:
+        raise HTTPException(422, "分页范围不正确")
+    return offset, limit
+
+
+def _body(body: Any, required: set[str], optional: set[str] = frozenset()) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(422, "提交格式不正确")
+    extra = set(body) - required - optional
+    missing = required - set(body)
+    if extra or missing:
+        raise HTTPException(422, "提交格式不正确")
+    return body
+
+
+def _text(body: dict, key: str, *, limit: int = 512) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise HTTPException(422, f"字段格式不正确: {key}")
+    return value
+
+
+def _optional_text(body: dict, key: str, *, limit: int = 512) -> str | None:
+    if key not in body or body[key] is None:
+        return None
+    value = body[key]
+    if not isinstance(value, str) or len(value) > limit:
+        raise HTTPException(422, f"字段格式不正确: {key}")
+    return value
+
+
+def _int(body: dict, key: str, *, required: bool = True) -> int | None:
+    if key not in body or body[key] is None:
+        if required:
+            raise HTTPException(422, f"缺少字段: {key}")
+        return None
+    value = body[key]
+    if type(value) is not int or value < 0:
+        raise HTTPException(422, f"字段格式不正确: {key}")
+    return value
+
+
+async def _load_event(runtime, tournament_id: int) -> TournamentEvent:
+    async with runtime.session_factory() as session:
+        event = await TournamentRepository(session).get_event(tournament_id)
+    if event is None:
+        raise HTTPException(400, "赛事不存在")
+    return event
+
+
+async def _has_any_member_permission(runtime, actor: ActorContext) -> bool:
+    async with runtime.session_factory() as session:
+        repo = TournamentRepository(session)
+        for event in await repo.list_events():
+            permissions = await runtime.permission_service.get_member_permissions(
+                session, actor, event.id
+            )
+            if permissions:
+                return True
+    return False
+
+
+async def _list(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    runtime = get_runtime()
+    can_create = runtime.permission_service.can_create_tournament(actor)
+    items: list[dict[str, Any]] = []
+    async with runtime.session_factory() as session:
+        repo = TournamentRepository(session)
+        for event in await repo.list_events():
+            permissions = await runtime.permission_service.get_member_permissions(
+                session, actor, event.id
+            )
+            if (
+                not actor.is_superuser
+                and not permissions
+                and event.created_by != actor.user_id
+            ):
+                continue
+            items.append(_event_payload(event, permissions))
+    return {"can_create": can_create, "providers": _providers(), "items": items}
+
+
+async def _detail(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, {"id"})
+    runtime = get_runtime()
+    event = await runtime.tournaments.get_tournament(
+        actor, tournament_id=_query_int(query, "id", required=True)
+    )
+    return await _detail_payload(runtime, actor, event)
+
+
+async def _create(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"slug", "name", "rule_spec"},
+        {"description", "visibility_mode", "allowed_group_ids", "timezone"},
+    )
+    runtime = get_runtime()
+    allowed_group_ids = body.get("allowed_group_ids")
+    if allowed_group_ids is not None and not isinstance(allowed_group_ids, list):
+        raise HTTPException(422, "字段格式不正确: allowed_group_ids")
+    if not isinstance(body["rule_spec"], dict):
+        raise HTTPException(422, "字段格式不正确: rule_spec")
+    event = await runtime.tournaments.create_tournament(
+        actor,
+        slug=_text(body, "slug", limit=64),
+        name=_text(body, "name", limit=128),
+        description=_optional_text(body, "description", limit=4000) or "",
+        visibility_mode=body.get("visibility_mode", "public"),
+        allowed_group_ids=[str(item) for item in allowed_group_ids]
+        if allowed_group_ids is not None
+        else None,
+        timezone=_optional_text(body, "timezone", limit=64) or "Asia/Shanghai",
+        rule_spec=body["rule_spec"],
+    )
+    return await _detail_payload(runtime, actor, event)
+
+
+async def _update_meta(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"id", "expected_version"},
+        {
+            "name",
+            "description",
+            "status",
+            "visibility_mode",
+            "allowed_group_ids",
+            "timezone",
+        },
+    )
+    allowed_group_ids = body.get("allowed_group_ids", _UNSET)
+    if allowed_group_ids is not _UNSET and not isinstance(allowed_group_ids, list):
+        raise HTTPException(422, "字段格式不正确: allowed_group_ids")
+    runtime = get_runtime()
+    event = await runtime.tournaments.update_meta(
+        actor,
+        _int(body, "id"),
+        expected_version=_int(body, "expected_version"),
+        name=_optional_text(body, "name", limit=128),
+        description=_optional_text(body, "description", limit=4000),
+        status=_optional_text(body, "status", limit=24),
+        visibility_mode=_optional_text(body, "visibility_mode", limit=16),
+        allowed_group_ids=[str(item) for item in allowed_group_ids]
+        if allowed_group_ids is not _UNSET
+        else None,
+        timezone=_optional_text(body, "timezone", limit=64),
+    )
+    return await _detail_payload(runtime, actor, event)
+
+
+async def _update_rule(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "expected_version", "rule_spec"})
+    if not isinstance(body["rule_spec"], dict):
+        raise HTTPException(422, "字段格式不正确: rule_spec")
+    runtime = get_runtime()
+    event = await runtime.tournaments.update_rule(
+        actor,
+        _int(body, "id"),
+        expected_version=_int(body, "expected_version"),
+        rule_spec=body["rule_spec"],
+    )
+    return await _detail_payload(runtime, actor, event)
+
+
+async def _test_rule(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"rule_spec", "stage_id", "track_id", "game_id", "task_id", "raw_payload"},
+        {"id"},
+    )
+    runtime = get_runtime()
+    tournament_id = _int(body, "id", required=False)
+    if tournament_id is not None:
+        await _load_event(runtime, tournament_id)
+        await _require(runtime, actor, tournament_id, TournamentPerm.MANAGE_EVENT)
+    elif not runtime.permission_service.can_create_tournament(
+        actor
+    ) and not await _has_any_member_permission(runtime, actor):
+        raise HTTPException(403, "没有规则试算权限")
+    if not isinstance(body["rule_spec"], dict):
+        raise HTTPException(422, "字段格式不正确: rule_spec")
+    if not isinstance(body["raw_payload"], dict):
+        raise HTTPException(422, "字段格式不正确: raw_payload")
+    try:
+        rule = RuleSpec.model_validate(body["rule_spec"])
+        stage = rule.get_stage(_text(body, "stage_id", limit=64))
+        track = rule.get_track(_text(body, "track_id", limit=64))
+        game = rule.get_game(_text(body, "game_id", limit=64))
+        if stage.track_pools.get(track.track_id, {}).get(game.game_id) is None:
+            raise KeyError(f"赛道 {track.track_id} 在本阶段没有游戏 {game.game_id}")
+        task = rule.get_task(
+            stage.stage_id,
+            track.track_id,
+            game.game_id,
+            _text(body, "task_id", limit=64),
+        )
+    except ValidationError as exc:
+        raise HTTPException(422, f"规则校验失败: {exc}") from exc
+    except KeyError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    computed = compute_task_score(body["raw_payload"], game, task)
+    return {
+        "valid": True,
+        "components": computed.components,
+        "total_points": computed.total_points,
+        "tie_metrics": computed.tie_metrics,
+    }
+
+
+async def _recalculate(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "stage_id"})
+    runtime = get_runtime()
+    result = await runtime.tournaments.recalculate_stage(
+        actor, _int(body, "id"), _text(body, "stage_id", limit=64)
+    )
+    return _wire(result)
+
+
+async def _members(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, {"id"})
+    runtime = get_runtime()
+    tournament_id = _query_int(query, "id", required=True)
+    await _require(runtime, actor, tournament_id, TournamentPerm.MANAGE_EVENT)
+    async with runtime.session_factory() as session:
+        members = await TournamentRepository(session).list_members(tournament_id)
+    return {
+        "items": [_member_payload(member) for member in members],
+        "role_presets": _role_presets(),
+    }
+
+
+async def _member_upsert(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "user_id", "role_preset"}, {"permissions", "note"})
+    permissions = body.get("permissions")
+    if permissions is not None and (
+        not isinstance(permissions, list)
+        or any(not isinstance(item, str) for item in permissions)
+    ):
+        raise HTTPException(422, "字段格式不正确: permissions")
+    runtime = get_runtime()
+    member = await runtime.tournaments.upsert_member(
+        actor,
+        _int(body, "id"),
+        target_user_id=_text(body, "user_id", limit=64),
+        role_preset=_text(body, "role_preset", limit=24),
+        permissions=permissions,
+    )
+    return _member_payload(member)
+
+
+async def _member_remove(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "user_id"})
+    runtime = get_runtime()
+    await runtime.tournaments.remove_member(
+        actor,
+        _int(body, "id"),
+        target_user_id=_text(body, "user_id", limit=64),
+    )
+    return {"ok": True}
+
+
+async def _participants(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, {"id", "stage", "offset", "limit"})
+    runtime = get_runtime()
+    tournament_id = _query_int(query, "id", required=True)
+    permissions = await _require_any(
+        runtime,
+        actor,
+        tournament_id,
+        {
+            TournamentPerm.MANAGE_PARTICIPANTS,
+            TournamentPerm.SUBMIT_SCORE,
+            TournamentPerm.MANAGE_EVENT,
+        },
+    )
+    stage_id = query.get("stage")
+    if not stage_id:
+        raise HTTPException(422, "缺少参数: stage")
+    offset, limit = _paging(query)
+    event = await _load_event(runtime, tournament_id)
+    try:
+        stage = RuleSpec.model_validate(event.rule_spec).get_stage(stage_id)
+    except (ValidationError, KeyError) as exc:
+        raise HTTPException(422, f"阶段不存在: {stage_id}") from exc
+
+    async with runtime.session_factory() as session:
+        repo = TournamentRepository(session)
+        participants = await repo.list_participants(tournament_id)
+        entries = {
+            entry.participant_id: entry
+            for entry in await repo.list_stage_entries(
+                tournament_id, stage_id=stage_id
+            )
+        }
+        teams = await repo.list_teams(tournament_id)
+        rows = []
+        for participant in participants:
+            entry = entries.get(participant.id)
+            used_updates = await repo.count_quota_logs(
+                tournament_id, stage_id, participant.id
+            )
+            policy = stage.submission_policy
+            remaining_updates = (
+                None
+                if policy.quota_mode == "unlimited" or policy.max_count is None
+                else max(0, policy.max_count - used_updates)
+            )
+            rows.append(
+                {
+                    **_participant_payload(participant),
+                    "stage_entry": (
+                        {
+                            "track_id": entry.track_id,
+                            "selected_games": list(entry.selected_games or []),
+                            "selection_locked": entry.selection_locked,
+                        }
+                        if entry is not None
+                        else None
+                    ),
+                    "used_updates": used_updates,
+                    "remaining_updates": remaining_updates,
+                }
+            )
+    total = len(rows)
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": total > offset + limit,
+        "items": rows[offset : offset + limit],
+        "teams": [_team_payload(team) for team in teams],
+        "permissions": sorted(permission.value for permission in permissions),
+    }
+
+
+async def _participant_upsert(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"id"},
+        {
+            "participant_id",
+            "display_name",
+            "user_id",
+            "platform",
+            "external_code",
+            "track_id",
+            "team_id",
+            "status",
+        },
+    )
+    runtime = get_runtime()
+    tournament_id = _int(body, "id")
+    participant_id = _int(body, "participant_id", required=False)
+    if participant_id is not None:
+        update: dict[str, Any] = {}
+        for key in ("display_name", "track_id", "status"):
+            if key in body:
+                update[key] = _optional_text(body, key, limit=128)
+        if "team_id" in body:
+            update["team_id"] = (
+                None
+                if body["team_id"] is None
+                else _int(body, "team_id", required=False)
+            )
+        if "external_code" in body:
+            update["external_code"] = _optional_text(
+                body, "external_code", limit=64
+            )
+        participant = await runtime.participants.update_participant(
+            actor, tournament_id, participant_id, **update
+        )
+    else:
+        participant = await runtime.participants.register_participant(
+            actor,
+            tournament_id,
+            display_name=_text(body, "display_name", limit=128),
+            user_id=_optional_text(body, "user_id", limit=64),
+            platform=_optional_text(body, "platform", limit=32) or "qq",
+            external_code=_optional_text(body, "external_code", limit=64),
+            track_id=_optional_text(body, "track_id", limit=64),
+            team_id=_int(body, "team_id", required=False),
+        )
+    return _participant_payload(participant)
+
+
+async def _participant_bind(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "participant_id", "user_id"}, {"platform"})
+    runtime = get_runtime()
+    participant = await runtime.participants.bind_participant_identity(
+        actor,
+        _int(body, "id"),
+        _int(body, "participant_id"),
+        user_id=_optional_text(body, "user_id", limit=64),
+        platform=_optional_text(body, "platform", limit=32) or "qq",
+    )
+    return _participant_payload(participant)
+
+
+async def _team_upsert(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"id"},
+        {"team_id", "code", "name", "captain_user_id"},
+    )
+    runtime = get_runtime()
+    tournament_id = _int(body, "id")
+    team_id = _int(body, "team_id", required=False)
+    if team_id is not None:
+        team = await runtime.participants.update_team(
+            actor,
+            tournament_id,
+            team_id,
+            code=_optional_text(body, "code", limit=64),
+            name=_optional_text(body, "name", limit=128),
+            captain_user_id=_optional_text(body, "captain_user_id", limit=64),
+        )
+    else:
+        team = await runtime.participants.create_team(
+            actor,
+            tournament_id,
+            code=_text(body, "code", limit=64),
+            name=_text(body, "name", limit=128),
+            captain_user_id=_optional_text(body, "captain_user_id", limit=64),
+        )
+    return _team_payload(team)
+
+
+async def _stage_entry_update(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"id", "stage_id", "participant_id", "selected_games"},
+        {"track_id", "lock"},
+    )
+    selected_games = body["selected_games"]
+    if not isinstance(selected_games, list) or any(
+        not isinstance(item, str) for item in selected_games
+    ):
+        raise HTTPException(422, "字段格式不正确: selected_games")
+    lock = body.get("lock")
+    if lock is not None and type(lock) is not bool:
+        raise HTTPException(422, "字段格式不正确: lock")
+    runtime = get_runtime()
+    tournament_id = _int(body, "id")
+    await _require(
+        runtime, actor, tournament_id, TournamentPerm.MANAGE_PARTICIPANTS
+    )
+    selection = await runtime.participants.set_stage_selection(
+        actor,
+        tournament_id,
+        _text(body, "stage_id", limit=64),
+        participant_id=_int(body, "participant_id"),
+        track_id=_optional_text(body, "track_id", limit=64),
+        selected_games=selected_games,
+        force_unlock=True,
+        lock=lock,
+    )
+    return _wire(selection)
+
+
+async def _scores(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(
+        query,
+        {"id", "stage", "offset", "limit", "participant_id", "game_id"},
+    )
+    runtime = get_runtime()
+    tournament_id = _query_int(query, "id", required=True)
+    await _require_any(
+        runtime,
+        actor,
+        tournament_id,
+        {
+            TournamentPerm.SUBMIT_SCORE,
+            TournamentPerm.OVERRIDE_SCORE,
+            TournamentPerm.MANAGE_EVENT,
+            TournamentPerm.MANAGE_PARTICIPANTS,
+        },
+    )
+    stage_id = query.get("stage")
+    if not stage_id:
+        raise HTTPException(422, "缺少参数: stage")
+    offset, limit = _paging(query)
+    participant_id = _query_int(query, "participant_id")
+    game_id = query.get("game_id") or None
+    async with runtime.session_factory() as session:
+        records = await TournamentRepository(session).list_score_records(
+            tournament_id,
+            stage_id=stage_id,
+            participant_id=participant_id,
+        )
+    rows = [
+        _record_payload(record)
+        for record in records
+        if record.status in {"active", "voided"}
+        and (game_id is None or record.game_id == game_id)
+    ]
+    rows.sort(key=lambda row: row["id"], reverse=True)
+    total = len(rows)
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": total > offset + limit,
+        "items": rows[offset : offset + limit],
+    }
+
+
+async def _score_logs(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, {"id", "stage", "participant_id", "offset", "limit"})
+    runtime = get_runtime()
+    tournament_id = _query_int(query, "id", required=True)
+    await _require_any(
+        runtime,
+        actor,
+        tournament_id,
+        {
+            TournamentPerm.SUBMIT_SCORE,
+            TournamentPerm.OVERRIDE_SCORE,
+            TournamentPerm.MANAGE_EVENT,
+        },
+    )
+    offset, limit = _paging(query)
+    logs = await runtime.scoring.list_score_logs(
+        actor,
+        tournament_id,
+        stage_id=query.get("stage") or None,
+        participant_id=_query_int(query, "participant_id"),
+        offset=offset,
+        limit=limit + 1,
+    )
+    has_more = len(logs) > limit
+    return {
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "items": _wire(logs[:limit]),
+    }
+
+
+async def _score_preview(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"id", "stage_id", "participant_id", "game_id", "task_id", "raw_payload"},
+    )
+    if not isinstance(body["raw_payload"], dict):
+        raise HTTPException(422, "字段格式不正确: raw_payload")
+    runtime = get_runtime()
+    preview = await runtime.scoring.preview_score(
+        actor,
+        _int(body, "id"),
+        _text(body, "stage_id", limit=64),
+        _int(body, "participant_id"),
+        _text(body, "game_id", limit=64),
+        _text(body, "task_id", limit=64),
+        body["raw_payload"],
+    )
+    return {
+        "allowed": preview.allowed,
+        "components": (
+            preview.computed.components if preview.computed is not None else {}
+        ),
+        "total_points": (
+            preview.computed.total_points if preview.computed is not None else None
+        ),
+        "tie_metrics": (
+            preview.computed.tie_metrics if preview.computed is not None else {}
+        ),
+        "action": preview.action,
+        "would_consume_quota": preview.counts_toward_quota,
+        "remaining_quota_after": preview.remaining_quota_after,
+        "used_quota_before": preview.used_quota_before,
+        "previous_total_points": preview.previous_total_points,
+        "delta_points": preview.delta_points,
+        "blocked_reason": preview.rejection_reason,
+        "rejection_code": preview.rejection_code,
+    }
+
+
+async def _score_submit(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {"id", "stage_id", "participant_id", "game_id", "task_id", "raw_payload"},
+        {"note"},
+    )
+    if not isinstance(body["raw_payload"], dict):
+        raise HTTPException(422, "字段格式不正确: raw_payload")
+    runtime = get_runtime()
+    result = await runtime.scoring.submit_score(
+        actor,
+        _int(body, "id"),
+        _text(body, "stage_id", limit=64),
+        _int(body, "participant_id"),
+        _text(body, "game_id", limit=64),
+        _text(body, "task_id", limit=64),
+        body["raw_payload"],
+    )
+    return _wire(result)
+
+
+async def _score_override(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(
+        body,
+        {
+            "id",
+            "stage_id",
+            "participant_id",
+            "game_id",
+            "task_id",
+            "raw_payload",
+            "reason",
+        },
+        {"lock_record"},
+    )
+    if not isinstance(body["raw_payload"], dict):
+        raise HTTPException(422, "字段格式不正确: raw_payload")
+    lock_record = body.get("lock_record", True)
+    if type(lock_record) is not bool:
+        raise HTTPException(422, "字段格式不正确: lock_record")
+    runtime = get_runtime()
+    result = await runtime.scoring.override_score(
+        actor,
+        _int(body, "id"),
+        _text(body, "stage_id", limit=64),
+        _int(body, "participant_id"),
+        _text(body, "game_id", limit=64),
+        _text(body, "task_id", limit=64),
+        body["raw_payload"],
+        reason=_text(body, "reason", limit=200),
+        lock_record=lock_record,
+    )
+    return _wire(result)
+
+
+async def _score_void(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "score_record_id", "reason"})
+    runtime = get_runtime()
+    tournament_id = _int(body, "id")
+    record_id = _int(body, "score_record_id")
+    async with runtime.session_factory() as session:
+        record = await session.get(TournamentScoreRecord, record_id)
+    if record is None or record.tournament_id != tournament_id:
+        raise HTTPException(400, "成绩记录不存在")
+    await runtime.scoring.void_score(
+        actor,
+        tournament_id,
+        record.stage_id,
+        record.participant_id,
+        record.game_id,
+        record.task_id,
+        reason=_text(body, "reason", limit=200),
+    )
+    return {"ok": True}
+
+
+async def _leaderboard(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, {"id", "leaderboard"})
+    runtime = get_runtime()
+    tournament_id = _query_int(query, "id", required=True)
+    leaderboard_id = query.get("leaderboard")
+    if not leaderboard_id:
+        raise HTTPException(422, "缺少参数: leaderboard")
+    event = await _load_event(runtime, tournament_id)
+    try:
+        board = RuleSpec.model_validate(event.rule_spec).get_leaderboard(
+            leaderboard_id
+        )
+    except (ValidationError, KeyError) as exc:
+        raise HTTPException(422, f"榜单不存在: {leaderboard_id}") from exc
+    rows = await runtime.tournaments.get_leaderboard(
+        actor, tournament_id, leaderboard_id
+    )
+    return {
+        "leaderboard": board.model_dump(mode="json"),
+        "rows": _wire(rows),
+    }
+
+
+async def _sync_preview(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "stage_id"}, {"game_ids"})
+    game_ids = body.get("game_ids")
+    if game_ids is not None and (
+        not isinstance(game_ids, list)
+        or any(not isinstance(item, str) for item in game_ids)
+    ):
+        raise HTTPException(422, "字段格式不正确: game_ids")
+    runtime = get_runtime()
+    summary = await runtime.sync.preview_sync(
+        actor,
+        _int(body, "id"),
+        _text(body, "stage_id", limit=64),
+        game_ids=game_ids,
+    )
+    return {
+        **_wire(summary),
+        "total_applied": summary.total_applied,
+        "total_skipped": summary.total_skipped,
+        "has_errors": summary.has_errors,
+    }
+
+
+async def _sync_apply(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    _body(body, {"id", "stage_id"}, {"game_ids"})
+    game_ids = body.get("game_ids")
+    if game_ids is not None and (
+        not isinstance(game_ids, list)
+        or any(not isinstance(item, str) for item in game_ids)
+    ):
+        raise HTTPException(422, "字段格式不正确: game_ids")
+    runtime = get_runtime()
+    summary = await runtime.sync.apply_sync(
+        actor,
+        _int(body, "id"),
+        _text(body, "stage_id", limit=64),
+        game_ids=game_ids,
+    )
+    return {
+        **_wire(summary),
+        "total_applied": summary.total_applied,
+        "total_skipped": summary.total_skipped,
+        "has_errors": summary.has_errors,
+    }
+
+
+_GET_ROUTES = {
+    "list": _list,
+    "detail": _detail,
+    "members": _members,
+    "participants": _participants,
+    "scores": _scores,
+    "score-logs": _score_logs,
+    "leaderboard": _leaderboard,
+}
+
+_POST_ROUTES = {
+    "create": _create,
+    "update-meta": _update_meta,
+    "update-rule": _update_rule,
+    "test-rule": _test_rule,
+    "recalculate": _recalculate,
+    "member-upsert": _member_upsert,
+    "member-remove": _member_remove,
+    "participant-upsert": _participant_upsert,
+    "participant-bind": _participant_bind,
+    "team-upsert": _team_upsert,
+    "stage-entry-update": _stage_entry_update,
+    "score-preview": _score_preview,
+    "score-submit": _score_submit,
+    "score-override": _score_override,
+    "score-void": _score_void,
+    "sync-preview": _sync_preview,
+    "sync-apply": _sync_apply,
+}
+
+
+async def dispatch(member, method: str, path: str, query, body):
+    actor = _actor(member)
+    try:
+        if method == "GET" and path in _GET_ROUTES:
+            return await _GET_ROUTES[path](actor, query, body)
+        if method == "POST" and path in _POST_ROUTES:
+            return await _POST_ROUTES[path](actor, query, body)
+        if path in _GET_ROUTES or path in _POST_ROUTES:
+            raise HTTPException(405, "操作方式不正确")
+        raise HTTPException(404, "接口不存在")
+    except HTTPException:
+        raise
+    except PermissionDeniedError as exc:
+        raise HTTPException(403, exc.message) from exc
+    except RuleVersionConflictError as exc:
+        raise HTTPException(409, exc.message) from exc
+    except (RuleValidationError, ScoreValidationError) as exc:
+        raise HTTPException(422, exc.message) from exc
+    except (
+        ParticipantError,
+        QuotaExceededError,
+        RecordLockedError,
+        InvalidStateError,
+    ) as exc:
+        raise HTTPException(400, exc.message) from exc
+    except TournamentError as exc:
+        raise HTTPException(400, exc.message) from exc
+
+
+async def authorize(member) -> bool:
+    runtime = get_runtime()
+    if portal.sessions.admin(member):
+        return True
+    try:
+        platform_id = int(member.platform_id)
+    except (TypeError, ValueError):
+        platform_id = None
+    if platform_id is not None and runtime.permission_service.manager.has_capability(
+        platform_id, TOURNAMENT_ADMIN_CAPABILITY
+    ):
+        return True
+    try:
+        async with runtime.session_factory() as session:
+            found = (
+                await session.execute(
+                    select(TournamentMember.id)
+                    .where(TournamentMember.user_id == str(member.platform_id))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        return found is not None
+    except (SQLAlchemyError, RuntimeError):
+        return False
+
+
+def register() -> None:
+    module = Module(
+        id="tournament",
+        title="赛事管理",
+        plugin="tournament",
+        dispatch=dispatch,
+        authorize=authorize,
+    )
+    if "tournament" in portal.modules:
+        portal.modules["tournament"] = module
+    else:
+        portal.register(module)
