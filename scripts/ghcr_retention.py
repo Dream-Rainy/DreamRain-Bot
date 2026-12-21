@@ -15,7 +15,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 KEEP_RELEASES = 3
+KEEP_PR_RELEASES = 3
 FLOATING_TAGS = frozenset({"latest", "next", "master", "nightly"})
+PR_TAG_RE = re.compile(r"^pr-\d+(?:-.+)?$")
+ACTIVE_PR_TAG_RE = re.compile(r"^pr-\d+$")
 OWNER_SCOPES = {"User": "users", "Organization": "orgs"}
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 IMAGE_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
@@ -185,26 +188,43 @@ def releases_to_keep(
         key=lambda version: (version.created_at, version.id),
         reverse=True,
     )
-    digests = dict.fromkeys(version.digest for version in tagged)
-    if published_digest not in digests:
+    tags_by_digest: dict[str, set[str]] = {}
+    for version in tagged:
+        tags_by_digest.setdefault(version.digest, set()).update(version.tags)
+    if published_digest not in tags_by_digest:
         raise ValueError(f"published digest {published_digest} is missing from the tagged package versions")
     if error := registry.pull_error(published_digest):
         raise ValueError(f"published digest {published_digest} is not pullable: {error}")
 
-    recent = set()
-    checked = {published_digest: None}
-    for digest in digests:
-        if digest not in checked:
-            checked[digest] = registry.pull_error(digest)
-        if checked[digest] is None:
-            recent.add(digest)
-            if len(recent) == KEEP_RELEASES:
-                break
+    checked: dict[str, str | None] = {published_digest: None}
+
+    def keep_recent(candidates: list[str], limit: int) -> set[str]:
+        kept = set()
+        for digest in candidates:
+            if digest not in checked:
+                checked[digest] = registry.pull_error(digest)
+            if checked[digest] is None:
+                kept.add(digest)
+                if len(kept) == limit:
+                    break
+        return kept
+
+    formal_digests = [
+        digest for digest, tags in tags_by_digest.items()
+        if not all(PR_TAG_RE.fullmatch(tag) for tag in tags)
+    ]
+    active_pr_digests = [
+        digest for digest, tags in tags_by_digest.items()
+        if all(PR_TAG_RE.fullmatch(tag) for tag in tags)
+        and any(ACTIVE_PR_TAG_RE.fullmatch(tag) for tag in tags)
+    ]
+    recent = keep_recent(formal_digests, KEEP_RELEASES)
+    recent_pr = keep_recent(active_pr_digests, KEEP_PR_RELEASES)
 
     floating = {version.digest for version in tagged if version.tags & FLOATING_TAGS}
     for digest in sorted(floating - checked.keys()):
         checked[digest] = registry.pull_error(digest)
-    return recent | floating | {published_digest}, {digest: error for digest, error in checked.items() if error}
+    return recent | recent_pr | floating | {published_digest}, {digest: error for digest, error in checked.items() if error}
 
 
 def referenced_manifests(registry: Registry, roots: set[str]) -> tuple[set[str], list[str]]:
