@@ -190,12 +190,28 @@ def attach_management(
     @app.middleware("http")
     async def management_security_headers(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith("/manage"):
+        path = request.url.path
+        if path.startswith("/manage"):
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["X-Frame-Options"] = "DENY"
             response.headers["Referrer-Policy"] = "no-referrer"
-            if request.url.path.startswith("/manage/api/"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "connect-src 'self'; "
+                "img-src 'self' data: https: http:; "
+                "font-src 'self' data:; "
+                "frame-ancestors 'none'; "
+                "base-uri 'none'; "
+                "form-action 'self'"
+            )
+            if path.startswith("/manage/api/"):
                 response.headers["Cache-Control"] = "no-store"
+            elif path.startswith("/manage/assets/"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif response.headers.get("content-type", "").startswith("text/html"):
+                response.headers["Cache-Control"] = "no-cache"
         return response
 
     def _set_session_cookie(response: JSONResponse, raw_token: str) -> JSONResponse:

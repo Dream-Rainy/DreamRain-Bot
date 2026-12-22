@@ -245,6 +245,6 @@ async def close():
     if uplink is not None:
         await uplink.close()
         uplink = None
-    if bridge:
+    if hasattr(bridge, "close"):
         await bridge.close()
     portal.sessions.clear()

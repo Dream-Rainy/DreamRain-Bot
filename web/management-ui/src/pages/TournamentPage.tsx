@@ -1,0 +1,1770 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Alert,
+  App as AntdApp,
+  Button,
+  Card,
+  Checkbox,
+  Col,
+  Descriptions,
+  Divider,
+  Drawer,
+  Empty,
+  Form,
+  Image,
+  Input,
+  InputNumber,
+  Modal,
+  Pagination,
+  Popconfirm,
+  Row,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tabs,
+  Tag,
+  Typography,
+} from "antd";
+import {
+  PlusOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SyncOutlined,
+  TrophyOutlined,
+} from "@ant-design/icons";
+import { apiRequest, safeImageUrl, splitList } from "../api/client";
+import { RuleSchemaEditor } from "../components/RuleSchemaEditor";
+
+const { Text } = Typography;
+
+const TEMPLATE_8_PICK_3 = {
+  schema_version: 1,
+  participation: {
+    mode: "individual",
+    team_min_size: 1,
+    team_max_size: 4,
+    self_register: true,
+    self_team_manage: true,
+  },
+  games: Array.from({ length: 8 }, (_, index) => ({
+    game_id: `g${index + 1}`,
+    name: `游戏 ${index + 1}`,
+    input_fields: [
+      {
+        key: "difficulty",
+        label: "难度",
+        field_type: "enum",
+        options: ["1", "2", "3", "4"],
+      },
+      {
+        key: "score",
+        label: "分数",
+        field_type: "number",
+        min_value: 0,
+        max_value: 101,
+      },
+    ],
+    scoring: {
+      components: [
+        {
+          key: "diff_pt",
+          label: "难度底分",
+          kind: "lookup",
+          source_field: "difficulty",
+          mapping: { "1": 1, "2": 2, "3": 3, "4": 4 },
+        },
+        {
+          key: "score_pt",
+          label: "分数底分",
+          kind: "range_table",
+          source_field: "score",
+          rules: [
+            { min: 100.5, value: 4 },
+            { min: 100, value: 3 },
+            { min: 99, value: 2 },
+            { min: 0, value: 1 },
+          ],
+        },
+      ],
+      tie_metrics: { score: "score" },
+    },
+  })),
+  tracks: [{ track_id: "default", name: "默认赛道" }],
+  stages: [
+    {
+      stage_id: "qual",
+      name: "预选赛",
+      order: 1,
+      status: "active",
+      game_selection: {
+        min_games: 3,
+        max_games: 3,
+        allow_change_after_submit: false,
+      },
+      submission_policy: {
+        quota_mode: "updates_only",
+        quota_scope: "participant_total",
+        max_count: 3,
+        require_higher_score: false,
+      },
+      track_pools: {
+        default: Object.fromEntries(
+          Array.from({ length: 8 }, (_, index) => [
+            `g${index + 1}`,
+            [
+              { task_id: "t1", title: `游戏 ${index + 1} 课题曲 1`, jacket_url: null },
+              { task_id: "t2", title: `游戏 ${index + 1} 课题曲 2`, jacket_url: null },
+              { task_id: "t3", title: `游戏 ${index + 1} 课题曲 3`, jacket_url: null },
+            ],
+          ]),
+        ),
+      },
+      task_aggregation: { mode: "sum" },
+      game_aggregation: { mode: "sum" },
+      sync_policies: {},
+    },
+  ],
+  leaderboards: [
+    {
+      leaderboard_id: "individual",
+      title: "个人榜",
+      subject: "participant",
+      stage_ids: ["qual"],
+      sort_keys: [{ field: "total_points", order: "desc" }],
+    },
+  ],
+};
+
+const STATUS_COLOR: Record<string, string> = {
+  draft: "purple",
+  registration: "cyan",
+  active: "success",
+  frozen: "warning",
+  archived: "default",
+};
+
+const ALL_PERMS = [
+  "manage_event",
+  "manage_participants",
+  "submit_score",
+  "override_score",
+  "sync_score",
+];
+
+export const TournamentPage: React.FC = () => {
+  const { message } = AntdApp.useApp();
+  const tourApi = useCallback(
+    <T = any,>(path: string, body?: unknown) => apiRequest<T>(`tournament/${path}`, body),
+    [],
+  );
+
+  const [listData, setListData] = useState<any>(null);
+  const [currentId, setCurrentId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<any>(null);
+  const [activeTab, setActiveTab] = useState("overview");
+  const [loading, setLoading] = useState(false);
+
+  // Rule schema
+  const [rulesSchema, setRulesSchema] = useState<any>(null);
+  const [schemaLoading, setSchemaLoading] = useState(false);
+  const [schemaError, setSchemaError] = useState("");
+
+  // Create Drawer
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createForm] = Form.useForm();
+  const [createRuleSpec, setCreateRuleSpec] = useState<any>(() =>
+    JSON.parse(JSON.stringify(TEMPLATE_8_PICK_3)),
+  );
+  const [creating, setCreating] = useState(false);
+
+  // Overview
+  const [metaForm] = Form.useForm();
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [recalcStage, setRecalcStage] = useState("");
+  const [recalcBusy, setRecalcBusy] = useState(false);
+
+  // Rules & Sandbox
+  const [ruleDraft, setRuleDraft] = useState<any>({});
+  const [savingRule, setSavingRule] = useState(false);
+  const [sbStage, setSbStage] = useState("");
+  const [sbTrack, setSbTrack] = useState("");
+  const [sbGame, setSbGame] = useState("");
+  const [sbTask, setSbTask] = useState("");
+  const [sbPayload, setSbPayload] = useState("{}");
+  const [sbResult, setSbResult] = useState<any>(null);
+
+  // Members
+  const [membersData, setMembersData] = useState<any>(null);
+  const [memberForm] = Form.useForm();
+
+  // Participants
+  const [partStage, setPartStage] = useState("");
+  const [partPage, setPartPage] = useState(1);
+  const [partData, setPartData] = useState<any>(null);
+  const [teamForm] = Form.useForm();
+  const [partForm] = Form.useForm();
+  const [bindForm] = Form.useForm();
+  const [entryForm] = Form.useForm();
+
+  // Scoring & Audit
+  const [scoreStage, setScoreStage] = useState("");
+  const [scoreParticipants, setScoreParticipants] = useState<any[]>([]);
+  const [scoreParticipantId, setScoreParticipantId] = useState<number | undefined>();
+  const [scoreGame, setScoreGame] = useState("");
+  const [scoreTask, setScoreTask] = useState("");
+  const [scorePayload, setScorePayload] = useState<Record<string, any>>({});
+  const [overrideReason, setOverrideReason] = useState("");
+  const [overrideLock, setOverrideLock] = useState(true);
+  const [scorePreview, setScorePreview] = useState<any>(null);
+  const [scoresData, setScoresData] = useState<any>(null);
+  const [scorePage, setScorePage] = useState(1);
+  const [logsData, setLogsData] = useState<any>(null);
+  const [logPage, setLogPage] = useState(1);
+  const [voidModal, setVoidModal] = useState<any>(null);
+  const [voidReason, setVoidReason] = useState("");
+
+  // Rankings & Sync
+  const [rankingId, setRankingId] = useState("");
+  const [rankingData, setRankingData] = useState<any>(null);
+  const [syncStage, setSyncStage] = useState("");
+  const [syncGames, setSyncGames] = useState("");
+  const [syncSummary, setSyncSummary] = useState<any>(null);
+
+  const ensureSchema = useCallback(async () => {
+    if (rulesSchema || schemaLoading) return;
+    setSchemaLoading(true);
+    setSchemaError("");
+    try {
+      const s = await tourApi("rules-schema");
+      setRulesSchema(s);
+    } catch (err: any) {
+      setSchemaError(err.message || "无法加载规则 Schema");
+    } finally {
+      setSchemaLoading(false);
+    }
+  }, [rulesSchema, schemaLoading, tourApi]);
+
+  const loadList = useCallback(
+    async (preferredId?: number | null) => {
+      setLoading(true);
+      try {
+        const res = await tourApi<any>("list");
+        setListData(res);
+        const items: any[] = res.items || [];
+        const chosen =
+          preferredId !== undefined
+            ? preferredId
+            : currentId !== null && items.some((i) => i.id === currentId)
+              ? currentId
+              : items[0]?.id ?? null;
+        setCurrentId(chosen);
+        if (chosen === null) setDetail(null);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [tourApi, currentId, message],
+  );
+
+  const loadDetail = useCallback(
+    async (id: number) => {
+      setLoading(true);
+      try {
+        const d = await tourApi<any>(`detail?${new URLSearchParams({ id: String(id) })}`);
+        setDetail(d);
+        setRuleDraft(JSON.parse(JSON.stringify(d.rule_spec || {})));
+        metaForm.setFieldsValue({
+          name: d.name,
+          description: d.description || "",
+          status: d.status,
+          visibility_mode: d.visibility_mode,
+          allowed_group_ids: (d.allowed_group_ids || []).join(", "),
+          timezone: d.timezone,
+        });
+        const firstStage = d.rule_spec?.stages?.[0]?.stage_id || "";
+        const firstTrack = d.rule_spec?.tracks?.[0]?.track_id || "";
+        const firstGame = d.rule_spec?.games?.[0]?.game_id || "";
+        const firstBoard = d.rule_spec?.leaderboards?.[0]?.leaderboard_id || "";
+        setRecalcStage(firstStage);
+        setSbStage(firstStage);
+        setSbTrack(firstTrack);
+        setSbGame(firstGame);
+        setPartStage(firstStage);
+        setScoreStage(firstStage);
+        setScoreGame(firstGame);
+        setSyncStage(firstStage);
+        setRankingId(firstBoard);
+        setSbResult(null);
+        setScorePreview(null);
+        setSyncSummary(null);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [tourApi, metaForm, message],
+  );
+
+  useEffect(() => {
+    loadList();
+  }, []);
+
+  useEffect(() => {
+    if (currentId !== null) loadDetail(currentId);
+  }, [currentId, loadDetail]);
+
+  useEffect(() => {
+    if (activeTab === "rules" || createOpen) {
+      ensureSchema();
+    }
+  }, [activeTab, createOpen, ensureSchema]);
+
+  // Tab loaders
+  const loadMembers = useCallback(async () => {
+    if (!detail) return;
+    try {
+      const res = await tourApi<any>(`members?${new URLSearchParams({ id: String(detail.id) })}`);
+      setMembersData(res);
+    } catch (err: any) {
+      message.error(err.message);
+    }
+  }, [detail, tourApi, message]);
+
+  const loadParticipants = useCallback(async () => {
+    if (!detail) return;
+    try {
+      const res = await tourApi<any>(
+        `participants?${new URLSearchParams({
+          id: String(detail.id),
+          stage: partStage,
+          offset: String((partPage - 1) * 20),
+          limit: "20",
+        })}`,
+      );
+      setPartData(res);
+    } catch (err: any) {
+      message.error(err.message);
+    }
+  }, [detail, partStage, partPage, tourApi, message]);
+
+  const loadScoresAndLogs = useCallback(async () => {
+    if (!detail) return;
+    try {
+      const [pRes, sRes, lRes] = await Promise.all([
+        tourApi<any>(
+          `participants?${new URLSearchParams({
+            id: String(detail.id),
+            stage: scoreStage,
+            offset: "0",
+            limit: "50",
+          })}`,
+        ),
+        tourApi<any>(
+          `scores?${new URLSearchParams({
+            id: String(detail.id),
+            stage: scoreStage,
+            offset: String((scorePage - 1) * 20),
+            limit: "20",
+          })}`,
+        ),
+        tourApi<any>(
+          `score-logs?${new URLSearchParams({
+            id: String(detail.id),
+            stage: scoreStage,
+            offset: String((logPage - 1) * 20),
+            limit: "20",
+          })}`,
+        ),
+      ]);
+      setScoreParticipants(pRes.items || []);
+      if (!scoreParticipantId && pRes.items?.[0]?.id) {
+        setScoreParticipantId(pRes.items[0].id);
+      }
+      setScoresData(sRes);
+      setLogsData(lRes);
+    } catch (err: any) {
+      message.error(err.message);
+    }
+  }, [detail, scoreStage, scorePage, logPage, scoreParticipantId, tourApi, message]);
+
+  const loadRanking = useCallback(async () => {
+    if (!detail || !rankingId) return;
+    try {
+      const res = await tourApi<any>(
+        `leaderboard?${new URLSearchParams({
+          id: String(detail.id),
+          leaderboard: rankingId,
+        })}`,
+      );
+      setRankingData(res);
+    } catch (err: any) {
+      message.error(err.message);
+    }
+  }, [detail, rankingId, tourApi, message]);
+
+  useEffect(() => {
+    if (!detail) return;
+    if (activeTab === "members") loadMembers();
+    else if (activeTab === "participants") loadParticipants();
+    else if (activeTab === "scoring") loadScoresAndLogs();
+    else if (activeTab === "rankings") loadRanking();
+  }, [activeTab, detail, partStage, partPage, scoreStage, scorePage, logPage, rankingId]);
+
+  const stages: any[] = detail?.rule_spec?.stages || [];
+  const tracks: any[] = detail?.rule_spec?.tracks || [];
+  const games: any[] = detail?.rule_spec?.games || [];
+  const boards: any[] = detail?.rule_spec?.leaderboards || [];
+
+  const sbStageSpec = stages.find((s) => s.stage_id === sbStage);
+  const sbTasks: any[] = sbStageSpec?.track_pools?.[sbTrack]?.[sbGame] || [];
+  useEffect(() => {
+    if (sbTasks.length && !sbTasks.some((t) => t.task_id === sbTask)) {
+      setSbTask(sbTasks[0].task_id);
+    }
+  }, [sbStage, sbTrack, sbGame, sbTasks.length]);
+
+  const scoreStageSpec = stages.find((s) => s.stage_id === scoreStage);
+  const currentScoringParticipant = scoreParticipants.find((p) => p.id === scoreParticipantId);
+  const scoreTrackId = currentScoringParticipant?.stage_entry?.track_id || tracks[0]?.track_id || "";
+  const scoreTasks: any[] = scoreStageSpec?.track_pools?.[scoreTrackId]?.[scoreGame] || [];
+  useEffect(() => {
+    if (scoreTasks.length && !scoreTasks.some((t) => t.task_id === scoreTask)) {
+      setScoreTask(scoreTasks[0].task_id);
+    }
+  }, [scoreStage, scoreTrackId, scoreGame, scoreTasks.length]);
+
+  const activeGameSpec = games.find((g) => g.game_id === scoreGame);
+  const activeTaskSpec = scoreTasks.find((t) => t.task_id === scoreTask);
+  const activeInputFields: any[] =
+    activeTaskSpec?.input_fields_override || activeGameSpec?.input_fields || [];
+
+  const handleCreateSubmit = async (values: any) => {
+    setCreating(true);
+    try {
+      const created = await tourApi<any>("create", {
+        slug: values.slug.trim(),
+        name: values.name.trim(),
+        description: values.description || "",
+        visibility_mode: values.visibility_mode || "public",
+        allowed_group_ids: splitList(values.allowed_group_ids),
+        timezone: values.timezone?.trim() || "Asia/Shanghai",
+        rule_spec: createRuleSpec,
+      });
+      message.success("赛事已创建");
+      setCreateOpen(false);
+      createForm.resetFields();
+      await loadList(created.id);
+    } catch (err: any) {
+      message.error(err.message);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleSaveMeta = async (values: any) => {
+    if (!detail) return;
+    setSavingMeta(true);
+    try {
+      const updated = await tourApi<any>("update-meta", {
+        id: detail.id,
+        expected_version: detail.rule_version,
+        name: values.name.trim(),
+        description: values.description || "",
+        status: values.status,
+        visibility_mode: values.visibility_mode,
+        allowed_group_ids: splitList(values.allowed_group_ids),
+        timezone: values.timezone?.trim() || "Asia/Shanghai",
+      });
+      setDetail(updated);
+      await loadList(updated.id);
+      message.success("元数据已保存");
+    } catch (err: any) {
+      message.error(err.message);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleSaveRule = async () => {
+    if (!detail) return;
+    setSavingRule(true);
+    try {
+      const updated = await tourApi<any>("update-rule", {
+        id: detail.id,
+        expected_version: detail.rule_version,
+        rule_spec: ruleDraft,
+      });
+      setDetail(updated);
+      setRuleDraft(JSON.parse(JSON.stringify(updated.rule_spec || {})));
+      await loadList(updated.id);
+      message.success("规则已保存");
+    } catch (err: any) {
+      message.error(err.message);
+    } finally {
+      setSavingRule(false);
+    }
+  };
+
+  const scoreRequestBody = () => {
+    const raw: Record<string, any> = {};
+    for (const f of activeInputFields) {
+      const v = scorePayload[f.key];
+      if (f.field_type === "boolean") raw[f.key] = Boolean(v);
+      else if (f.field_type === "number" || f.field_type === "integer") {
+        if (v !== undefined && v !== null && v !== "") raw[f.key] = Number(v);
+      } else if (v !== undefined && v !== "") {
+        raw[f.key] = v;
+      }
+    }
+    return {
+      id: detail.id,
+      stage_id: scoreStage,
+      participant_id: Number(scoreParticipantId),
+      game_id: scoreGame,
+      task_id: scoreTask,
+      raw_payload: raw,
+    };
+  };
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Card size="small">
+        <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
+          <Space wrap>
+            <TrophyOutlined />
+            <Select
+              style={{ minWidth: 240 }}
+              placeholder="选择赛事"
+              value={currentId ?? undefined}
+              onChange={(val) => setCurrentId(Number(val))}
+              options={(listData?.items || []).map((item: any) => ({
+                value: item.id,
+                label: `${item.name} · ${item.slug}`,
+              }))}
+            />
+            {detail ? (
+              <Tag color={STATUS_COLOR[detail.status] || "default"}>{detail.status}</Tag>
+            ) : null}
+            {detail ? (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                我的权限：{(detail.permissions || []).join(" / ") || "无"}
+              </Text>
+            ) : null}
+          </Space>
+
+          <Space>
+            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => loadList()}>
+              刷新
+            </Button>
+            {listData?.can_create ? (
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                onClick={() => {
+                  createForm.setFieldsValue({
+                    visibility_mode: "public",
+                    timezone: detail?.timezone || "Asia/Shanghai",
+                  });
+                  setCreateOpen(true);
+                }}
+              >
+                新建赛事
+              </Button>
+            ) : null}
+          </Space>
+        </Space>
+      </Card>
+
+      {!detail ? (
+        <Card>
+          <Empty
+            description={
+              listData?.items?.length ? "请选择赛事" : "暂无可管理的赛事，点击右上角新建"
+            }
+          />
+        </Card>
+      ) : (
+        <Card>
+          <Tabs
+            activeKey={activeTab}
+            onChange={setActiveTab}
+            items={[
+              {
+                key: "overview",
+                label: "总览与元数据",
+                children: (
+                  <Row gutter={[16, 16]}>
+                    <Col xs={24} lg={14}>
+                      <Card size="small" title="编辑赛事元数据">
+                        <Form form={metaForm} layout="vertical" onFinish={handleSaveMeta}>
+                          <Row gutter={12}>
+                            <Col xs={24} sm={12}>
+                              <Form.Item
+                                label="名称"
+                                name="name"
+                                rules={[{ required: true, message: "请输入赛事名称" }]}
+                              >
+                                <Input />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                              <Form.Item label="状态" name="status">
+                                <Select
+                                  options={[
+                                    { value: "draft", label: "草稿" },
+                                    { value: "registration", label: "报名中" },
+                                    { value: "active", label: "进行中" },
+                                    { value: "frozen", label: "冻结" },
+                                    { value: "archived", label: "已归档" },
+                                  ]}
+                                />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                              <Form.Item label="可见性" name="visibility_mode">
+                                <Select
+                                  options={[
+                                    { value: "public", label: "公开" },
+                                    { value: "groups", label: "指定群" },
+                                  ]}
+                                />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                              <Form.Item label="时区" name="timezone">
+                                <Input />
+                              </Form.Item>
+                            </Col>
+                          </Row>
+                          <Form.Item label="允许群号（逗号分隔）" name="allowed_group_ids">
+                            <Input />
+                          </Form.Item>
+                          <Form.Item label="简介" name="description">
+                            <Input.TextArea rows={3} />
+                          </Form.Item>
+                          <Button
+                            type="primary"
+                            htmlType="submit"
+                            icon={<SaveOutlined />}
+                            loading={savingMeta}
+                          >
+                            保存元数据
+                          </Button>
+                        </Form>
+                      </Card>
+                    </Col>
+
+                    <Col xs={24} lg={10}>
+                      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                        <Card size="small" title="基本信息">
+                          <Descriptions size="small" column={1} bordered>
+                            <Descriptions.Item label="短码">{detail.slug}</Descriptions.Item>
+                            <Descriptions.Item label="规则版本">
+                              v{detail.rule_version}
+                            </Descriptions.Item>
+                            <Descriptions.Item label="创建者">{detail.created_by}</Descriptions.Item>
+                            <Descriptions.Item label="更新时间">
+                              {detail.updated_at || "—"}
+                            </Descriptions.Item>
+                          </Descriptions>
+                        </Card>
+
+                        <Card size="small" title="全量重算">
+                          <Space direction="vertical" style={{ width: "100%" }}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={recalcStage}
+                              onChange={setRecalcStage}
+                              options={stages.map((s) => ({
+                                value: s.stage_id,
+                                label: s.name || s.stage_id,
+                              }))}
+                            />
+                            <Button
+                              loading={recalcBusy}
+                              onClick={async () => {
+                                setRecalcBusy(true);
+                                try {
+                                  const r = await tourApi<any>("recalculate", {
+                                    id: detail.id,
+                                    stage_id: recalcStage,
+                                  });
+                                  message.success(
+                                    `重算完成：更新 ${r.updated_count}，未变 ${r.unchanged_count}，跳过 ${r.skipped_count}`,
+                                  );
+                                } catch (err: any) {
+                                  message.error(err.message);
+                                } finally {
+                                  setRecalcBusy(false);
+                                }
+                              }}
+                            >
+                              重算所选阶段
+                            </Button>
+                          </Space>
+                        </Card>
+                      </Space>
+                    </Col>
+                  </Row>
+                ),
+              },
+              {
+                key: "rules",
+                label: "规则与曲库",
+                children: (
+                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                    <Row gutter={[12, 12]}>
+                      {tracks.map((track) => (
+                        <Col xs={24} lg={12} key={track.track_id}>
+                          <Card size="small" title={`赛道曲库预览：${track.name || track.track_id}`}>
+                            {stages.map((stage) => {
+                              const pool = stage.track_pools?.[track.track_id];
+                              if (!pool) return null;
+                              return (
+                                <div key={stage.stage_id} style={{ marginBottom: 12 }}>
+                                  <Tag color="blue" style={{ marginBottom: 8 }}>
+                                    {stage.name || stage.stage_id}
+                                  </Tag>
+                                  <Row gutter={[8, 8]}>
+                                    {Object.entries<any[]>(pool).map(([gid, tasks]) => {
+                                      const g = games.find((x) => x.game_id === gid);
+                                      return (
+                                        <Col xs={24} sm={12} key={gid}>
+                                          <Card
+                                            size="small"
+                                            type="inner"
+                                            title={g?.name || gid}
+                                          >
+                                            <Space direction="vertical" size={6}>
+                                              {tasks.map((task) => {
+                                                const img = safeImageUrl(task.jacket_url);
+                                                return (
+                                                  <Space key={task.task_id} align="center">
+                                                    {img ? (
+                                                      <Image
+                                                        width={36}
+                                                        height={36}
+                                                        src={img}
+                                                        style={{ borderRadius: 6, objectFit: "cover" }}
+                                                      />
+                                                    ) : null}
+                                                    <Text style={{ fontSize: 12 }}>
+                                                      {task.title || task.task_id} · {task.task_id}
+                                                    </Text>
+                                                  </Space>
+                                                );
+                                              })}
+                                            </Space>
+                                          </Card>
+                                        </Col>
+                                      );
+                                    })}
+                                  </Row>
+                                </div>
+                              );
+                            })}
+                          </Card>
+                        </Col>
+                      ))}
+                    </Row>
+
+                    <Card
+                      size="small"
+                      title="规则配置编辑器"
+                      extra={
+                        <Button
+                          type="primary"
+                          icon={<SaveOutlined />}
+                          loading={savingRule}
+                          onClick={handleSaveRule}
+                        >
+                          保存规则
+                        </Button>
+                      }
+                    >
+                      <RuleSchemaEditor
+                        schema={rulesSchema}
+                        schemaLoading={schemaLoading}
+                        schemaError={schemaError}
+                        value={ruleDraft}
+                        onChange={setRuleDraft}
+                      />
+                    </Card>
+
+                    <Card size="small" title="规则试算沙盒">
+                      <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                        <Row gutter={[12, 12]}>
+                          <Col xs={12} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={sbStage}
+                              onChange={setSbStage}
+                              options={stages.map((s) => ({
+                                value: s.stage_id,
+                                label: s.name || s.stage_id,
+                              }))}
+                            />
+                          </Col>
+                          <Col xs={12} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={sbTrack}
+                              onChange={setSbTrack}
+                              options={tracks.map((t) => ({
+                                value: t.track_id,
+                                label: t.name || t.track_id,
+                              }))}
+                            />
+                          </Col>
+                          <Col xs={12} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={sbGame}
+                              onChange={setSbGame}
+                              options={games.map((g) => ({
+                                value: g.game_id,
+                                label: g.name || g.game_id,
+                              }))}
+                            />
+                          </Col>
+                          <Col xs={12} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={sbTask}
+                              onChange={setSbTask}
+                              options={sbTasks.map((t) => ({
+                                value: t.task_id,
+                                label: t.title || t.task_id,
+                              }))}
+                            />
+                          </Col>
+                        </Row>
+                        <Input.TextArea
+                          className="dr-mono"
+                          rows={3}
+                          value={sbPayload}
+                          onChange={(e) => setSbPayload(e.target.value)}
+                          placeholder='原始成绩 JSON，例如 {"difficulty":"4","score":100.6}'
+                        />
+                        <Button
+                          onClick={async () => {
+                            try {
+                              const res = await tourApi("test-rule", {
+                                id: detail.id,
+                                rule_spec: ruleDraft,
+                                stage_id: sbStage,
+                                track_id: sbTrack,
+                                game_id: sbGame,
+                                task_id: sbTask,
+                                raw_payload: JSON.parse(sbPayload),
+                              });
+                              setSbResult(res);
+                            } catch (err: any) {
+                              message.error(err.message);
+                            }
+                          }}
+                        >
+                          执行试算
+                        </Button>
+                        {sbResult ? (
+                          <Alert
+                            type="info"
+                            message={`试算总分：${sbResult.total_points}`}
+                            description={
+                              <pre className="dr-pre">
+                                {JSON.stringify(
+                                  {
+                                    components: sbResult.components,
+                                    tie_metrics: sbResult.tie_metrics,
+                                  },
+                                  null,
+                                  2,
+                                )}
+                              </pre>
+                            }
+                          />
+                        ) : null}
+                      </Space>
+                    </Card>
+                  </Space>
+                ),
+              },
+              {
+                key: "members",
+                label: "人员权限",
+                children: (
+                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                    <Table
+                      size="small"
+                      rowKey="user_id"
+                      pagination={false}
+                      dataSource={membersData?.items || []}
+                      columns={[
+                        { title: "用户", dataIndex: "user_id" },
+                        { title: "角色预设", dataIndex: "role_preset", render: (v) => <Tag>{v}</Tag> },
+                        {
+                          title: "权限点",
+                          dataIndex: "permissions",
+                          render: (perms: string[]) => (
+                            <Space wrap>
+                              {(perms || []).map((p) => (
+                                <Tag key={p} color="blue">
+                                  {p}
+                                </Tag>
+                              ))}
+                            </Space>
+                          ),
+                        },
+                        { title: "授权人", dataIndex: "granted_by" },
+                        {
+                          title: "操作",
+                          width: 90,
+                          render: (_, m: any) => (
+                            <Popconfirm
+                              title={`移除成员 ${m.user_id}？`}
+                              onConfirm={async () => {
+                                await tourApi("member-remove", {
+                                  id: detail.id,
+                                  user_id: m.user_id,
+                                });
+                                message.success("成员已移除");
+                                loadMembers();
+                              }}
+                            >
+                              <Button size="small" danger>
+                                移除
+                              </Button>
+                            </Popconfirm>
+                          ),
+                        },
+                      ]}
+                    />
+
+                    <Card size="small" title="新增 / 更新赛事成员">
+                      <Form
+                        form={memberForm}
+                        layout="vertical"
+                        initialValues={{
+                          role_preset: "scorer",
+                          permissions: membersData?.role_presets?.scorer || ["submit_score"],
+                        }}
+                        onFinish={async (v) => {
+                          try {
+                            await tourApi("member-upsert", {
+                              id: detail.id,
+                              user_id: v.user_id.trim(),
+                              role_preset: v.role_preset,
+                              permissions: v.permissions || [],
+                            });
+                            message.success("成员已保存");
+                            memberForm.resetFields(["user_id"]);
+                            loadMembers();
+                          } catch (err: any) {
+                            message.error(err.message);
+                          }
+                        }}
+                      >
+                        <Row gutter={12}>
+                          <Col xs={24} sm={12}>
+                            <Form.Item
+                              label="用户 ID"
+                              name="user_id"
+                              rules={[{ required: true, message: "请输入用户 ID" }]}
+                            >
+                              <Input placeholder="QQ 号 / OpenID / UUID" />
+                            </Form.Item>
+                          </Col>
+                          <Col xs={24} sm={12}>
+                            <Form.Item label="角色预设" name="role_preset">
+                              <Select
+                                options={Object.keys(membersData?.role_presets || { scorer: [] }).map(
+                                  (k) => ({ value: k, label: k }),
+                                )}
+                                onChange={(preset) => {
+                                  const vals = membersData?.role_presets?.[preset] || [];
+                                  memberForm.setFieldValue("permissions", vals);
+                                }}
+                              />
+                            </Form.Item>
+                          </Col>
+                        </Row>
+                        <Form.Item label="细粒度权限点" name="permissions">
+                          <Checkbox.Group options={ALL_PERMS} />
+                        </Form.Item>
+                        <Button type="primary" htmlType="submit">
+                          保存成员
+                        </Button>
+                      </Form>
+                    </Card>
+                  </Space>
+                ),
+              },
+              {
+                key: "participants",
+                label: "选手与队伍",
+                children: (
+                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                    <Space wrap>
+                      <Text strong>查看阶段：</Text>
+                      <Select
+                        style={{ width: 200 }}
+                        value={partStage}
+                        onChange={(v) => {
+                          setPartStage(v);
+                          setPartPage(1);
+                        }}
+                        options={stages.map((s) => ({
+                          value: s.stage_id,
+                          label: s.name || s.stage_id,
+                        }))}
+                      />
+                    </Space>
+
+                    <Card size="small" title={`队伍列表（${(partData?.teams || []).length}）`}>
+                      <Space wrap>
+                        {(partData?.teams || []).length ? (
+                          partData.teams.map((t: any) => (
+                            <Tag key={t.id} color="geekblue">
+                              {t.name}（{t.code} / #{t.id}）
+                            </Tag>
+                          ))
+                        ) : (
+                          <Text type="secondary">暂无队伍</Text>
+                        )}
+                      </Space>
+                    </Card>
+
+                    <Table
+                      size="small"
+                      rowKey="id"
+                      pagination={false}
+                      scroll={{ x: "max-content" }}
+                      dataSource={partData?.items || []}
+                      columns={[
+                        { title: "ID", dataIndex: "id", width: 70 },
+                        { title: "显示名", dataIndex: "display_name" },
+                        {
+                          title: "QQ / 用户",
+                          dataIndex: "user_id",
+                          render: (v) => v || "未绑定",
+                        },
+                        { title: "赛道", dataIndex: "track_id" },
+                        { title: "队伍 ID", dataIndex: "team_id", render: (v) => v ?? "—" },
+                        { title: "状态", dataIndex: "status", render: (v) => <Tag>{v}</Tag> },
+                        {
+                          title: "阶段选游",
+                          render: (_, p: any) =>
+                            (p.stage_entry?.selected_games || []).join(", ") || "—",
+                        },
+                        {
+                          title: "锁定",
+                          render: (_, p: any) => (p.stage_entry?.locked ? "已锁定" : "未锁"),
+                        },
+                      ]}
+                    />
+
+                    {(partData?.total || 0) > 20 ? (
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <Pagination
+                          current={partPage}
+                          pageSize={20}
+                          total={partData.total}
+                          showSizeChanger={false}
+                          onChange={setPartPage}
+                        />
+                      </div>
+                    ) : null}
+
+                    <Row gutter={[16, 16]}>
+                      <Col xs={24} lg={12}>
+                        <Card size="small" title="新增 / 编辑选手">
+                          <Form
+                            form={partForm}
+                            layout="vertical"
+                            initialValues={{ status: "active", track_id: tracks[0]?.track_id }}
+                            onFinish={async (v) => {
+                              try {
+                                await tourApi("participant-upsert", {
+                                  id: detail.id,
+                                  participant_id: v.participant_id ? Number(v.participant_id) : undefined,
+                                  display_name: v.display_name.trim(),
+                                  user_id: v.user_id?.trim() || null,
+                                  track_id: v.track_id,
+                                  team_id: v.team_id ? Number(v.team_id) : null,
+                                  status: v.status,
+                                });
+                                message.success("选手已保存");
+                                partForm.resetFields(["participant_id", "display_name", "user_id"]);
+                                loadParticipants();
+                              } catch (err: any) {
+                                message.error(err.message);
+                              }
+                            }}
+                          >
+                            <Row gutter={8}>
+                              <Col span={12}>
+                                <Form.Item label="选手 ID（留空新建）" name="participant_id">
+                                  <Input placeholder="留空表示新建" />
+                                </Form.Item>
+                              </Col>
+                              <Col span={12}>
+                                <Form.Item
+                                  label="显示名"
+                                  name="display_name"
+                                  rules={[{ required: true, message: "请输入显示名" }]}
+                                >
+                                  <Input />
+                                </Form.Item>
+                              </Col>
+                              <Col span={12}>
+                                <Form.Item label="绑定用户 ID（可选）" name="user_id">
+                                  <Input />
+                                </Form.Item>
+                              </Col>
+                              <Col span={12}>
+                                <Form.Item label="赛道" name="track_id">
+                                  <Select
+                                    options={tracks.map((t) => ({
+                                      value: t.track_id,
+                                      label: t.name || t.track_id,
+                                    }))}
+                                  />
+                                </Form.Item>
+                              </Col>
+                              <Col span={12}>
+                                <Form.Item label="队伍 ID（可选）" name="team_id">
+                                  <Input />
+                                </Form.Item>
+                              </Col>
+                              <Col span={12}>
+                                <Form.Item label="状态" name="status">
+                                  <Select
+                                    options={[
+                                      { value: "active", label: "active" },
+                                      { value: "withdrawn", label: "withdrawn" },
+                                      { value: "disqualified", label: "disqualified" },
+                                    ]}
+                                  />
+                                </Form.Item>
+                              </Col>
+                            </Row>
+                            <Button type="primary" htmlType="submit">
+                              保存选手
+                            </Button>
+                          </Form>
+                        </Card>
+                      </Col>
+
+                      <Col xs={24} lg={12}>
+                        <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                          <Card size="small" title="新增 / 更新队伍">
+                            <Form
+                              form={teamForm}
+                              layout="inline"
+                              style={{ rowGap: 8 }}
+                              onFinish={async (v) => {
+                                try {
+                                  await tourApi("team-upsert", {
+                                    id: detail.id,
+                                    name: v.name.trim(),
+                                    code: v.code?.trim() || undefined,
+                                  });
+                                  message.success("队伍已保存");
+                                  teamForm.resetFields();
+                                  loadParticipants();
+                                } catch (err: any) {
+                                  message.error(err.message);
+                                }
+                              }}
+                            >
+                              <Form.Item
+                                name="name"
+                                rules={[{ required: true, message: "队名" }]}
+                              >
+                                <Input placeholder="队伍名称" />
+                              </Form.Item>
+                              <Form.Item name="code">
+                                <Input placeholder="队伍代码（可选）" />
+                              </Form.Item>
+                              <Button type="primary" htmlType="submit">
+                                保存队伍
+                              </Button>
+                            </Form>
+                          </Card>
+
+                          <Card size="small" title="快捷绑定身份 / 阶段选游">
+                            <Form
+                              form={bindForm}
+                              layout="inline"
+                              style={{ rowGap: 8, marginBottom: 12 }}
+                              onFinish={async (v) => {
+                                try {
+                                  await tourApi("participant-bind", {
+                                    id: detail.id,
+                                    participant_id: Number(v.participant_id),
+                                    user_id: v.user_id?.trim() || null,
+                                  });
+                                  message.success("身份绑定已更新");
+                                  loadParticipants();
+                                } catch (err: any) {
+                                  message.error(err.message);
+                                }
+                              }}
+                            >
+                              <Form.Item
+                                name="participant_id"
+                                rules={[{ required: true, message: "选手 ID" }]}
+                              >
+                                <Input style={{ width: 100 }} placeholder="选手 ID" />
+                              </Form.Item>
+                              <Form.Item name="user_id">
+                                <Input placeholder="QQ/OpenID（留空解绑）" />
+                              </Form.Item>
+                              <Button htmlType="submit">更新绑定</Button>
+                            </Form>
+
+                            <Divider style={{ margin: "10px 0" }} />
+
+                            <Form
+                              form={entryForm}
+                              layout="vertical"
+                              initialValues={{ lock: false }}
+                              onFinish={async (v) => {
+                                try {
+                                  await tourApi("stage-entry-update", {
+                                    id: detail.id,
+                                    stage_id: partStage,
+                                    participant_id: Number(v.participant_id),
+                                    selected_games: splitList(v.selected_games),
+                                    track_id: v.track_id || null,
+                                    lock: Boolean(v.lock),
+                                  });
+                                  message.success("阶段选游已更新");
+                                  loadParticipants();
+                                } catch (err: any) {
+                                  message.error(err.message);
+                                }
+                              }}
+                            >
+                              <Row gutter={8}>
+                                <Col span={8}>
+                                  <Form.Item
+                                    label="选手 ID"
+                                    name="participant_id"
+                                    rules={[{ required: true }]}
+                                  >
+                                    <Input />
+                                  </Form.Item>
+                                </Col>
+                                <Col span={16}>
+                                  <Form.Item label="所选游戏（逗号分隔）" name="selected_games">
+                                    <Input placeholder="例如 g1, g2, g3" />
+                                  </Form.Item>
+                                </Col>
+                              </Row>
+                              <Space>
+                                <Form.Item name="lock" valuePropName="checked" noStyle>
+                                  <Checkbox>锁定选游</Checkbox>
+                                </Form.Item>
+                                <Button htmlType="submit">保存选游</Button>
+                              </Space>
+                            </Form>
+                          </Card>
+                        </Space>
+                      </Col>
+                    </Row>
+                  </Space>
+                ),
+              },
+              {
+                key: "scoring",
+                label: "录分与审计",
+                children: (
+                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                    <Card size="small" title="录分预览 / 提交 / 强改">
+                      <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                        <Row gutter={[12, 12]}>
+                          <Col xs={24} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={scoreStage}
+                              onChange={setScoreStage}
+                              options={stages.map((s) => ({
+                                value: s.stage_id,
+                                label: s.name || s.stage_id,
+                              }))}
+                            />
+                          </Col>
+                          <Col xs={24} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              placeholder="选择选手"
+                              value={scoreParticipantId}
+                              onChange={setScoreParticipantId}
+                              options={scoreParticipants.map((p) => ({
+                                value: p.id,
+                                label: `#${p.id} · ${p.display_name}`,
+                              }))}
+                            />
+                          </Col>
+                          <Col xs={24} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={scoreGame}
+                              onChange={setScoreGame}
+                              options={games.map((g) => ({
+                                value: g.game_id,
+                                label: g.name || g.game_id,
+                              }))}
+                            />
+                          </Col>
+                          <Col xs={24} sm={6}>
+                            <Select
+                              style={{ width: "100%" }}
+                              value={scoreTask}
+                              onChange={setScoreTask}
+                              options={scoreTasks.map((t) => ({
+                                value: t.task_id,
+                                label: t.title || t.task_id,
+                              }))}
+                            />
+                          </Col>
+                        </Row>
+
+                        <Row gutter={[12, 12]}>
+                          {activeInputFields.map((f) => (
+                            <Col xs={24} sm={8} key={f.key}>
+                              <Text type="secondary" style={{ fontSize: 12, display: "block" }}>
+                                {f.label || f.key}
+                              </Text>
+                              {f.field_type === "enum" ? (
+                                <Select
+                                  style={{ width: "100%", marginTop: 4 }}
+                                  value={scorePayload[f.key]}
+                                  onChange={(v) =>
+                                    setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                  }
+                                  options={(f.options || []).map((o: string) => ({
+                                    value: o,
+                                    label: o,
+                                  }))}
+                                />
+                              ) : f.field_type === "boolean" ? (
+                                <Switch
+                                  style={{ marginTop: 8 }}
+                                  checked={Boolean(scorePayload[f.key])}
+                                  onChange={(v) =>
+                                    setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                  }
+                                />
+                              ) : (
+                                <InputNumber
+                                  style={{ width: "100%", marginTop: 4 }}
+                                  value={scorePayload[f.key]}
+                                  onChange={(v) =>
+                                    setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                  }
+                                />
+                              )}
+                            </Col>
+                          ))}
+                        </Row>
+
+                        <Row gutter={12} align="middle">
+                          <Col xs={24} sm={14}>
+                            <Input
+                              placeholder="强改原因（仅强改时必填）"
+                              value={overrideReason}
+                              onChange={(e) => setOverrideReason(e.target.value)}
+                            />
+                          </Col>
+                          <Col xs={24} sm={10}>
+                            <Checkbox
+                              checked={overrideLock}
+                              onChange={(e) => setOverrideLock(e.target.checked)}
+                            >
+                              强改后锁定记录（防止自动同步覆盖）
+                            </Checkbox>
+                          </Col>
+                        </Row>
+
+                        <Space wrap>
+                          <Button
+                            onClick={async () => {
+                              try {
+                                const res = await tourApi("score-preview", scoreRequestBody());
+                                setScorePreview(res);
+                              } catch (err: any) {
+                                message.error(err.message);
+                              }
+                            }}
+                          >
+                            试算预览
+                          </Button>
+                          <Button
+                            type="primary"
+                            onClick={async () => {
+                              try {
+                                const res = await tourApi<any>("score-submit", scoreRequestBody());
+                                message.success(
+                                  `已提交：总分 ${res.total_points}，剩余更新 ${res.remaining_quota_after ?? "不限"}`,
+                                );
+                                setScorePreview(res);
+                                loadScoresAndLogs();
+                              } catch (err: any) {
+                                message.error(err.message);
+                              }
+                            }}
+                          >
+                            提交成绩
+                          </Button>
+                          <Button
+                            danger
+                            onClick={async () => {
+                              if (!overrideReason.trim()) {
+                                message.warning("请填写强改原因");
+                                return;
+                              }
+                              try {
+                                const res = await tourApi<any>("score-override", {
+                                  ...scoreRequestBody(),
+                                  reason: overrideReason.trim(),
+                                  lock_record: overrideLock,
+                                });
+                                message.success(`强改完成：总分 ${res.total_points}`);
+                                setScorePreview(res);
+                                loadScoresAndLogs();
+                              } catch (err: any) {
+                                message.error(err.message);
+                              }
+                            }}
+                          >
+                            管理员强改
+                          </Button>
+                        </Space>
+
+                        {scorePreview ? (
+                          <Alert
+                            type="info"
+                            message={`结果总分：${scorePreview.total_points}`}
+                            description={
+                              <pre className="dr-pre">
+                                {JSON.stringify(scorePreview, null, 2)}
+                              </pre>
+                            }
+                          />
+                        ) : null}
+                      </Space>
+                    </Card>
+
+                    <Card size="small" title="有效成绩记录">
+                      <Table
+                        size="small"
+                        rowKey="id"
+                        pagination={false}
+                        scroll={{ x: "max-content" }}
+                        dataSource={scoresData?.items || []}
+                        columns={[
+                          { title: "ID", dataIndex: "id", width: 65 },
+                          { title: "选手 ID", dataIndex: "participant_id" },
+                          { title: "游戏 / 课题", render: (_, r: any) => `${r.game_id} / ${r.task_id}` },
+                          { title: "总分", dataIndex: "total_points" },
+                          {
+                            title: "锁定",
+                            dataIndex: "locked_by_override",
+                            render: (v) => (v ? <Tag color="orange">已锁</Tag> : "—"),
+                          },
+                          {
+                            title: "操作",
+                            render: (_, r: any) => (
+                              <Button
+                                size="small"
+                                danger
+                                onClick={() => {
+                                  setVoidModal(r);
+                                  setVoidReason("");
+                                }}
+                              >
+                                作废
+                              </Button>
+                            ),
+                          },
+                        ]}
+                      />
+                      {(scoresData?.total || 0) > 20 ? (
+                        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+                          <Pagination
+                            current={scorePage}
+                            pageSize={20}
+                            total={scoresData.total}
+                            showSizeChanger={false}
+                            onChange={setScorePage}
+                          />
+                        </div>
+                      ) : null}
+                    </Card>
+
+                    <Card size="small" title="成绩审计流水">
+                      <Table
+                        size="small"
+                        rowKey="id"
+                        pagination={false}
+                        scroll={{ x: "max-content" }}
+                        dataSource={logsData?.items || []}
+                        columns={[
+                          { title: "流水 ID", dataIndex: "id", width: 75 },
+                          { title: "动作", dataIndex: "action", render: (v) => <Tag>{v}</Tag> },
+                          { title: "选手", dataIndex: "participant_id" },
+                          { title: "游戏 / 课题", render: (_, r: any) => `${r.game_id} / ${r.task_id}` },
+                          { title: "新总分", dataIndex: "new_total_points" },
+                          { title: "操作人", dataIndex: "actor_user_id" },
+                          { title: "原因", dataIndex: "reason", render: (v) => v || "—" },
+                        ]}
+                      />
+                      {(logsData?.total || 0) > 20 ? (
+                        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+                          <Pagination
+                            current={logPage}
+                            pageSize={20}
+                            total={logsData.total}
+                            showSizeChanger={false}
+                            onChange={setLogPage}
+                          />
+                        </div>
+                      ) : null}
+                    </Card>
+                  </Space>
+                ),
+              },
+              {
+                key: "rankings",
+                label: "榜单与同步",
+                children: (
+                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                    <Card
+                      size="small"
+                      title="实时榜单"
+                      extra={
+                        <Space>
+                          <Select
+                            style={{ width: 200 }}
+                            value={rankingId}
+                            onChange={setRankingId}
+                            options={boards.map((b) => ({
+                              value: b.leaderboard_id,
+                              label: b.title || b.leaderboard_id,
+                            }))}
+                          />
+                          <Button icon={<ReloadOutlined />} onClick={loadRanking}>
+                            刷新榜单
+                          </Button>
+                        </Space>
+                      }
+                    >
+                      <Table<any>
+                        size="small"
+                        pagination={false}
+                        rowKey={(r, i) => `${r.participant_id || r.team_id || i}`}
+                        dataSource={rankingData?.rows || []}
+                        columns={[
+                          { title: "名次", dataIndex: "rank", width: 70 },
+                          { title: "选手 / 队伍", dataIndex: "display_name" },
+                          { title: "总分", dataIndex: "total_points" },
+                          { title: "曲数", dataIndex: "task_count" },
+                          {
+                            title: "晋级线",
+                            dataIndex: "above_cutoff",
+                            render: (v) => (v ? <Tag color="success">晋级区内</Tag> : "—"),
+                          },
+                        ]}
+                      />
+                    </Card>
+
+                    <Card
+                      size="small"
+                      title={
+                        <Space>
+                          <SyncOutlined />
+                          <span>外置自动拉分同步</span>
+                        </Space>
+                      }
+                    >
+                      <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                        <Space wrap>
+                          <Select
+                            style={{ width: 180 }}
+                            value={syncStage}
+                            onChange={setSyncStage}
+                            options={stages.map((s) => ({
+                              value: s.stage_id,
+                              label: s.name || s.stage_id,
+                            }))}
+                          />
+                          <Input
+                            style={{ width: 240 }}
+                            placeholder="指定游戏 ID（逗号分隔，留空全部）"
+                            value={syncGames}
+                            onChange={(e) => setSyncGames(e.target.value)}
+                          />
+                          <Button
+                            onClick={async () => {
+                              try {
+                                const res = await tourApi("sync-preview", {
+                                  id: detail.id,
+                                  stage_id: syncStage,
+                                  game_ids: splitList(syncGames).length
+                                    ? splitList(syncGames)
+                                    : undefined,
+                                });
+                                setSyncSummary(res);
+                              } catch (err: any) {
+                                message.error(err.message);
+                              }
+                            }}
+                          >
+                            Dry-run 预览
+                          </Button>
+                          <Popconfirm
+                            title="确认执行外置同步？"
+                            onConfirm={async () => {
+                              try {
+                                const res = await tourApi("sync-apply", {
+                                  id: detail.id,
+                                  stage_id: syncStage,
+                                  game_ids: splitList(syncGames).length
+                                    ? splitList(syncGames)
+                                    : undefined,
+                                });
+                                setSyncSummary(res);
+                                message.success("同步已完成");
+                                loadRanking();
+                              } catch (err: any) {
+                                message.error(err.message);
+                              }
+                            }}
+                          >
+                            <Button type="primary">执行同步</Button>
+                          </Popconfirm>
+                        </Space>
+                        {syncSummary ? (
+                          <pre className="dr-pre">{JSON.stringify(syncSummary, null, 2)}</pre>
+                        ) : null}
+                      </Space>
+                    </Card>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      )}
+
+      <Drawer
+        title="新建赛事"
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        width={920}
+        extra={
+          <Button
+            type="primary"
+            loading={creating}
+            onClick={() => createForm.submit()}
+          >
+            创建赛事
+          </Button>
+        }
+      >
+        <Form form={createForm} layout="vertical" onFinish={handleCreateSubmit}>
+          <Row gutter={12}>
+            <Col xs={24} sm={12}>
+              <Form.Item
+                label="短码 (slug)"
+                name="slug"
+                rules={[{ required: true, message: "请输入短码" }]}
+              >
+                <Input placeholder="例如 spring-cup-2026" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12}>
+              <Form.Item
+                label="赛事名称"
+                name="name"
+                rules={[{ required: true, message: "请输入名称" }]}
+              >
+                <Input placeholder="例如 2026 春季音游杯" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={8}>
+              <Form.Item label="可见性" name="visibility_mode">
+                <Select
+                  options={[
+                    { value: "public", label: "公开" },
+                    { value: "groups", label: "指定群" },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={8}>
+              <Form.Item label="时区" name="timezone">
+                <Input />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={8}>
+              <Form.Item label="允许群号（逗号分隔）" name="allowed_group_ids">
+                <Input />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item label="简介" name="description">
+            <Input.TextArea rows={2} />
+          </Form.Item>
+          <Divider orientation="left">赛事规则配置</Divider>
+          <RuleSchemaEditor
+            schema={rulesSchema}
+            schemaLoading={schemaLoading}
+            schemaError={schemaError}
+            value={createRuleSpec}
+            onChange={setCreateRuleSpec}
+            template={TEMPLATE_8_PICK_3}
+          />
+        </Form>
+      </Drawer>
+
+      <Modal
+        title={voidModal ? `作废成绩记录 #${voidModal.id}` : "作废成绩"}
+        open={Boolean(voidModal)}
+        onCancel={() => setVoidModal(null)}
+        onOk={async () => {
+          if (!voidReason.trim()) {
+            message.warning("请填写作废原因");
+            return;
+          }
+          try {
+            await tourApi("score-void", {
+              id: detail.id,
+              score_record_id: voidModal.id,
+              reason: voidReason.trim(),
+            });
+            message.success("成绩已作废");
+            setVoidModal(null);
+            loadScoresAndLogs();
+          } catch (err: any) {
+            message.error(err.message);
+          }
+        }}
+      >
+        <Input.TextArea
+          rows={3}
+          value={voidReason}
+          onChange={(e) => setVoidReason(e.target.value)}
+          placeholder="请输入作废原因"
+        />
+      </Modal>
+    </Space>
+  );
+};

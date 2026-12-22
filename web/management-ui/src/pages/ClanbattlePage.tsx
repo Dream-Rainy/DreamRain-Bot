@@ -1,0 +1,1229 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Alert,
+  App as AntdApp,
+  Badge,
+  Button,
+  Card,
+  Col,
+  Descriptions,
+  Drawer,
+  Empty,
+  Form,
+  Input,
+  Modal,
+  Pagination,
+  Popconfirm,
+  Progress,
+  Row,
+  Select,
+  Space,
+  Spin,
+  Statistic,
+  Switch,
+  Table,
+  Tabs,
+  Tag,
+  Timeline,
+  Typography,
+} from "antd";
+import {
+  ReloadOutlined,
+  SearchOutlined,
+  SettingOutlined,
+  TeamOutlined,
+} from "@ant-design/icons";
+import { apiRequest, formatDateTime, formatNumber } from "../api/client";
+import type { Profile } from "../types";
+
+const { Text } = Typography;
+
+type ClanView = "panel" | "ranges" | "boss" | "people" | "records" | "settings";
+
+const CLAN_TABS: { key: ClanView; label: string }[] = [
+  { key: "panel", label: "出刀面板" },
+  { key: "ranges", label: "伤害分布" },
+  { key: "boss", label: "Boss 进度" },
+  { key: "people", label: "成员管理" },
+  { key: "records", label: "出刀记录" },
+  { key: "settings", label: "群设置" },
+];
+
+const STATE_LABELS: Record<string, { text: string; color: string }> = {
+  bound: { text: "已关联", color: "success" },
+  unbound: { text: "未绑定", color: "default" },
+  invalid: { text: "失效关联", color: "warning" },
+  conflict: { text: "关联冲突", color: "error" },
+};
+
+const KIND_TEXT = (value: any): string =>
+  value === 0 ? "完整刀" : value === 1 ? "尾刀" : value === 0.5 ? "补偿刀" : "待核验";
+
+const SOURCE_TEXT = (row: any): string =>
+  row?.carry_source_id
+    ? `#${row.carry_source_id}`
+    : row?.manual_source
+      ? `人工指定 #${row.manual_source}（待核验）`
+      : "待核验 / 未使用";
+
+interface ClanbattlePageProps {
+  profile: Profile;
+}
+
+export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
+  const { message } = AntdApp.useApp();
+  const groups = profile.groups || [];
+  const [groupId, setGroupId] = useState<string>(groups[0]?.id ? String(groups[0].id) : "");
+  const [manualGroup, setManualGroup] = useState<string>(groups[0]?.id ? String(groups[0].id) : "");
+  const [view, setView] = useState<ClanView>("panel");
+  const [offset, setOffset] = useState(0);
+  const [filters, setFilters] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState<any>(null);
+  const [error, setError] = useState<string>("");
+  const [refreshedAt, setRefreshedAt] = useState<string>("");
+
+  // Settings form state
+  const [settingsDraft, setSettingsDraft] = useState<{ broadcast: boolean; rankline: boolean }>({
+    broadcast: false,
+    rankline: false,
+  });
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // People link modal
+  const [linkRow, setLinkRow] = useState<any>(null);
+  const [linkForm] = Form.useForm();
+  const [linkSubmitting, setLinkSubmitting] = useState(false);
+
+  // Record detail drawer
+  const [recordDetail, setRecordDetail] = useState<any>(null);
+  const [recordLoading, setRecordLoading] = useState(false);
+  const [corrFlag, setCorrFlag] = useState<string>("auto");
+  const [corrSource, setCorrSource] = useState<string>("");
+  const [corrReason, setCorrReason] = useState<string>("");
+  const [corrPreview, setCorrPreview] = useState<any>(null);
+  const [corrPreviewing, setCorrPreviewing] = useState(false);
+  const [corrSaving, setCorrSaving] = useState(false);
+
+  useEffect(() => {
+    if (!groupId && groups.length > 0) {
+      const first = String(groups[0].id);
+      setGroupId(first);
+      setManualGroup(first);
+    }
+  }, [groups, groupId]);
+
+  const buildQuery = useCallback(
+    (path: string, extraFilters?: Record<string, string>, customOffset?: number) => {
+      const params = new URLSearchParams({
+        group: groupId,
+        offset: String(customOffset ?? offset),
+        limit: "30",
+      });
+      if (extraFilters) {
+        for (const [k, v] of Object.entries(extraFilters)) {
+          if (v) params.set(k, v);
+        }
+      }
+      return `clanbattle/${path}?${params.toString()}`;
+    },
+    [groupId, offset],
+  );
+
+  const load = useCallback(async () => {
+    if (!groupId.trim()) return;
+    setLoading(true);
+    setError("");
+    try {
+      const activeFilters = view === "people" || view === "records" ? filters : undefined;
+      const res = await apiRequest<any>(buildQuery(view, activeFilters));
+      setData(res);
+      if (view === "settings" && res.settings) {
+        setSettingsDraft({
+          broadcast: Boolean(res.settings.broadcast),
+          rankline: Boolean(res.settings.rankline),
+        });
+      }
+      setRefreshedAt(
+        new Date().toLocaleTimeString("zh-CN", {
+          timeZone: "Asia/Shanghai",
+          hour12: false,
+        }),
+      );
+    } catch (err: any) {
+      setError(err.message || "加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [groupId, view, filters, buildQuery]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const handleGroupSwitch = (next: string) => {
+    const clean = next.trim();
+    setGroupId(clean);
+    setManualGroup(clean);
+    setOffset(0);
+    setData(null);
+  };
+
+  const handleSaveSettings = async () => {
+    if (!data?.settings) return;
+    setSavingSettings(true);
+    try {
+      await apiRequest(buildQuery("settings"), {
+        expected: data.settings,
+        changes: settingsDraft,
+      });
+      message.success("群设置已保存");
+      await load();
+    } catch (err: any) {
+      message.error(err.message);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const openLinkModal = (row: any) => {
+    setLinkRow(row);
+    linkForm.setFieldsValue({
+      identifier: data?.editable ? row.user_uuids?.[0] || data?.actor || "" : data?.actor || "",
+      uid: /^[0-9]+$/.test(String(row.pcrid || "")) ? String(row.pcrid) : "",
+    });
+  };
+
+  const handleLinkSubmit = async (values: { identifier: string; uid: string }) => {
+    if (!data) return;
+    setLinkSubmitting(true);
+    try {
+      const identifier = values.identifier.trim();
+      const field = /^[0-9]+$/.test(identifier) ? "qq" : "user_uuid";
+      const res = await apiRequest<{ message?: string }>(buildQuery("people/link"), {
+        period_id: data.period_id,
+        expected: data.version,
+        [field]: identifier,
+        uid: values.uid.trim(),
+      });
+      message.success(res.message || "关联已保存");
+      setLinkRow(null);
+      await load();
+    } catch (err: any) {
+      message.error(err.message);
+    } finally {
+      setLinkSubmitting(false);
+    }
+  };
+
+  const handleUnlink = async (uuid: string) => {
+    if (!data) return;
+    try {
+      await apiRequest(buildQuery("people/link"), {
+        period_id: data.period_id,
+        expected: data.version,
+        user_uuid: uuid,
+        uid: null,
+      });
+      message.success("已解除关联");
+      await load();
+    } catch (err: any) {
+      message.error(err.message);
+    }
+  };
+
+  const handleDeleteQueue = async (entry: any) => {
+    if (!data) return;
+    try {
+      await apiRequest(buildQuery("queues/delete"), {
+        period_id: data.period_id,
+        id: entry.id,
+        kind: entry.kind,
+        expected: entry.expected,
+      });
+      message.success("登记已清理");
+      await load();
+    } catch (err: any) {
+      message.error(err.message);
+    }
+  };
+
+  const openRecordDrawer = async (id: number) => {
+    setRecordLoading(true);
+    setCorrPreview(null);
+    setCorrReason("");
+    setRecordDetail({ loading: true, id });
+    try {
+      const details = await apiRequest<any>(buildQuery(`records/${id}`));
+      const row = details.record;
+      const flagMap: Record<number, string> = { 0: "full", 1: "tail", 0.5: "comp" };
+      const initialFlag =
+        row.manual_flag !== null
+          ? flagMap[row.manual_flag] || "auto"
+          : flagMap[row.flag] || "auto";
+      setCorrFlag(initialFlag);
+      setCorrSource(row.manual_source ? String(row.manual_source) : "");
+      setRecordDetail(details);
+    } catch (err: any) {
+      message.error(err.message);
+      setRecordDetail(null);
+    } finally {
+      setRecordLoading(false);
+    }
+  };
+
+  const handlePreviewCorrection = async () => {
+    if (!recordDetail?.record) return;
+    if (!corrReason.trim()) {
+      message.warning("请填写修正原因");
+      return;
+    }
+    setCorrPreviewing(true);
+    try {
+      const preview = await apiRequest<any>(
+        buildQuery(`records/${recordDetail.record.id}/preview`),
+        {
+          period_id: recordDetail.period_id,
+          flag: corrFlag,
+          source_id: corrFlag === "comp" && corrSource ? Number(corrSource) : null,
+          reason: corrReason.trim(),
+        },
+      );
+      setCorrPreview(preview);
+    } catch (err: any) {
+      setCorrPreview(null);
+      message.error(err.message);
+    } finally {
+      setCorrPreviewing(false);
+    }
+  };
+
+  const handleSaveCorrection = async () => {
+    if (!recordDetail?.record || !corrPreview) return;
+    setCorrSaving(true);
+    try {
+      await apiRequest(buildQuery(`records/${recordDetail.record.id}/save`), {
+        period_id: recordDetail.period_id,
+        flag: corrFlag,
+        source_id: corrFlag === "comp" && corrSource ? Number(corrSource) : null,
+        reason: corrReason.trim(),
+        expected: corrPreview.version,
+      });
+      message.success("修正已保存，相关刀型与补偿库存已重算");
+      setRecordDetail(null);
+      setCorrPreview(null);
+      await load();
+    } catch (err: any) {
+      message.error(err.message);
+      setCorrPreview(null);
+    } finally {
+      setCorrSaving(false);
+    }
+  };
+
+  const renderReportCell = (value: any) => {
+    if (value === null || value === undefined) return "—";
+    if (typeof value !== "object") return <span style={{ whiteSpace: "pre-line" }}>{String(value)}</span>;
+    if (value.type === "knife") {
+      return (
+        <div style={{ textAlign: "center", minWidth: 64 }}>
+          <div
+            style={{
+              fontWeight: 700,
+              fontSize: 16,
+              borderRadius: 6,
+              padding: "3px 6px",
+              color: value.color,
+              background: value.background || "transparent",
+            }}
+          >
+            {value.text}
+          </div>
+          {value.detail ? (
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              {value.detail}
+            </Text>
+          ) : null}
+        </div>
+      );
+    }
+    if (value.type === "tags") {
+      return (
+        <Space wrap size={[4, 4]}>
+          {(value.items || []).map((name: string, i: number) => (
+            <Tag
+              key={`${name}-${i}`}
+              style={{
+                color: value.filled ? "#fff" : value.color,
+                background: value.filled ? value.color : "transparent",
+                borderColor: value.color,
+              }}
+            >
+              {name}
+            </Tag>
+          ))}
+        </Space>
+      );
+    }
+    if (value.type === "hp") {
+      const pct = Math.max(0, Math.min(100, Math.round((value.ratio || 0) * 100)));
+      return (
+        <div style={{ minWidth: 160 }}>
+          <Text strong style={{ fontSize: 13 }}>
+            {value.label}
+          </Text>
+          <Progress
+            percent={pct}
+            showInfo={false}
+            size="small"
+            strokeColor={value.color}
+            style={{ margin: "2px 0" }}
+          />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            {value.caption}
+          </Text>
+        </div>
+      );
+    }
+    return String(value);
+  };
+
+  const renderReportView = () => {
+    const report = data?.report;
+    if (!report) return <Empty description="暂无数据" />;
+    return (
+      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        {report.cards?.length ? (
+          <Row gutter={[12, 12]}>
+            {report.cards.map(([val, label]: [any, string], idx: number) => (
+              <Col xs={12} sm={8} md={6} lg={4} key={idx}>
+                <Card size="small">
+                  <Statistic title={label} value={val} />
+                </Card>
+              </Col>
+            ))}
+          </Row>
+        ) : null}
+
+        {report.columns ? (
+          <Row gutter={[12, 12]}>
+            {report.columns.map((col: any, idx: number) => (
+              <Col xs={24} sm={12} lg={8} xl={4} key={idx} style={{ flex: "1 0 210px" }}>
+                <Card
+                  size="small"
+                  title={col.title}
+                  extra={
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {col.subtitle}
+                    </Text>
+                  }
+                >
+                  {col.groups?.length ? (
+                    <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                      {col.groups.map((grp: any, gi: number) => (
+                        <Card
+                          key={gi}
+                          size="small"
+                          style={{
+                            borderLeft: `3px solid ${
+                              ["#2b5ce6", "#4d78e8", "#7497ec", "#9db6f0"][gi] || "#2b5ce6"
+                            }`,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              marginBottom: 6,
+                              fontWeight: 600,
+                            }}
+                          >
+                            <span>{grp.range}</span>
+                            <Text type="secondary">{grp.count}人</Text>
+                          </div>
+                          {(grp.members || []).map(([name, cnt]: [string, number], mi: number) => (
+                            <div
+                              key={mi}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                fontSize: 12,
+                                padding: "2px 0",
+                              }}
+                            >
+                              <span>{name}</span>
+                              <Text type="secondary">{cnt}刀</Text>
+                            </div>
+                          ))}
+                        </Card>
+                      ))}
+                    </Space>
+                  ) : (
+                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无样本" />
+                  )}
+                </Card>
+              </Col>
+            ))}
+          </Row>
+        ) : null}
+
+        {(report.sections || []).map(
+          ([title, cols, rows]: [string, string[], any[][]], sIdx: number) => (
+            <Card key={sIdx} size="small" title={title || undefined}>
+              <Table
+                size="small"
+                pagination={false}
+                scroll={{ x: "max-content" }}
+                rowKey={(_, idx) => `${sIdx}-${idx}`}
+                columns={cols.map((colTitle, ci) => ({
+                  title: colTitle,
+                  key: `c-${ci}`,
+                  render: (_: any, row: any[]) => renderReportCell(row[ci]),
+                }))}
+                dataSource={rows || []}
+                locale={{ emptyText: "暂无记录" }}
+              />
+            </Card>
+          ),
+        )}
+      </Space>
+    );
+  };
+
+  const renderPeopleView = () => {
+    const items = data?.items || [];
+    return (
+      <Space direction="vertical" size={14} style={{ width: "100%" }}>
+        <Card size="small">
+          <Space wrap>
+            <Input
+              allowClear
+              placeholder="搜索成员名 / ID"
+              prefix={<SearchOutlined />}
+              style={{ width: 200 }}
+              value={filters.q || ""}
+              onChange={(e) => setFilters((f) => ({ ...f, q: e.target.value }))}
+              onPressEnter={() => {
+                setOffset(0);
+                load();
+              }}
+            />
+            <Select
+              style={{ width: 160 }}
+              value={filters.state || ""}
+              onChange={(val) => {
+                setOffset(0);
+                setFilters((f) => ({ ...f, state: val }));
+              }}
+              options={[
+                { value: "", label: "全部成员状态" },
+                { value: "unbound", label: "未绑定" },
+                { value: "invalid", label: "失效关联" },
+                { value: "conflict", label: "关联冲突" },
+                { value: "pending", label: "刀型待核验" },
+                { value: "queue", label: "有登记" },
+              ]}
+            />
+            <Button
+              type="primary"
+              onClick={() => {
+                setOffset(0);
+                load();
+              }}
+            >
+              筛选
+            </Button>
+            <Text type="secondary">
+              第 {data?.period_id ?? "—"} 期 · 共 {data?.total ?? 0} 条（关联维护不会改变游戏名册）
+            </Text>
+          </Space>
+        </Card>
+
+        <Table
+          size="small"
+          scroll={{ x: "max-content" }}
+          pagination={false}
+          rowKey={(r, i) => `${r.pcrid || "row"}-${i}`}
+          dataSource={items}
+          columns={[
+            {
+              title: "成员 / 游戏 ID",
+              key: "name",
+              render: (_, row) => (
+                <div>
+                  <Text strong>{row.name}</Text>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {row.pcrid}
+                    </Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "成员关联",
+              key: "state",
+              render: (_, row) => {
+                const st = STATE_LABELS[row.state] || { text: row.state, color: "default" };
+                return (
+                  <Space direction="vertical" size={2}>
+                    <Tag color={st.color}>{st.text}</Tag>
+                    {row.display_name && row.display_name !== row.name ? (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {row.display_name}
+                      </Text>
+                    ) : null}
+                    {(row.user_uuids || []).map((id: string) => (
+                      <Text key={id} type="secondary" className="dr-mono" style={{ fontSize: 11 }}>
+                        {id}
+                      </Text>
+                    ))}
+                    {(row.qq || []).map((qq: string) => (
+                      <Text key={qq} type="secondary" style={{ fontSize: 12 }}>
+                        QQ {qq}
+                      </Text>
+                    ))}
+                  </Space>
+                );
+              },
+            },
+            {
+              title: "今日折算 / 补偿",
+              key: "daily",
+              render: (_, row) => (
+                <Space direction="vertical" size={2}>
+                  <Text strong>{row.knife_label}</Text>
+                  {row.normal_starts ? (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      普通挑战{" "}
+                      {row.normal_starts[0] === row.normal_starts[1]
+                        ? row.normal_starts[0]
+                        : `${row.normal_starts[0]}～${row.normal_starts[1]}`}
+                      /3
+                    </Text>
+                  ) : null}
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {(row.inventory || []).filter((v: string) => v !== "—").join("；") || "—"}
+                  </Text>
+                </Space>
+              ),
+            },
+            {
+              title: "当前登记",
+              key: "regs",
+              render: (_, row) =>
+                row.registrations?.length ? (
+                  <Space direction="vertical" size={6}>
+                    {row.registrations.map((entry: any) => (
+                      <Space key={`${entry.kind}-${entry.id}`} size={6} wrap>
+                        <Tag color="blue">
+                          {entry.boss}王 ·{" "}
+                          {({ apply: "申请", tree: "挂树", subscribe: "预约" } as any)[
+                            entry.kind
+                          ] || entry.kind}
+                        </Tag>
+                        <Text style={{ fontSize: 12 }}>
+                          {[entry.display_name, entry.description || entry.text || "无留言", entry.status]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </Text>
+                        {data?.editable ? (
+                          <Popconfirm
+                            title={`清理 ${row.name} 的 ${entry.boss}王登记？`}
+                            onConfirm={() => handleDeleteQueue(entry)}
+                          >
+                            <Button size="small" danger type="link">
+                              清理
+                            </Button>
+                          </Popconfirm>
+                        ) : null}
+                      </Space>
+                    ))}
+                  </Space>
+                ) : (
+                  "—"
+                ),
+            },
+            {
+              title: "操作",
+              key: "ops",
+              render: (_, row) => {
+                const canLink =
+                  ((row.user_uuids || []).length > 0 ||
+                    (row.state === "unbound" && row.pcrid !== "—")) &&
+                  (data?.editable ||
+                    row.state === "unbound" ||
+                    (row.user_uuids || []).includes(data?.actor));
+                return (
+                  <Space wrap size={4}>
+                    {canLink ? (
+                      <Button size="small" onClick={() => openLinkModal(row)}>
+                        关联
+                      </Button>
+                    ) : null}
+                    {(row.user_uuids || []).map((uuid: string) =>
+                      data?.editable || uuid === data?.actor ? (
+                        <Popconfirm
+                          key={uuid}
+                          title={`解除 ${row.name} ↔ ${uuid} 关联？`}
+                          onConfirm={() => handleUnlink(uuid)}
+                        >
+                          <Button size="small" danger>
+                            解绑
+                          </Button>
+                        </Popconfirm>
+                      ) : null,
+                    )}
+                    {/^[0-9]+$/.test(String(row.pcrid || "")) ? (
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() => {
+                          setView("records");
+                          setOffset(0);
+                          setFilters({ pcrid: String(row.pcrid) });
+                        }}
+                      >
+                        查看出刀
+                      </Button>
+                    ) : null}
+                  </Space>
+                );
+              },
+            },
+          ]}
+        />
+      </Space>
+    );
+  };
+
+  const renderRecordsView = () => {
+    const items = data?.items || [];
+    return (
+      <Space direction="vertical" size={14} style={{ width: "100%" }}>
+        <Card size="small">
+          <Space wrap>
+            <Input
+              allowClear
+              placeholder="搜索成员"
+              style={{ width: 150 }}
+              value={filters.q || ""}
+              onChange={(e) => setFilters((f) => ({ ...f, q: e.target.value }))}
+            />
+            <Input
+              allowClear
+              placeholder="游戏 ID"
+              style={{ width: 140 }}
+              value={filters.pcrid || ""}
+              onChange={(e) => setFilters((f) => ({ ...f, pcrid: e.target.value }))}
+            />
+            <Select
+              style={{ width: 120 }}
+              value={filters.day || ""}
+              onChange={(v) => setFilters((f) => ({ ...f, day: v }))}
+              options={[
+                { value: "", label: "全部活动日" },
+                ...[1, 2, 3, 4, 5].map((d) => ({ value: String(d), label: `第${d}天` })),
+              ]}
+            />
+            <Select
+              style={{ width: 110 }}
+              value={filters.boss || ""}
+              onChange={(v) => setFilters((f) => ({ ...f, boss: v }))}
+              options={[
+                { value: "", label: "全部王" },
+                ...[1, 2, 3, 4, 5].map((b) => ({ value: String(b), label: `${b}王` })),
+              ]}
+            />
+            <Select
+              style={{ width: 130 }}
+              value={filters.kind || ""}
+              onChange={(v) => setFilters((f) => ({ ...f, kind: v }))}
+              options={[
+                { value: "", label: "全部刀型" },
+                { value: "pending", label: "待核验" },
+                { value: "manual", label: "人工修正" },
+                { value: "full", label: "完整刀" },
+                { value: "tail", label: "尾刀" },
+                { value: "comp", label: "补偿刀" },
+              ]}
+            />
+            <Button
+              type="primary"
+              onClick={() => {
+                setOffset(0);
+                load();
+              }}
+            >
+              筛选
+            </Button>
+          </Space>
+        </Card>
+
+        <Table<any>
+          size="small"
+          scroll={{ x: "max-content" }}
+          pagination={false}
+          rowKey="id"
+          dataSource={items}
+          columns={[
+            {
+              title: "记录 / 结算时间",
+              key: "id",
+              render: (_, row) => (
+                <div>
+                  <Text strong>#{row.id}</Text>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {row.time_text}
+                    </Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "成员 / 目标",
+              key: "member",
+              render: (_, row) => (
+                <div>
+                  <Text strong>{row.name}</Text>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {row.lap}周目 {row.boss}王
+                    </Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "原始刀伤",
+              dataIndex: "damage",
+              render: (v) => formatNumber(v),
+            },
+            {
+              title: "起始 / 实际时长",
+              key: "time",
+              render: (_, row) =>
+                row.remain_time > 0 ? `${row.remain_time}s / ${row.battle_time}s` : "未采集",
+            },
+            {
+              title: "刀型",
+              key: "flag",
+              render: (_, row) => (
+                <div>
+                  <Tag color={row.flag === 0 ? "blue" : row.flag === 1 ? "orange" : "purple"}>
+                    {KIND_TEXT(row.flag)}
+                  </Tag>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      原始：{KIND_TEXT(row.raw_flag)}
+                    </Text>
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "核验状态",
+              key: "status",
+              render: (_, row) =>
+                row.manual_flag !== null ? (
+                  <Tag color="geekblue">人工修正{row.pending ? " · 待核验" : ""}</Tag>
+                ) : row.pending ? (
+                  <Tag color="warning">待核验</Tag>
+                ) : (
+                  <Tag color="success">已识别</Tag>
+                ),
+            },
+            {
+              title: "操作",
+              key: "action",
+              render: (_, row) => (
+                <Button size="small" onClick={() => openRecordDrawer(row.id)}>
+                  {data?.editable ? "核对 / 纠正" : "详情"}
+                </Button>
+              ),
+            },
+          ]}
+        />
+      </Space>
+    );
+  };
+
+  const renderSettingsView = () => (
+    <Card
+      title={
+        <Space>
+          <SettingOutlined />
+          <span>群播报与订阅设置</span>
+        </Space>
+      }
+      style={{ maxWidth: 640 }}
+    >
+      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        <Alert
+          type="info"
+          showIcon
+          message="关闭普通播报仍会继续采集数据；监控群默认接收期末档线提醒。"
+        />
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <Text strong>普通监控播报</Text>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                结算与常规排名消息
+              </Text>
+            </div>
+          </div>
+          <Switch
+            disabled={!data?.editable}
+            checked={settingsDraft.broadcast}
+            onChange={(checked) => setSettingsDraft((s) => ({ ...s, broadcast: checked }))}
+          />
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <Text strong>期末档线订阅</Text>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                当期最后一天 23:55 推送
+              </Text>
+            </div>
+          </div>
+          <Switch
+            disabled={!data?.editable}
+            checked={settingsDraft.rankline}
+            onChange={(checked) => setSettingsDraft((s) => ({ ...s, rankline: checked }))}
+          />
+        </div>
+        <Button
+          type="primary"
+          disabled={!data?.editable}
+          loading={savingSettings}
+          onClick={handleSaveSettings}
+        >
+          保存设置
+        </Button>
+      </Space>
+    </Card>
+  );
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Card size="small">
+        <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
+          <Space wrap>
+            <TeamOutlined />
+            {groups.length > 0 ? (
+              <Select
+                style={{ minWidth: 220 }}
+                value={groups.some((g) => String(g.id) === groupId) ? groupId : undefined}
+                placeholder="快捷选择已授权公会群"
+                onChange={(val) => handleGroupSwitch(String(val))}
+                options={groups.map((g) => ({
+                  value: String(g.id),
+                  label: g.label ? `${g.label} (${g.id})` : String(g.id),
+                }))}
+              />
+            ) : null}
+            <Space.Compact>
+              <Input
+                style={{ width: 180 }}
+                placeholder="输入群号"
+                value={manualGroup}
+                onChange={(e) => setManualGroup(e.target.value)}
+                onPressEnter={() => handleGroupSwitch(manualGroup)}
+              />
+              <Button type="primary" onClick={() => handleGroupSwitch(manualGroup)}>
+                切换群
+              </Button>
+            </Space.Compact>
+          </Space>
+
+          <Space>
+            {data ? (
+              <Tag color={data.editable ? "blue" : "default"}>
+                {data.editable
+                  ? "群管理权限"
+                  : view === "people"
+                    ? "成员 · 自助登记"
+                    : "成员 · 只读"}
+              </Tag>
+            ) : null}
+            {refreshedAt ? (
+              <Badge status="success" text={`已刷新 ${refreshedAt}`} />
+            ) : null}
+            <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
+              刷新
+            </Button>
+          </Space>
+        </Space>
+      </Card>
+
+      {!groupId ? (
+        <Card>
+          <Empty description="请选择或输入有权限的公会群号" />
+        </Card>
+      ) : (
+        <Card>
+          <Tabs
+            activeKey={view}
+            onChange={(key) => {
+              setView(key as ClanView);
+              setOffset(0);
+              setFilters({});
+            }}
+            items={CLAN_TABS.map((t) => ({ key: t.key, label: t.label }))}
+          />
+
+          {error ? (
+            <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} />
+          ) : null}
+
+          <Spin spinning={loading}>
+            {view === "settings"
+              ? renderSettingsView()
+              : view === "people"
+                ? renderPeopleView()
+                : view === "records"
+                  ? renderRecordsView()
+                  : renderReportView()}
+          </Spin>
+
+          {(view === "people" || view === "records") && data?.total > 30 ? (
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16 }}>
+              <Pagination
+                current={Math.floor(offset / 30) + 1}
+                pageSize={30}
+                total={data.total}
+                showSizeChanger={false}
+                onChange={(page) => setOffset((page - 1) * 30)}
+              />
+            </div>
+          ) : null}
+        </Card>
+      )}
+
+      <Modal
+        title="关联会战成员"
+        open={Boolean(linkRow)}
+        onCancel={() => setLinkRow(null)}
+        onOk={() => linkForm.submit()}
+        confirmLoading={linkSubmitting}
+        okText="保存关联"
+      >
+        <Form form={linkForm} layout="vertical" onFinish={handleLinkSubmit}>
+          <Form.Item
+            label="用户 UUID 或 QQ 号"
+            name="identifier"
+            rules={[{ required: true, message: "请输入用户 UUID 或 QQ 号" }]}
+          >
+            <Input readOnly={!data?.editable} maxLength={36} />
+          </Form.Item>
+          <Form.Item
+            label="游戏 ID"
+            name="uid"
+            rules={[{ required: true, message: "请输入游戏 ID" }]}
+          >
+            <Input
+              readOnly={Boolean(linkRow && /^[0-9]+$/.test(String(linkRow.pcrid || "")))}
+              maxLength={20}
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Drawer
+        title={
+          recordDetail?.record
+            ? `出刀核对 · #${recordDetail.record.id} · ${recordDetail.record.name}`
+            : "出刀详情"
+        }
+        open={Boolean(recordDetail)}
+        onClose={() => {
+          setRecordDetail(null);
+          setCorrPreview(null);
+        }}
+        width={760}
+      >
+        <Spin spinning={recordLoading}>
+          {recordDetail?.record ? (
+            <Space direction="vertical" size={16} style={{ width: "100%" }}>
+              <Descriptions size="small" column={2} bordered>
+                <Descriptions.Item label="结算时间">
+                  {recordDetail.record.time_text}
+                </Descriptions.Item>
+                <Descriptions.Item label="目标">
+                  {recordDetail.record.lap}周目 {recordDetail.record.boss}王
+                </Descriptions.Item>
+                <Descriptions.Item label="原始刀伤">
+                  {formatNumber(recordDetail.record.damage)}
+                </Descriptions.Item>
+                <Descriptions.Item label="有效扣血">
+                  {formatNumber(recordDetail.record.effective_damage)}
+                </Descriptions.Item>
+                <Descriptions.Item label="起始 / 实际时长">
+                  {recordDetail.record.remain_time > 0
+                    ? `${recordDetail.record.remain_time}s / ${recordDetail.record.battle_time}s`
+                    : "未采集"}
+                </Descriptions.Item>
+                <Descriptions.Item label="原始标记">
+                  {KIND_TEXT(recordDetail.record.raw_flag)}
+                </Descriptions.Item>
+                <Descriptions.Item label="当前结果">
+                  {KIND_TEXT(recordDetail.record.flag)}
+                </Descriptions.Item>
+                <Descriptions.Item label="补偿来源">
+                  {SOURCE_TEXT(recordDetail.record)}
+                </Descriptions.Item>
+              </Descriptions>
+
+              {recordDetail.editable ? (
+                <Card size="small" title="人工修正刀型">
+                  <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                    <Row gutter={12}>
+                      <Col xs={24} sm={10}>
+                        <Text strong>修正刀型</Text>
+                        <Select
+                          style={{ width: "100%", marginTop: 6 }}
+                          value={corrFlag}
+                          onChange={(v) => {
+                            setCorrFlag(v);
+                            setCorrPreview(null);
+                          }}
+                          options={[
+                            { value: "full", label: "完整刀" },
+                            { value: "tail", label: "尾刀" },
+                            { value: "comp", label: "补偿刀" },
+                            { value: "auto", label: "撤销人工修正，恢复推断" },
+                          ]}
+                        />
+                      </Col>
+                      <Col xs={24} sm={14}>
+                        <Text strong>补偿来源</Text>
+                        <Select
+                          style={{ width: "100%", marginTop: 6 }}
+                          disabled={corrFlag !== "comp"}
+                          value={corrSource}
+                          onChange={(v) => {
+                            setCorrSource(v);
+                            setCorrPreview(null);
+                          }}
+                          options={[
+                            { value: "", label: "按整日记录推断" },
+                            ...(recordDetail.sources || []).map((s: any) => ({
+                              value: String(s.id),
+                              label: `#${s.id} · ${s.time_text} · ${s.lap}周目${s.boss}王`,
+                            })),
+                          ]}
+                        />
+                      </Col>
+                    </Row>
+                    <div>
+                      <Text strong>修正原因</Text>
+                      <Input.TextArea
+                        style={{ marginTop: 6 }}
+                        rows={2}
+                        maxLength={200}
+                        value={corrReason}
+                        onChange={(e) => {
+                          setCorrReason(e.target.value);
+                          setCorrPreview(null);
+                        }}
+                        placeholder="请说明修正原因"
+                      />
+                    </div>
+                    <Space>
+                      <Button loading={corrPreviewing} onClick={handlePreviewCorrection}>
+                        预览整日影响
+                      </Button>
+                      <Button
+                        type="primary"
+                        disabled={!corrPreview}
+                        loading={corrSaving}
+                        onClick={handleSaveCorrection}
+                      >
+                        确认保存
+                      </Button>
+                    </Space>
+
+                    {corrPreview ? (
+                      <Card size="small" title="整日影响预览" style={{ background: "#fafcff" }}>
+                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                          <Text>
+                            折算：{corrPreview.before?.knife_label} →{" "}
+                            <Text strong>{corrPreview.after?.knife_label}</Text>
+                          </Text>
+                          {corrPreview.after?.status !== "ok" ? (
+                            <Alert
+                              type="warning"
+                              showIcon
+                              message={
+                                corrPreview.after?.issue || "采集不足，补偿库存仍待核验"
+                              }
+                            />
+                          ) : null}
+                          <Table
+                            size="small"
+                            pagination={false}
+                            rowKey="id"
+                            dataSource={corrPreview.after?.records || []}
+                            columns={[
+                              {
+                                title: "记录",
+                                render: (_, r: any) => `#${r.id} ${r.time_text}`,
+                              },
+                              {
+                                title: "原结果",
+                                render: (_, r: any) => {
+                                  const before = (corrPreview.before?.records || []).find(
+                                    (b: any) => b.id === r.id,
+                                  );
+                                  return KIND_TEXT(before?.flag);
+                                },
+                              },
+                              {
+                                title: "预览结果",
+                                render: (_, r: any) => KIND_TEXT(r.flag),
+                              },
+                              {
+                                title: "来源",
+                                render: (_, r: any) => SOURCE_TEXT(r),
+                              },
+                            ]}
+                          />
+                        </Space>
+                      </Card>
+                    ) : null}
+                  </Space>
+                </Card>
+              ) : null}
+
+              <Card size="small" title="修正历史（最近 20 条）">
+                {recordDetail.record.history?.length ? (
+                  <Timeline
+                    items={recordDetail.record.history.map((entry: any) => ({
+                      children: (
+                        <div>
+                          <Text strong>
+                            #{entry.revision} · {entry.actor} · {entry.reason}
+                          </Text>
+                          <div>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              {formatDateTime(entry.time)}
+                            </Text>
+                          </div>
+                        </div>
+                      ),
+                    }))}
+                  />
+                ) : (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无人工修正记录" />
+                )}
+              </Card>
+            </Space>
+          ) : null}
+        </Spin>
+      </Drawer>
+    </Space>
+  );
+};

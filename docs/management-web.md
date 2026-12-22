@@ -105,7 +105,18 @@ ARCADE_RELAY_TOKEN="dev-token-at-least-32-ascii-chars" uv run python scripts/man
 
 业务模块向 `src.plugins.management.portal` 的 `Portal.register()` 注册 `Module(id, title, plugin, dispatch, authorize, groups_provider=None)`。`authorize(identity)` 与 `dispatch(identity, method, path, query, body)` 为异步函数，身份由后端在已验证绑定关系的会话上生成 `actor` 并经 Uplink RPC 交由 Bot 侧还原，不接受浏览器伪造。`dispatch` 必须逐项核验资源范围、方法和输入；模块自己的领域用户 ID 由服务端换取。
 
-别名面板继续复用 `mountAliasPortal(root, relay, onLogout)`，由前端通过 Cookie `fetch` 适配层转发至 `/manage/api/aliases/*`。
+别名面板已整合为管理后台原生 Ant Design 页面，由前端通过 Cookie `fetch` 统一调用 `/manage/api/aliases/*`（同时保留 `/arcade/aliases/` 独立临时编辑器入口）。
+
+## 前端开发与构建
+
+管理后台前端源码位于 `web/management-ui/`（React + TypeScript + Vite + Ant Design v5），构建产物输出至 `web/management/`，由 `scripts/management_relay.py` 与 `deploy/management-web/Dockerfile` 直接托管。
+
+```bash
+cd web/management-ui
+npm install
+npm run build   # 类型检查并构建输出至 web/management/
+npm run dev     # 本地开发（默认代理 /manage/api 到 http://127.0.0.1:8765）
+```
 
 ## 人员管理
 

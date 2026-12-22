@@ -43,12 +43,28 @@ async def member_capabilities(member) -> list[str]:
         try:
             async with identity.get_session() as db, db.begin():
                 owner = await member.current_subject(db)
+                openid = (
+                    str(member.platform_id)
+                    if getattr(member, "adapter", None) == "qq" and getattr(member, "platform_id", None)
+                    else None
+                )
+                app_id = (
+                    str(member.bot_id)
+                    if getattr(member, "adapter", None) == "qq" and getattr(member, "bot_id", None)
+                    else None
+                )
+                subjects = set(
+                    await identity.same_user_subjects(
+                        db, owner, app_id=app_id, openid=openid
+                    )
+                )
+                subjects.add(member.subject)
                 stored = await store.list_capabilities(db)
         except (SQLAlchemyError, RuntimeError, ValueError):
             stored = {}
         else:
             for capability, owners in stored.items():
-                if owner in owners or member.subject in owners:
+                if subjects & set(owners):
                     capabilities.add(capability)
     return sorted(capabilities)
 

@@ -494,3 +494,43 @@ async def test_uplink_module_dispatch_preserves_json_list_responses(uplink_env):
     # Assert: JSON array is preserved instead of coerced to {}.
     assert response.status_code == 200, response.text
     assert response.json() == ["chunithm", "maimai"]
+
+
+async def test_member_capabilities_resolves_same_openid_across_qq_group_and_c2c(
+    uplink_env,
+):
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.management.portal import member_capabilities
+    from src.plugins.management.session import Identity
+    from src.plugins.permission_admin import store
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange: capability granted on group-scoped subject while member bound on C2C subject.
+    openid = "AABBCCDDEEFF00112233445566778899"
+    async with uplink_env.identity_sessions() as db, db.begin():
+        c2c_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity("test-app", openid), "user")
+        )
+        group_subject = await resolve(
+            db,
+            ProviderKey.official(
+                OfficialIdentity("test-app", openid, "group-777"), "user"
+            ),
+        )
+        await store.set_capability(db, "aliases.review", group_subject, enabled=True)
+
+    member = Identity(
+        key="test-key",
+        platform_id=openid,
+        adapter="qq",
+        label="openid-user",
+        expires=9999999999,
+        bot_id="test-app",
+        subject=c2c_subject,
+    )
+
+    # Act
+    caps = await member_capabilities(member)
+
+    # Assert
+    assert "aliases.review" in caps

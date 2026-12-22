@@ -397,13 +397,19 @@ async def test_management_relay_serves_only_static_assets_and_no_bot_api():
                 attrs = dict(attrs)
                 if tag in ('link', 'script'):self.urls.append(attrs.get('href', attrs.get('src')))
         assets = Assets();assets.urls = [];assets.feed(index.text)
-        assert "/manage/permissions.js" in assets.urls
+        assert any(url.startswith("/manage/assets/") and url.endswith(".js") for url in assets.urls)
+        assert any(url.startswith("/manage/assets/") and url.endswith(".css") for url in assets.urls)
         assert "/arcade/aliases/relay.js" not in assets.urls
+        assert "script-src 'self'" in index.headers.get("content-security-policy", "")
+        assert "style-src 'self' 'unsafe-inline'" in index.headers.get("content-security-policy", "")
+        assert index.headers.get("cache-control") == "no-cache"
         for path in assets.urls:
             assert path.startswith('/')
             response = await c.get(path)
             assert response.status_code == 200
             assert ('text/css' if path.endswith('.css') else 'javascript') in response.headers['content-type']
+            if path.startswith("/manage/assets/"):
+                assert "immutable" in response.headers.get("cache-control", "")
         assert (await c.get('/arcade/aliases/')).status_code == 200
         assert (await c.get("/arcade/aliases/alias-view.html")).headers["content-type"].startswith("text/html")
         assert (await c.get('/manage/api/me')).status_code == 401
