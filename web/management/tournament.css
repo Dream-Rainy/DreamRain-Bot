@@ -2,7 +2,8 @@
 .tournament-console .tournament-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:8px 0 20px;padding:16px 18px;background:#fff;border:1px solid var(--tournament-line);border-radius:12px}
 .tournament-console .tournament-toolbar label{font-size:13px;font-weight:600}
 .tournament-console .tournament-toolbar select{min-width:220px}
-.tournament-console input,.tournament-console select,.tournament-console textarea{box-sizing:border-box;max-width:100%;font:inherit;border:1px solid #cbd4df;border-radius:9px;padding:9px 11px;background:#fff;color:inherit}
+.tournament-console input,.tournament-console textarea{box-sizing:border-box;max-width:100%;font:inherit;border:1px solid #cbd4df;border-radius:9px;padding:9px 11px;background:#fff;color:inherit}
+.tournament-console select{box-sizing:border-box;max-width:100%;font:inherit;color:inherit}
 .tournament-console textarea{width:100%;min-height:160px;line-height:1.6;resize:vertical;font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace}
 .tournament-console .tournament-tabs{display:flex;gap:6px;flex-wrap:wrap;padding:8px 0 16px;border-bottom:1px solid var(--tournament-line);margin-bottom:20px}
 .tournament-console .tournament-tabs button{border:0;border-radius:8px;background:transparent;color:#697991;padding:9px 13px}

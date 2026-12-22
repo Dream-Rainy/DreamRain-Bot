@@ -26,7 +26,7 @@ class UplinkHub:
         self._rpc_timeout = rpc_timeout
         self._max_pending = max_pending
         self._websocket: WebSocket | None = None
-        self._pending: dict[str, asyncio.Future[tuple[int, dict[str, Any]]]] = {}
+        self._pending: dict[str, asyncio.Future[tuple[int, Any]]] = {}
         self._event_handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {}
         self._send_lock = asyncio.Lock()
         self._connection_lock = asyncio.Lock()
@@ -104,7 +104,7 @@ class UplinkHub:
         payload: dict[str, Any],
         *,
         timeout: float | None = None,
-    ) -> tuple[int, dict[str, Any]]:
+    ) -> tuple[int, Any]:
         socket = self._websocket
         if socket is None:
             raise UplinkOfflineError("Bot 当前离线，请稍后重试")
@@ -112,7 +112,7 @@ class UplinkHub:
             raise HTTPException(503, "请求繁忙，请稍后重试")
 
         request_id = uuid4().hex
-        future: asyncio.Future[tuple[int, dict[str, Any]]] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[tuple[int, Any]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         effective_timeout = self._rpc_timeout if timeout is None else timeout
         try:
@@ -177,7 +177,7 @@ class UplinkHub:
             if not isinstance(status, int) or isinstance(status, bool):
                 status = 502
             data = frame.get("data", {})
-            if not isinstance(data, dict):
+            if not isinstance(data, (dict, list)):
                 data = {}
             future.set_result((status, data))
             return

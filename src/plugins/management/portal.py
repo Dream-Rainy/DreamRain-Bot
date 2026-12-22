@@ -4,6 +4,7 @@ import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from time import perf_counter
+from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
@@ -141,7 +142,7 @@ class Portal:
         query: dict,
         body: dict | None,
         actor: dict,
-    ) -> tuple[int, dict]:
+    ) -> tuple[int, Any]:
         member = Identity.from_actor(actor)
         scope = {"id": uuid4().hex, "active": True, "groups": {}, "auth_calls": 0, "auth_seconds": 0}
         token = request_scope.set(scope)

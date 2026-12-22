@@ -470,3 +470,27 @@ async def test_uplink_password_reset_invalidates_existing_cookie(uplink_env):
         headers={"Cookie": f"dr_manage_session={old_cookie}"},
     )
     assert rejected.status_code == 401
+
+
+async def test_uplink_module_dispatch_preserves_json_list_responses(uplink_env):
+    # Arrange: alias endpoint returns a JSON array (like GET /api/games and /api/imports).
+    env = uplink_env
+    original_dispatch = env.uplink.portal.modules["aliases"].dispatch
+
+    async def list_dispatch(member, method, path, query, body):
+        if path == "games":
+            return ["chunithm", "maimai"]
+        return await original_dispatch(member, method, path, query, body)
+
+    env.uplink.portal.modules["aliases"].dispatch = list_dispatch
+
+    client = await env.client()
+    await _register(client, "AdminList")
+    await _bind(env, client, "AdminList", platform_id="999")
+
+    # Act: request /manage/api/aliases/games over the separated UplinkHub.
+    response = await _api(client, "GET", "/manage/api/aliases/games")
+
+    # Assert: JSON array is preserved instead of coerced to {}.
+    assert response.status_code == 200, response.text
+    assert response.json() == ["chunithm", "maimai"]
