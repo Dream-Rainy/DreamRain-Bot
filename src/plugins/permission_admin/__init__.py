@@ -39,14 +39,14 @@ __plugin_meta__ = PluginMetadata(
         "perm list — 在群内查看各插件在本群是否可用（✓/✗）\n"
         "perm on|off <plugin_id> — 在当前群恢复/禁用该插件（须群内）\n"
         "perm glob|g on|off <plugin_id> <目标群号> — 在控制台群内远程设置（须配置 control_groups）\n"
-        "perm user on|off <plugin_id> <uid> — 对指定用户恢复/禁用该插件\n"
+        "perm user on|off <plugin_id> <uid|@成员> — 对指定用户恢复/禁用该插件\n"
         "perm wl <plugin_id> — 查看已禁用群号/用户列表\n"
         "perm clear <plugin_id> — 清除该插件全部群和用户的禁用\n"
         "perm matchers <plugin_id> — 列出插件所有 matcher 的 handler 名\n"
         "perm level list|set|reset — 管理 matcher 级最低特权等级\n"
-        "perm blacklist add|del|list — 管理全局黑名单\n"
-        "perm whitelist add|del|list — 管理全局白名单\n"
-        "perm cap grant|revoke <capability> <uid> | list [capability] — 管理全局能力授权"
+        "perm blacklist add|del <uid|@成员> | list — 管理全局黑名单\n"
+        "perm whitelist add|del <uid|@成员> | list — 管理全局白名单\n"
+        "perm cap grant|revoke <capability> <uid|@成员> | list [capability] — 管理全局能力授权"
     ),
 )
 
@@ -77,32 +77,36 @@ def _help(official=False) -> str:
         return (
             "perm list <群号/群UUID/group_openid>\n"
             "perm glob|g on|off <plugin_id> <群号/群UUID/group_openid>\n"
-            "perm user on|off <plugin_id> <QQ号/OpenID/用户UUID>\n"
+            "perm user on|off <plugin_id> <QQ号/OpenID/用户UUID/@成员>\n"
             "perm matchers <plugin_id>\n"
             "perm level list|set|reset\n"
-            "perm blacklist add|del <QQ号/OpenID/用户UUID> | list\n"
-            "perm whitelist add|del <QQ号/OpenID/用户UUID> | list\n"
-            "perm cap grant|revoke <capability> <QQ号/OpenID/用户UUID> | list [capability]"
+            "perm blacklist add|del <QQ号/OpenID/用户UUID/@成员> | list\n"
+            "perm whitelist add|del <QQ号/OpenID/用户UUID/@成员> | list\n"
+            "perm cap grant|revoke <capability> <QQ号/OpenID/用户UUID/@成员> | list [capability]"
         )
     return (
         "[perm] SUPERUSER\n"
         "perm list [群号/群UUID/group_openid]\n"
         "perm on|off <plugin_id>（在目标群内发送）\n"
         "perm glob|g on|off <plugin_id> <目标群>（须在控制台群，见 control_groups）\n"
-        "perm user on|off <plugin_id> <uid>\n"
+        "perm user on|off <plugin_id> <uid|@成员>\n"
         "perm wl <plugin_id>\n"
         "perm clear <plugin_id>\n"
         "perm matchers <plugin_id>\n"
         "perm level list|set <pid> <handler> <level>|reset <pid> <handler>\n"
-        "perm blacklist add|del <uid> | list\n"
-        "perm whitelist add|del <uid> | list\n"
-        "perm cap grant|revoke <capability> <uid> | list [capability]"
+        "perm blacklist add|del <uid|@成员> | list\n"
+        "perm whitelist add|del <uid|@成员> | list\n"
+        "perm cap grant|revoke <capability> <uid|@成员> | list [capability]"
     )
 
 
-async def _set_user_rule(rule, target, *, plugin="", enabled, app_id=None):
+async def _set_user_rule(
+    rule, target, *, plugin="", enabled, app_id=None, group_openid=None
+):
     async with identity.get_session() as db, db.begin():
-        owners, legacy = await identity.resolve_user_target(db, target, app_id=app_id)
+        owners, legacy = await identity.resolve_user_target(
+            db, target, app_id=app_id, group_openid=group_openid
+        )
         for owner in owners:
             await store.set_rule(db, rule, owner, plugin=plugin, enabled=enabled)
     manager = get_permission_manager()
@@ -121,9 +125,13 @@ async def _set_user_rule(rule, target, *, plugin="", enabled, app_id=None):
     return legacy
 
 
-async def _set_capability(capability, target, *, enabled, app_id=None):
+async def _set_capability(
+    capability, target, *, enabled, app_id=None, group_openid=None
+):
     async with identity.get_session() as db, db.begin():
-        owners, legacy = await identity.resolve_user_target(db, target, app_id=app_id)
+        owners, legacy = await identity.resolve_user_target(
+            db, target, app_id=app_id, group_openid=group_openid
+        )
         for owner in owners:
             await store.set_capability(db, capability, owner, enabled=enabled)
     if legacy is not None and str(legacy).isascii() and str(legacy).isdecimal():
@@ -132,6 +140,44 @@ async def _set_capability(capability, target, *, enabled, app_id=None):
         update(capability, int(legacy))
     await _notify_management(owners[0] if owners else None)
     return legacy
+
+
+async def _resolve_user_arg(
+    bot: Bot,
+    event: Event,
+    parts: list[str],
+    target_index: int,
+    usage: str,
+    *,
+    official_group: bool,
+) -> str:
+    mention: str | None = None
+    if official_group or isinstance(event, identity.GroupMessageEvent):
+        try:
+            mention = identity.group_member_mention(bot, event)
+        except identity.IdentityConflict as exc:
+            await _cmd.finish(str(exc))
+
+    if len(parts) == target_index:
+        if mention is not None:
+            return mention
+        await _cmd.finish(usage)
+    if len(parts) == target_index + 1:
+        if mention is not None:
+            await _cmd.finish("请不要同时提供用户标识和 @成员。")
+        raw_target = parts[target_index]
+        if raw_target.startswith("@"):
+            if official_group:
+                await _cmd.finish(
+                    "未能从官方 QQ 群事件中获取被 @ 成员的 OpenID"
+                    "（部分普通官群回调不会下发其他成员的 @ 信息）；"
+                    "请让对方发送 /openid 获取标识后再授权，或直接提供 QQ 号/用户 UUID。"
+                )
+            await _cmd.finish(
+                "未能识别 @目标，请使用群内真实 @ 选择器，或直接提供 QQ 号/OpenID/用户 UUID。"
+            )
+        return raw_target
+    await _cmd.finish(usage)
 
 
 async def _list_capabilities_display(cap_arg, mgr, *, uuid_permissions):
@@ -365,18 +411,21 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             await _cmd.finish(f"已在群 {target_group} 恢复：{pid}")
 
     if sub == "user":
-        if len(parts) < 4:
-            await _cmd.finish("用法：perm user on|off <plugin_id> <uid>")
+        usage = "用法：perm user on|off <plugin_id> <uid|@成员>"
+        if len(parts) < 3:
+            await _cmd.finish(usage)
         action = parts[1].lower()
         if action not in ("on", "off"):
-            await _cmd.finish("用法：perm user on|off <plugin_id> <uid>")
+            await _cmd.finish(usage)
         pid = parts[2]
         if not mgr.is_plugin_loaded(pid):
             await _cmd.finish(f"插件 {pid} 不存在，请使用 perm list 查看可用的插件 ID。")
         blocked = action == "off"
         if blocked and pid == "permission_admin":
             await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-        target_uid = parts[3]
+        target_uid = await _resolve_user_arg(
+            bot, event, parts, 3, usage, official_group=official_group
+        )
         try:
             if uuid_permissions:
                 await _set_user_rule(
@@ -385,6 +434,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
                     plugin=pid,
                     enabled=blocked,
                     app_id=app_id,
+                    group_openid=event.group_openid if official_group else None,
                 )
             else:
                 legacy = number(target_uid)
@@ -519,7 +569,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
     if sub in store.GLOBAL:
         black = sub == "blacklist"
         label = "全局黑名单" if black else "全局白名单"
-        usage = f"用法：perm {sub} add|del <uid> | list"
+        usage = f"用法：perm {sub} add|del <uid|@成员> | list"
         if len(parts) < 2:
             await _cmd.finish(usage)
         action = parts[1].lower()
@@ -532,13 +582,19 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
                 await _cmd.finish(f"{label}为空")
             await _cmd.finish(f"{label}：{','.join(map(str, values))}")
         if action in ("add", "del"):
-            if len(parts) < 3:
-                await _cmd.finish(usage)
             enabled = action == "add"
-            target = parts[2]
+            target = await _resolve_user_arg(
+                bot, event, parts, 2, usage, official_group=official_group
+            )
             try:
                 if uuid_permissions:
-                    await _set_user_rule(sub, target, enabled=enabled, app_id=app_id)
+                    await _set_user_rule(
+                        sub,
+                        target,
+                        enabled=enabled,
+                        app_id=app_id,
+                        group_openid=event.group_openid if official_group else None,
+                    )
                 else:
                     legacy = number(target)
                     if black:
@@ -555,7 +611,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
     # ── cap ───────────────────────────────────────────────────
 
     if sub == "cap":
-        usage = "用法：perm cap grant|revoke <capability> <uid> | list [capability]"
+        usage = "用法：perm cap grant|revoke <capability> <uid|@成员> | list [capability]"
         if len(parts) < 2:
             await _cmd.finish(usage)
         action = parts[1].lower()
@@ -574,15 +630,23 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             lines = [f"{name}：{','.join(uids)}" for name, uids in caps.items()]
             await _cmd.finish("\n".join(lines))
         if action in ("grant", "revoke"):
-            if len(parts) < 4:
+            if len(parts) < 3:
                 await _cmd.finish(usage)
             cap_name = parts[2]
-            target = parts[3]
+            target = await _resolve_user_arg(
+                bot, event, parts, 3, usage, official_group=official_group
+            )
             enabled = action == "grant"
             try:
                 cap_norm = store._capability(cap_name)
                 if uuid_permissions:
-                    await _set_capability(cap_norm, target, enabled=enabled, app_id=app_id)
+                    await _set_capability(
+                        cap_norm,
+                        target,
+                        enabled=enabled,
+                        app_id=app_id,
+                        group_openid=event.group_openid if official_group else None,
+                    )
                 else:
                     legacy = number(target)
                     if enabled:

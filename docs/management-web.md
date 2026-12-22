@@ -127,6 +127,6 @@ QQ 群【修正出刀 编号 完整刀/尾刀/补偿】同样要求管理员或�
 
 ## 赛事管理
 
-已绑定身份且具备赛事权限的用户可直接访问 `/manage/tournament/`。权限遵循两层模型：超级用户或已通过 `/perm cap grant tournament.admin <uid>`（或在 `/manage/permissions/`）授权的全局赛事管理员可创建赛事；单场赛事内再由所有者授予 `manage_event`、`manage_participants`、`submit_score`、`override_score`、`sync_score` 细粒度权限。
+已绑定身份且具备赛事权限的用户可直接访问 `/manage/tournament/`。权限遵循两层模型：超级用户或已通过 `/perm cap grant tournament.admin <uid|@成员>`（或在 `/manage/permissions/`）授权的全局赛事管理员可创建赛事；单场赛事内再由所有者授予 `manage_event`、`manage_participants`、`submit_score`、`override_score`、`sync_score` 细粒度权限。
 
 后台提供赛事创建与规则编辑（内置 8 选 3 预选模板与自定义 JSON 校验）、赛内授权管理、选手名册（支持线下先录分后绑定 QQ 身份）、团队管理、手动录分与配额查看、个人/团队榜单与成绩单查看，以及可控外部同步源的预览/应用与定时计划配置。

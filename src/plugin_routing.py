@@ -92,8 +92,8 @@ class RoutedPermission(Permission):
             if "qq" not in self.protocols:
                 return False
             if not (button or self.continuation or (self.passive and group) or is_qq_command_event(
-                event, bot.config.command_start, allow_targets=uses_bindings or self.feature == "openid",
-                bare_targets=self.member_target or self.feature in {"openid", "memes"},
+                event, bot.config.command_start, allow_targets=uses_bindings or self.feature in {"openid", "permission_admin"},
+                bare_targets=self.member_target or self.feature in {"openid", "memes", "permission_admin"},
             )):
                 return False
             if self.stateless:

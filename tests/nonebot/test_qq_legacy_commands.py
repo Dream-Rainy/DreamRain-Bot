@@ -424,3 +424,158 @@ async def test_should_support_perm_list_and_toggle_for_official_group_superuser(
     assert "- chiffon_bot ✓" in contents[4]
 
 
+async def test_should_grant_and_revoke_perm_cap_by_mention_in_official_qq_group(
+    app, seeded_song_db, uuid_storage, qq_transport, monkeypatch,
+):
+    from nonebot.adapters.qq.models.qq import GroupMentionUser
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.permission_admin import _cmd, store
+    from src.plugins.platform_adapter import identity
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange official QQ group superuser and a human group member mention (plus bot @).
+    bot, requests = qq_transport
+    target_openid = "11223344556677889900AABBCCDDEEFF"
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:member-A"})
+
+    def mention_event(text: str):
+        event = qq_message(True, text)
+        event.mentions = [
+            GroupMentionUser(
+                scope="single",
+                bot=True,
+                is_you=True,
+                id=bot.self_info.id,
+                member_openid=bot.self_info.id,
+                username="Bot",
+            ),
+            GroupMentionUser(
+                scope="single",
+                bot=False,
+                is_you=False,
+                id=target_openid,
+                member_openid=target_openid,
+                username="Alice",
+            ),
+        ]
+        return event
+
+    # Act: grant capability via @mention in official QQ group.
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(bot, mention_event("/perm cap grant tournament.admin"))
+
+    # Assert: capability is stored for both C2C and current group scope immediately.
+    async with identity.get_session() as db, db.begin():
+        c2c_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity(bot.self_id, target_openid), "user")
+        )
+        group_subject = await resolve(
+            db,
+            ProviderKey.official(
+                OfficialIdentity(bot.self_id, target_openid, "group-007"), "user"
+            ),
+        )
+        assert await store.has_capability(db, "tournament.admin", c2c_subject) is True
+        assert await store.has_capability(db, "tournament.admin", group_subject) is True
+
+    # Act: revoke capability via @mention in a full-message official QQ group (without @Bot).
+    revoke_event = full_group(bot, "/perm cap revoke tournament.admin", "perm-revoke-full")
+    revoke_event.author.member_openid = "member-A"
+    revoke_event.mentions = [
+        GroupMentionUser(
+            scope="single",
+            bot=False,
+            is_you=False,
+            id=target_openid,
+            member_openid=target_openid,
+            username="Alice",
+        )
+    ]
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(bot, revoke_event)
+
+    async with identity.get_session() as db, db.begin():
+        assert await store.has_capability(db, "tournament.admin", c2c_subject) is False
+        assert await store.has_capability(db, "tournament.admin", group_subject) is False
+
+    contents = [body["content"] for _, body in requests]
+    assert contents[0] == f"已授予 {target_openid} 全局能力 tournament.admin"
+    assert contents[1] == f"已撤销 {target_openid} 的全局能力 tournament.admin"
+
+
+async def test_should_reject_invalid_or_plain_text_at_mentions_for_perm_cap_in_official_group(
+    app, seeded_song_db, uuid_storage, qq_transport, monkeypatch,
+):
+    from nonebot.adapters.qq.models.qq import GroupMentionEveryone, GroupMentionUser
+    from src.plugins.permission_admin import _cmd
+
+    # Arrange official QQ group superuser.
+    bot, requests = qq_transport
+    target_openid = "11223344556677889900AABBCCDDEEFF"
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:member-A"})
+
+    plain_at = qq_message(True, "/perm cap grant tournament.admin @Alice")
+    everyone_at = qq_message(True, "/perm cap grant tournament.admin")
+    everyone_at.mentions = [
+        GroupMentionEveryone(scope="all", is_you=True, username="全体")
+    ]
+    both_id_and_at = qq_message(True, f"/perm cap grant tournament.admin {target_openid}")
+    both_id_and_at.mentions = [
+        GroupMentionUser(
+            scope="single",
+            bot=False,
+            is_you=False,
+            id=target_openid,
+            member_openid=target_openid,
+            username="Alice",
+        )
+    ]
+
+    # Act
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(bot, plain_at)
+        ctx.receive_event(bot, everyone_at)
+        ctx.receive_event(bot, both_id_and_at)
+
+    # Assert
+    contents = [body["content"] for _, body in requests]
+    assert len(contents) == 3
+    assert "/openid" in contents[0]
+    assert "全体" in contents[1]
+    assert "同时" in contents[2]
+
+
+async def test_should_grant_and_revoke_perm_cap_by_at_segment_in_onebot_group(
+    app, seeded_song_db, uuid_storage, onebot_wire, monkeypatch,
+):
+    from nonebot.adapters.onebot.v11 import Message as OBMessage
+    from nonebot.adapters.onebot.v11 import MessageSegment as OBSegment
+    from src.plugins.permission_admin import _cmd, get_permission_manager
+
+    # Arrange OneBot v11 superuser in a group (_group_event uses user_id=123).
+    monkeypatch.setattr(onebot_wire.bot.config, "superusers", {"123"})
+    mgr = get_permission_manager()
+
+    def ob_at_event(prefix: str, target_qq: int):
+        event = _group_event(prefix, 10001)
+        event.group_id = 457
+        msg = OBMessage([OBSegment.text(prefix + " "), OBSegment.at(target_qq)])
+        event.message = msg
+        event.original_message = msg.copy()
+        return event
+
+    # Act: grant and revoke via OneBot @segment.
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(onebot_wire.bot, ob_at_event("/perm cap grant tournament.admin", 246810))
+    assert mgr.has_capability(246810, "tournament.admin") is True
+
+    async with app.test_matcher(_cmd) as ctx:
+        ctx.receive_event(onebot_wire.bot, ob_at_event("/perm cap revoke tournament.admin", 246810))
+    assert mgr.has_capability(246810, "tournament.admin") is False
+
+    replies = [str(body["message"]) for _, body in onebot_wire.sent]
+    assert replies[-2] == "已授予 246810 全局能力 tournament.admin"
+    assert replies[-1] == "已撤销 246810 的全局能力 tournament.admin"
+
+
+
