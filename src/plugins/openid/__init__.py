@@ -35,7 +35,7 @@ def _mentions(event):
 
 
 def _staff(bot, event):
-    if not links.official_superuser(bot, event):
+    if not (isinstance(event, C2CMessageCreateEvent) and links.official_superuser(bot, event)):
         raise links.BindingError("此操作需要当前应用的超管私聊。")
 
 

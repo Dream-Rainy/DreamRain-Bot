@@ -1,6 +1,6 @@
 from nonebot import get_driver, on_command
 from nonebot.adapters import Bot, Event, Message
-from nonebot.adapters.qq import C2CMessageCreateEvent
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
 from sqlalchemy import select
@@ -165,22 +165,42 @@ async def _list_uuid_rules():
         return await store.snapshot(db)
 
 
+async def _is_control_group(
+    here: int | str,
+    control: set[int],
+    *,
+    app_id: str | None,
+    uuid_permissions: bool,
+) -> bool:
+    if isinstance(here, int):
+        return here in control
+    if not uuid_permissions:
+        return False
+    try:
+        async with identity.get_session() as db, db.begin():
+            _, legacy_gid = await identity.resolve_group_target(db, str(here), app_id=app_id)
+    except ValueError:
+        return False
+    return legacy_gid is not None and legacy_gid in control
+
+
 @_cmd.handle()
 async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
     ctx = PlatformContext.from_event(event)
-    official = isinstance(event, C2CMessageCreateEvent)
-    uuid_permissions = official or store_ready()
+    official_c2c = isinstance(event, C2CMessageCreateEvent)
+    official_group = isinstance(event, GroupMessageCreateEvent)
+    uuid_permissions = official_c2c or official_group or store_ready()
     app_id = identity.official_app_id(bot)
     parts = args.extract_plain_text().strip().split()
     if not parts:
-        await _cmd.finish(_help(official))
+        await _cmd.finish(_help(official_c2c))
 
     mgr = get_permission_manager()
     sub = parts[0].lower()
 
     if sub in ("help", "h", "帮助"):
-        await _cmd.finish(_help(official))
-    if official and sub not in {"list", "glob", "g", "matchers", "level", "user", "blacklist", "whitelist", "cap"}:
+        await _cmd.finish(_help(official_c2c))
+    if official_c2c and sub not in {"list", "glob", "g", "matchers", "level", "user", "blacklist", "whitelist", "cap"}:
         await _cmd.finish("官方好友私聊支持用户权限与远程群权限（list/glob）。当前群内开关请在目标群操作。")
 
     if sub == "reload":
@@ -194,8 +214,9 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
 
     if sub == "list":
         db_blocked: set[str] = set()
+        gid: int | None = None
         if len(parts) >= 2:
-            if not official:
+            if not official_c2c:
                 if not ctx.is_group:
                     await _cmd.finish("perm list 请在群内使用，以查看各插件在本群是否可用。")
                 control = set(plugin_config.control_groups)
@@ -205,7 +226,9 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
                         "已禁用 perm list <群号>。"
                     )
                 here = ctx.require_group_id()
-                if here not in control:
+                if not await _is_control_group(
+                    here, control, app_id=app_id, uuid_permissions=uuid_permissions
+                ):
                     await _cmd.finish(
                         f"当前群 {here} 不是控制台群，无法查看其他群状态。"
                     )
@@ -222,15 +245,17 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             header = f"群 {target_group}"
         else:
             if not ctx.is_group:
-                if official:
+                if official_c2c:
                     await _cmd.finish("用法：perm list <群号/群UUID/group_openid>")
                 await _cmd.finish("perm list 请在群内使用，以查看各插件在本群是否可用。")
-            gid = ctx.require_group_id()
+            gid_raw = ctx.require_group_id()
             if uuid_permissions:
                 async with identity.get_session() as db, db.begin():
-                    room = await identity.verified_group(db, number=str(gid))
+                    room, gid = await identity.resolve_group_target(db, str(gid_raw), app_id=app_id)
                     db_blocked = await store.blocked_plugins_for_group(db, room)
-            header = f"当前群 {gid}"
+            elif isinstance(gid_raw, int):
+                gid = gid_raw
+            header = f"当前群 {gid_raw}"
         rows = mgr.list_loaded_plugins_for_group(gid, extra_blocked=db_blocked)
         if not rows:
             await _cmd.finish("当前没有已加载的插件。")
@@ -250,14 +275,14 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
         pid = parts[1]
         if not mgr.is_plugin_loaded(pid):
             await _cmd.finish(f"插件 {pid} 不存在，请使用 perm list 查看可用的插件 ID。")
-        gid = ctx.require_group_id()
+        gid_raw = ctx.require_group_id()
         if sub == "off":
             if pid == "permission_admin":
                 await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
-            await _set_group_rule(pid, gid, enabled=True, app_id=app_id, uuid_permissions=uuid_permissions)
+            await _set_group_rule(pid, gid_raw, enabled=True, app_id=app_id, uuid_permissions=uuid_permissions)
             await _cmd.finish(f"已在当前群禁用：{pid}")
         else:
-            await _set_group_rule(pid, gid, enabled=False, app_id=app_id, uuid_permissions=uuid_permissions)
+            await _set_group_rule(pid, gid_raw, enabled=False, app_id=app_id, uuid_permissions=uuid_permissions)
             await _cmd.finish(f"已在当前群恢复：{pid}")
 
     if sub in ("glob", "g"):
@@ -273,7 +298,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
         if not mgr.is_plugin_loaded(pid):
             await _cmd.finish(f"插件 {pid} 不存在，请使用 perm list 查看可用的插件 ID。")
         target_group = parts[3]
-        if not official:
+        if not official_c2c:
             if not ctx.is_group:
                 await _cmd.finish("远程设置也须在群聊内发送（控制台群）。")
             control = set(plugin_config.control_groups)
@@ -283,7 +308,9 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
                     "在 .env 中设置后再试。"
                 )
             here = ctx.require_group_id()
-            if here not in control:
+            if not await _is_control_group(
+                here, control, app_id=app_id, uuid_permissions=uuid_permissions
+            ):
                 await _cmd.finish(f"当前群 {here} 不是控制台群，无法使用 perm glob。")
         if action == "off" and pid == "permission_admin":
             await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
@@ -456,7 +483,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
         action = parts[1].lower()
         if action == "list":
             values = (
-                (await _list_uuid_rules())["global"][sub] if official
+                (await _list_uuid_rules())["global"][sub] if (official_c2c or official_group)
                 else mgr.get_blacklist() if black else mgr.get_whitelist()
             )
             if not values:

@@ -387,3 +387,40 @@ async def test_should_support_perm_list_and_glob_for_group_openid_and_uuid_in_of
     assert contents[2] == f"已在群 {group_uuid} 恢复：chiffon_bot"
     assert "- chiffon_bot ✓" in contents[3]
 
+
+async def test_should_support_perm_list_and_toggle_for_official_group_superuser(
+    app, seeded_song_db, uuid_storage, qq_transport, monkeypatch,
+):
+    from src.plugins.permission_admin import _cmd
+
+    # Arrange official group superuser vs another app's superuser.
+    bot, requests = qq_transport
+    plugin = load_nonebot_plugin("src.plugins.chiffon_bot", "chiffon_bot")
+    chiffon_matcher = next(m for m in plugin.matcher if m is not _cmd)
+    matchers = [_cmd, chiffon_matcher]
+
+    # Non-superuser (wrong app scope) in official group gets no response.
+    monkeypatch.setattr(bot.config, "superusers", {"qq:other-app:member-A"})
+    async with app.test_matcher(matchers) as ctx:
+        ctx.receive_event(bot, qq_message(True, "/perm list"))
+    assert requests == []
+
+    # Current-app superuser in official group can run perm list / off / on for current group_openid.
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:member-A"})
+    async with app.test_matcher(matchers) as ctx:
+        ctx.receive_event(bot, qq_message(True, "/perm list"))
+        ctx.receive_event(bot, qq_message(True, "/perm off chiffon_bot"))
+        ctx.receive_event(bot, qq_message(True, "/perm list"))
+        ctx.receive_event(bot, qq_message(True, "/perm on chiffon_bot"))
+        ctx.receive_event(bot, qq_message(True, "/perm list"))
+
+    # Assert replies go to the official group and reflect current group toggles.
+    assert [path for path, _ in requests] == ["/v2/groups/group-007/messages"] * 5
+    contents = [body["content"] for _, body in requests]
+    assert "当前群 group-007" in contents[0] and "- chiffon_bot ✓" in contents[0]
+    assert contents[1] == "已在当前群禁用：chiffon_bot"
+    assert "- chiffon_bot ✗" in contents[2]
+    assert contents[3] == "已在当前群恢复：chiffon_bot"
+    assert "- chiffon_bot ✓" in contents[4]
+
+

@@ -719,8 +719,10 @@ def business_group(event):
 def official_superuser(bot, event):
     if isinstance(event, C2CMessageCreateEvent):
         uid = event.author.user_openid
-    elif isinstance(event, InteractionCreateEvent) and event.chat_type == 2:
-        uid = event.user_openid
+    elif isinstance(event, GroupMessageCreateEvent):
+        uid = event.author.member_openid
+    elif isinstance(event, InteractionCreateEvent) and event.chat_type in (1, 2):
+        uid = event.get_user_id()
     else:
         return False
     return f"qq:{bot.self_id}:{uid}" in bot.config.superusers

@@ -80,7 +80,11 @@ async def test_recovery_code_delivery_requires_the_scoped_operator(app, seeded_s
         ctx.receive_event(bot, qq_message(False, message))
     assert [data["content"] for _, data in replies] == ["此操作需要当前应用的超管私聊。"]
 
-    monkeypatch.setattr(bot.config, "superusers", {"qq:test-app:000123"})
+    monkeypatch.setattr(bot.config, "superusers", {"qq:test-app:000123", "qq:test-app:member-A"})
+    async with app.test_matcher(list(loaded_openid.matcher)) as ctx:
+        ctx.receive_event(bot, qq_message(True, message))
+    assert replies[-1][1]["content"] == "此操作需要当前应用的超管私聊。"
+
     async with app.test_matcher(list(loaded_openid.matcher)) as ctx:
         ctx.receive_event(bot, qq_message(False, message))
     import re
