@@ -94,22 +94,19 @@ async def test_should_recheck_the_native_group_role_and_uuid_permission_on_each_
         return Response(200, content=json.dumps(data).encode())
     monkeypatch.setattr(bot.adapter, "request", qq_api)
     monkeypatch.setattr(web, "get_bot", lambda _: bot)
-    for name, value in {"management_web_enabled": True, "management_web_relay_url": "https://fixture.invalid",
-                        "management_web_relay_token": "x" * 32}.items():
-        monkeypatch.setattr(management.config, name, value)
     sessions = management.portal.sessions
-    issued = []
-    async def open_link(page_path, **identity):
-        issued.append(sessions.issue(**identity))
-        return "https://fixture.invalid/"
-    monkeypatch.setattr(management, "bridge", SimpleNamespace(open=open_link))
+    member = sessions.issue(
+        platform_id=dm.get_user_id(),
+        adapter="qq",
+        label=dm.get_user_id(),
+        bot_id=bot.self_id,
+        group_id=subjects.group,
+        subject=subjects.user,
+    )
     api = FastAPI()
     api.include_router(management.portal.router)
     try:
-        async with app.test_matcher(management.command) as ctx:
-            ctx.receive_event(bot, qq_message(False, f"/管理后台 公会战 {subjects.group}"))
-        assert len(issued) == 1
-        headers = {"Authorization": "Bearer " + issued[0].key}
+        headers = {"Authorization": "Bearer " + member.key}
         path = "/manage/api/clanbattle/settings"
         async with AsyncClient(transport=ASGITransport(app=api), base_url="http://internal", headers=headers) as http:
             response = await http.get(path)
@@ -125,8 +122,7 @@ async def test_should_recheck_the_native_group_role_and_uuid_permission_on_each_
                 await store.set_rule(db, "blocked_groups", subjects.group, plugin="management", enabled=True)
             assert (await http.get(path)).status_code == 403
     finally:
-        for member in issued:
-            sessions.revoke(member.key)
+        sessions.revoke(member.key)
 
 
 async def test_should_list_both_credentials_and_select_a_default_from_the_merged_account(
@@ -216,18 +212,25 @@ async def test_should_refresh_both_editor_sessions_after_a_claim_and_keep_roles_
         return SimpleNamespace(open=open_link)
     monkeypatch.setattr(nonebot.get_driver().config, "superusers", {"33445"})
     monkeypatch.setattr(alias_portal, "relay", relay(alias_portal.sessions))
-    monkeypatch.setattr(management, "bridge", relay(management.portal.sessions))
-    for key, val in {"management_web_enabled": True, "management_web_relay_url": "https://fixture.invalid",
-                     "management_web_relay_token": "x" * 32}.items():
-        monkeypatch.setattr(management.config, key, val)
     server = FastAPI()
     server.include_router(alias_portal.router)
     server.include_router(management.portal.router)
     try:
-        async with app.test_matcher([*loaded_chiffon_bot.matcher, management.command]) as ctx:
+        async with app.test_matcher(list(loaded_chiffon_bot.matcher)) as ctx:
             ctx.receive_event(bot, dm)
-            ctx.receive_event(bot, qq_message(False, "/管理后台 别名"))
-        assert len(sessions) == 2
+        assert len(sessions) == 1
+        subject = (await subjects_for_event(bot, dm)).user
+        async with uuid_storage.begin() as db:
+            await store.set_capability(db, "aliases.review", subject, enabled=True)
+        sessions.append(
+            management.portal.sessions.issue(
+                platform_id=dm.get_user_id(),
+                adapter="qq",
+                label=dm.get_user_id(),
+                bot_id=bot.self_id,
+                subject=subject,
+            )
+        )
         endpoints = [(path, {"Authorization": "Bearer " + session.key}) for path, session in zip(
             ("/arcade/aliases/api/me", "/manage/api/aliases/me"), sessions)]
         async with AsyncClient(transport=ASGITransport(app=server), base_url="http://internal") as http:

@@ -3,23 +3,25 @@ import argparse
 import os
 from pathlib import Path
 
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 from arcade_helper.web.protocol import MAX_PACKET
 from arcade_helper.web.relay import create_app as editor_app
+from src.management_web.app import attach_management
 
 
-def create_app(*, token, public_url):
+def create_app(*, token, public_url, db_url=None):
     app = editor_app(token=token, public_url=public_url)
     directory = Path(__file__).resolve().parents[1] / "web" / "management"
-
-    @app.get("/manage/clanbattle/")
-    @app.get("/manage/aliases/")
-    @app.get("/manage/tournament/")
-    async def module_page():
-        return FileResponse(directory / "index.html", media_type="text/html")
-
-    app.mount("/manage", StaticFiles(directory=directory, html=True))
+    attach_management(
+        app,
+        token=token,
+        public_url=public_url,
+        db_url=(
+            db_url
+            or os.environ.get("MANAGEMENT_WEB_DB_URL")
+            or "sqlite+aiosqlite:///data/management-web.db"
+        ),
+        static_dir=directory,
+    )
     return app
 
 

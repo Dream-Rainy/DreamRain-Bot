@@ -84,7 +84,14 @@ def _register_management(alias):
         return alias_portal
 
     async def authorize(member):
-        return active_portal() is not None and member.adapter in {"onebot", "qq", "telegram", "discord", "kaiheila"}
+        if active_portal() is None or member.adapter not in {"onebot", "qq", "telegram", "discord", "kaiheila"}:
+            return False
+        from src.plugins.management.portal import member_has_capability
+        return management.sessions.admin(member) or await member_has_capability(
+            member,
+            "aliases.review",
+            "aliases.manage",
+        )
 
     async def dispatch(member, method, path, query, body):
         nonlocal previous_portal

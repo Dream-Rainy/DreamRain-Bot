@@ -6,7 +6,10 @@ services:
     environment:
       ARCADE_RELAY_TOKEN: ${ARCADE_RELAY_TOKEN:?Set a random service token}
       ARCADE_RELAY_ORIGIN: https://${MANAGEMENT_WEB_DOMAIN:?Set the public domain}
+      MANAGEMENT_WEB_DB_URL: ${MANAGEMENT_WEB_DB_URL:-sqlite+aiosqlite:////data/management-web.db}
       FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - management_data:/data
     restart: unless-stopped
     networks: [management]
   caddy:
@@ -25,3 +28,4 @@ networks:
 volumes:
   caddy_data:
   caddy_config:
+  management_data:

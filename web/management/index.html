@@ -1,7 +1,229 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DreamRain 管理工作台</title><link rel="stylesheet" href="/arcade/aliases/portal.css"><link rel="stylesheet" href="/manage/app.css"><link rel="stylesheet" href="/manage/tournament.css"><script defer src="/arcade/aliases/relay.js"></script><script defer src="/arcade/aliases/portal.js"></script><script defer src="/manage/clanbattle.js"></script><script defer src="/manage/tournament.js"></script><script defer src="/manage/app.js"></script></head>
-<body><aside class="sidebar"><a class="brand" href="./"><span class="brand-mark">DR</span><span>DreamRain<small>管理工作台</small></span></a><div class="nav-label">工作空间</div><nav id="modules" aria-label="模块导航"></nav><div class="sidebar-foot">身份由机器人确认<br>临时会话 · 授权访问</div></aside>
-<main class="workspace"><header class="topbar"><div><span class="eyebrow">DREAMRAIN / CONSOLE</span><h1 id="page-title">管理工作台</h1></div><div class="account"><span id="identity">等待连接</span><button id="logout" class="secondary" hidden>退出</button></div></header><div id="notice" role="status" aria-live="polite" hidden></div>
-<section id="welcome" class="panel"><h2>连接你的机器人</h2><p>私聊机器人发送【管理后台 [群号或群 UUID]】，打开返回的临时链接。</p><p class="muted">链接最长一小时，请勿转发。断线后请重新获取链接。</p></section>
-<section id="clan-panel" hidden><div class="toolbar"><form id="group-form"><label for="group-id">公会群</label><input id="group-id" pattern="[1-9][0-9]{0,18}|[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}" maxlength="36" required placeholder="群号或群 UUID"><button>查看</button></form><span id="permission" class="muted"></span></div><nav id="clan-tabs" class="tabs" aria-label="会战报表"></nav><form id="editor-filters" class="editor-filters" aria-label="管理筛选" hidden></form><div class="report-heading"><div><h2 id="report-title">会战状态</h2><p id="report-meta" class="muted"></p></div><span id="refresh-state" class="refresh-state" role="status" aria-live="polite"></span><button id="refresh" class="secondary">刷新数据</button></div><div id="report" aria-live="polite"></div><div class="pager"><button id="previous" class="secondary" disabled>上一页</button><span id="page-number"></span><button id="next" class="secondary" disabled>下一页</button></div><p id="report-note" class="muted"></p></section>
-<section id="aliases-panel" class="alias-panel" hidden></section>
-<section id="tournament-panel" hidden></section></main></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DreamRain 管理工作台</title>
+  <link rel="stylesheet" href="/arcade/aliases/portal.css">
+  <link rel="stylesheet" href="/manage/app.css">
+  <link rel="stylesheet" href="/manage/tournament.css">
+  <script defer src="/arcade/aliases/portal.js"></script>
+  <script defer src="/manage/clanbattle.js"></script>
+  <script defer src="/manage/tournament.js"></script>
+  <script defer src="/manage/permissions.js"></script>
+  <script defer src="/manage/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/manage/"><span class="brand-mark">DR</span><span>DreamRain<small>管理工作台</small></span></a>
+    <div class="nav-label">工作空间</div>
+    <nav id="modules" aria-label="模块导航"></nav>
+    <div class="sidebar-foot">独立账号登录<br>QQ 身份由机器人核验</div>
+  </aside>
+
+  <main class="workspace">
+    <header class="topbar">
+      <div><span class="eyebrow">DREAMRAIN / CONSOLE</span><h1 id="page-title">管理工作台</h1></div>
+      <div class="account">
+        <span id="bot-status" class="bot-status" hidden></span>
+        <span id="identity">未登录</span>
+        <button id="refresh-profile" class="secondary" hidden>刷新权限</button>
+        <button id="logout" class="secondary" hidden>退出</button>
+      </div>
+    </header>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+
+    <section id="auth-panel" class="panel auth-panel" data-panel hidden>
+      <div class="auth-tabs" role="tablist" aria-label="账号操作">
+        <button type="button" class="auth-tab" data-auth-tab="login" aria-current="page">登录</button>
+        <button type="button" class="auth-tab" data-auth-tab="register" aria-current="false">注册</button>
+        <button type="button" class="auth-tab" data-auth-tab="reset" aria-current="false">找回密码</button>
+      </div>
+
+      <section id="auth-login-card" class="auth-card">
+        <h2>登录管理账号</h2>
+        <p class="muted">登录后可在账号中心绑定 QQ / OpenID 身份并获取对应模块权限。</p>
+        <form id="login-form" class="auth-form">
+          <label class="manage-field" for="login-username">用户名
+            <input id="login-username" name="username" autocomplete="username" required minlength="3" maxlength="32">
+          </label>
+          <label class="manage-field" for="login-password">密码
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="128">
+          </label>
+          <p id="login-error" class="form-error" role="alert" hidden></p>
+          <button type="submit">登录</button>
+        </form>
+      </section>
+
+      <section id="auth-register-card" class="auth-card" hidden>
+        <h2>创建管理账号</h2>
+        <p class="muted">注册后自动登录。QQ / OpenID 身份需要在账号中心由机器人核验绑定。</p>
+        <form id="register-form" class="auth-form">
+          <label class="manage-field" for="register-username">用户名
+            <input id="register-username" name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[A-Za-z][A-Za-z0-9_.-]{2,31}" title="3-32 位，以字母开头，仅含字母、数字、下划线、点和连字符">
+          </label>
+          <label class="manage-field" for="register-display-name">显示名（选填）
+            <input id="register-display-name" name="display_name" autocomplete="nickname" maxlength="64">
+          </label>
+          <label class="manage-field" for="register-password">密码
+            <input id="register-password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128">
+          </label>
+          <label class="manage-field" for="register-confirm">确认密码
+            <input id="register-confirm" name="confirm_password" type="password" autocomplete="new-password" required minlength="8" maxlength="128">
+          </label>
+          <p id="register-error" class="form-error" role="alert" hidden></p>
+          <button type="submit">注册并登录</button>
+        </form>
+      </section>
+
+      <section id="auth-reset-card" class="auth-card" hidden>
+        <h2>找回密码</h2>
+        <p class="muted">仅已绑定 QQ / OpenID 身份的账号可以自助重置密码。</p>
+        <form id="reset-start-form" class="auth-form">
+          <label class="manage-field" for="reset-username">用户名
+            <input id="reset-username" name="username" autocomplete="username" required minlength="3" maxlength="32">
+          </label>
+          <p id="reset-start-error" class="form-error" role="alert" hidden></p>
+          <button type="submit">获取重置码</button>
+        </form>
+
+        <div id="reset-guide" hidden>
+          <div class="reset-code-block">
+            <span class="muted">重置码</span>
+            <strong id="reset-code" class="code-display"></strong>
+          </div>
+          <p class="muted">在已绑定机器人的 QQ / OpenID 会话中发送：</p>
+          <div class="command-box">
+            <code id="reset-command"></code>
+            <button id="reset-copy" type="button" class="secondary">复制指令</button>
+          </div>
+          <p id="reset-status" class="muted" role="status" aria-live="polite"></p>
+          <p id="reset-countdown" class="muted"></p>
+
+          <form id="reset-complete-form" class="auth-form" hidden>
+            <label class="manage-field" for="reset-new-password">新密码
+              <input id="reset-new-password" name="new_password" type="password" autocomplete="new-password" required minlength="8" maxlength="128">
+            </label>
+            <label class="manage-field" for="reset-confirm-password">确认新密码
+              <input id="reset-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required minlength="8" maxlength="128">
+            </label>
+            <p id="reset-complete-error" class="form-error" role="alert" hidden></p>
+            <button type="submit">完成密码重置</button>
+          </form>
+
+          <button id="reset-restart" type="button" class="secondary">重新开始</button>
+        </div>
+      </section>
+    </section>
+
+    <section id="account-panel" class="account-panel" data-panel hidden>
+      <div class="account-grid">
+        <section class="panel account-card">
+          <h2>账号信息</h2>
+          <dl class="account-facts">
+            <div><dt>用户名</dt><dd id="account-username">—</dd></div>
+            <div><dt>显示名</dt><dd id="account-display-name">—</dd></div>
+            <div><dt>绑定状态</dt><dd id="account-bound-state">未绑定</dd></div>
+          </dl>
+          <h3 class="account-section-title">角色与能力</h3>
+          <div id="account-roles" class="chip-list"></div>
+          <h3 class="account-section-title">可访问模块</h3>
+          <div id="account-modules" class="chip-list"></div>
+        </section>
+
+        <section class="panel account-card">
+          <h2>QQ / OpenID 身份绑定</h2>
+          <p class="muted">在机器人会话中发送绑定指令，核验候补身份后由你在这里确认。绑定决定可访问的模块与权限。</p>
+          <div id="account-binding-summary"></div>
+          <div class="row-actions account-binding-actions">
+            <button id="bind-generate" type="button">生成绑定码</button>
+            <button id="bind-unbind" type="button" class="secondary" hidden>解除绑定</button>
+          </div>
+
+          <div id="bind-flow" class="bind-flow" hidden>
+            <div class="reset-code-block">
+              <span class="muted">绑定码</span>
+              <strong id="bind-code" class="code-display"></strong>
+            </div>
+            <p class="muted">在已绑定机器人的 QQ / OpenID 会话中发送：</p>
+            <div class="command-box">
+              <code id="bind-command"></code>
+              <button id="bind-copy" type="button" class="secondary">复制指令</button>
+            </div>
+            <p id="bind-countdown" class="muted"></p>
+            <p id="bind-state" class="inline-warning" role="status" aria-live="polite"></p>
+
+            <div id="bind-candidate" class="bind-candidate" hidden>
+              <h3>待确认身份</h3>
+              <dl class="account-facts">
+                <div><dt>适配器</dt><dd id="bind-candidate-adapter">—</dd></div>
+                <div><dt>显示名</dt><dd id="bind-candidate-name">—</dd></div>
+                <div><dt>外部标识</dt><dd id="bind-candidate-label">—</dd></div>
+                <div><dt>QQ</dt><dd id="bind-candidate-qq">—</dd></div>
+              </dl>
+              <div class="row-actions">
+                <button id="bind-confirm" type="button">确认绑定</button>
+                <button id="bind-reject" type="button" class="secondary">拒绝（非本人操作）</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel account-card account-password-card">
+          <h2>修改密码</h2>
+          <form id="password-form" class="auth-form">
+            <label class="manage-field" for="current-password">当前密码
+              <input id="current-password" name="current_password" type="password" autocomplete="current-password" required minlength="8" maxlength="128">
+            </label>
+            <label class="manage-field" for="new-password">新密码
+              <input id="new-password" name="new_password" type="password" autocomplete="new-password" required minlength="8" maxlength="128">
+            </label>
+            <label class="manage-field" for="new-password-confirm">确认新密码
+              <input id="new-password-confirm" name="confirm_password" type="password" autocomplete="new-password" required minlength="8" maxlength="128">
+            </label>
+            <p id="password-error" class="form-error" role="alert" hidden></p>
+            <button type="submit">保存新密码</button>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <section id="forbidden-panel" class="panel forbidden-panel" data-panel hidden>
+      <span class="eyebrow">ACCESS CONTROL</span>
+      <h2 id="forbidden-title">无法访问此模块</h2>
+      <p id="forbidden-message" class="muted"></p>
+      <button id="forbidden-account" type="button">前往账号中心</button>
+    </section>
+
+    <section id="clan-panel" data-panel hidden>
+      <div class="toolbar">
+        <form id="group-form">
+          <label for="group-id">公会群</label>
+          <select id="group-picker" hidden aria-label="快捷选择已授权公会群"></select>
+          <input id="group-id" pattern="[1-9][0-9]{0,18}|[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}" maxlength="36" required placeholder="群号或群 UUID">
+          <button>查看</button>
+        </form>
+        <span id="permission" class="muted"></span>
+      </div>
+      <nav id="clan-tabs" class="tabs" aria-label="会战报表"></nav>
+      <form id="editor-filters" class="editor-filters" aria-label="管理筛选" hidden></form>
+      <div class="report-heading">
+        <div><h2 id="report-title">会战状态</h2><p id="report-meta" class="muted"></p></div>
+        <span id="refresh-state" class="refresh-state" role="status" aria-live="polite"></span>
+        <button id="refresh" class="secondary">刷新数据</button>
+      </div>
+      <div id="report" aria-live="polite"></div>
+      <div class="pager">
+        <button id="previous" class="secondary" disabled>上一页</button>
+        <span id="page-number"></span>
+        <button id="next" class="secondary" disabled>下一页</button>
+      </div>
+      <p id="report-note" class="muted"></p>
+    </section>
+
+    <section id="aliases-panel" class="alias-panel" data-panel hidden></section>
+    <section id="tournament-panel" data-panel hidden></section>
+    <section id="permissions-panel" data-panel hidden></section>
+  </main>
+</body>
+</html>

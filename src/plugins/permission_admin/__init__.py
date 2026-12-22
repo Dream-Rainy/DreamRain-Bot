@@ -2,13 +2,14 @@ from nonebot import get_driver, on_command
 from nonebot.adapters import Bot, Event, Message
 from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.params import CommandArg
+from nonebot.permission import Permission
 from nonebot.plugin import PluginMetadata
 from sqlalchemy import select
 
 from src.platform_identity import ProviderAlias
 from src.plugin_adapters.context import BOT_ADMIN
 from src.plugin_routing import register_feature
-from src.qq_identity import number, store_ready
+from src.qq_identity import number, official_superuser, store_ready
 from src.plugins.platform_adapter import identity
 from src.plugins.platform_adapter.context import PlatformContext
 
@@ -49,11 +50,26 @@ __plugin_meta__ = PluginMetadata(
     ),
 )
 
-_cmd = on_command("perm", permission=BOT_ADMIN, priority=1, block=True, force_whitespace=True)
+async def _is_perm_admin(bot: Bot, event: Event) -> bool:
+    if isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent)):
+        return official_superuser(bot, event)
+    return await BOT_ADMIN(bot, event)
+
+
+_cmd = on_command("perm", permission=Permission(_is_perm_admin), priority=1, block=True, force_whitespace=True)
 register_feature(_cmd, "permission_admin", stateless=True)
 
 _TICK = "✓"
 _CROSS = "✗"
+
+
+async def _notify_management(subject_uuid: str | None = None) -> None:
+    try:
+        from src.plugins.management import notify_permissions_invalidated
+
+        await notify_permissions_invalidated(subject_uuid)
+    except Exception:
+        pass
 
 
 def _help(official=False) -> str:
@@ -89,7 +105,20 @@ async def _set_user_rule(rule, target, *, plugin="", enabled, app_id=None):
         owners, legacy = await identity.resolve_user_target(db, target, app_id=app_id)
         for owner in owners:
             await store.set_rule(db, rule, owner, plugin=plugin, enabled=enabled)
-        return legacy
+    manager = get_permission_manager()
+    if legacy is not None and str(legacy).isascii() and str(legacy).isdecimal():
+        user_id = int(legacy)
+        if rule == "blocked_users":
+            update = manager.block_user if enabled else manager.unblock_user
+            update(plugin, user_id)
+        elif rule == "blacklist":
+            update = manager.add_to_blacklist if enabled else manager.remove_from_blacklist
+            update(user_id)
+        elif rule == "whitelist":
+            update = manager.add_to_whitelist if enabled else manager.remove_from_whitelist
+            update(user_id)
+    await _notify_management(owners[0] if owners else None)
+    return legacy
 
 
 async def _set_capability(capability, target, *, enabled, app_id=None):
@@ -97,7 +126,12 @@ async def _set_capability(capability, target, *, enabled, app_id=None):
         owners, legacy = await identity.resolve_user_target(db, target, app_id=app_id)
         for owner in owners:
             await store.set_capability(db, capability, owner, enabled=enabled)
-        return legacy
+    if legacy is not None and str(legacy).isascii() and str(legacy).isdecimal():
+        manager = get_permission_manager()
+        update = manager.grant_capability if enabled else manager.revoke_capability
+        update(capability, int(legacy))
+    await _notify_management(owners[0] if owners else None)
+    return legacy
 
 
 async def _list_capabilities_display(cap_arg, mgr, *, uuid_permissions):
@@ -158,6 +192,7 @@ async def _set_group_rule(plugin, target, *, enabled, app_id=None, uuid_permissi
     if legacy_gid is not None:
         mgr = get_permission_manager()
         (mgr.block_in_group if enabled else mgr.unblock_in_group)(plugin, legacy_gid)
+    await _notify_management(None)
 
 
 async def _list_uuid_rules():
@@ -343,14 +378,20 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             await _cmd.finish("permission_admin 不可禁用自身，该插件始终可用。")
         target_uid = parts[3]
         try:
-            legacy = (
-                await _set_user_rule("blocked_users", target_uid, plugin=pid, enabled=blocked, app_id=app_id)
-                if uuid_permissions else number(target_uid)
-            )
+            if uuid_permissions:
+                await _set_user_rule(
+                    "blocked_users",
+                    target_uid,
+                    plugin=pid,
+                    enabled=blocked,
+                    app_id=app_id,
+                )
+            else:
+                legacy = number(target_uid)
+                (mgr.block_user if blocked else mgr.unblock_user)(pid, int(legacy))
+                await _notify_management()
         except ValueError as exc:
             await _cmd.finish(f"无法识别用户：{exc}")
-        if legacy:
-            (mgr.block_user if blocked else mgr.unblock_user)(pid, int(legacy))
         await _cmd.finish(f"已对用户 {target_uid} {'禁用' if blocked else '恢复'}：{pid}")
 
     if sub == "clear":
@@ -360,6 +401,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             async with identity.get_session() as db, db.begin():
                 await store.clear_blocks(db, parts[1])
         mgr.clear_blocks(parts[1])
+        await _notify_management()
         await _cmd.finish(f"已清除禁用记录：{parts[1]}")
 
     if sub == "wl":
@@ -495,18 +537,18 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             enabled = action == "add"
             target = parts[2]
             try:
-                legacy = (
+                if uuid_permissions:
                     await _set_user_rule(sub, target, enabled=enabled, app_id=app_id)
-                    if uuid_permissions else number(target)
-                )
+                else:
+                    legacy = number(target)
+                    if black:
+                        update = mgr.add_to_blacklist if enabled else mgr.remove_from_blacklist
+                    else:
+                        update = mgr.add_to_whitelist if enabled else mgr.remove_from_whitelist
+                    update(int(legacy))
+                    await _notify_management()
             except ValueError as exc:
                 await _cmd.finish(f"无法识别用户：{exc}")
-            if legacy:
-                if black:
-                    update = mgr.add_to_blacklist if enabled else mgr.remove_from_blacklist
-                else:
-                    update = mgr.add_to_whitelist if enabled else mgr.remove_from_whitelist
-                update(int(legacy))
             await _cmd.finish(f"已添加 {target} 到{label}" if enabled else f"已从{label}移除 {target}")
         await _cmd.finish(usage)
 
@@ -540,14 +582,14 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             try:
                 cap_norm = store._capability(cap_name)
                 if uuid_permissions:
-                    legacy = await _set_capability(cap_norm, target, enabled=enabled, app_id=app_id)
+                    await _set_capability(cap_norm, target, enabled=enabled, app_id=app_id)
                 else:
                     legacy = number(target)
-                if legacy:
                     if enabled:
                         mgr.grant_capability(cap_norm, int(legacy))
                     else:
                         mgr.revoke_capability(cap_norm, int(legacy))
+                    await _notify_management()
             except ValueError as exc:
                 await _cmd.finish(f"无法设置能力：{exc}")
             if enabled:

@@ -382,7 +382,13 @@ async def test_management_relay_serves_only_static_assets_and_no_bot_api():
     app = create_app(token="a" * 32, public_url="http://127.0.0.1")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as c:
         index = await c.get('/manage/')
-        for path in ('/manage/clanbattle/', '/manage/aliases/'):
+        for path in (
+            '/manage/clanbattle/',
+            '/manage/aliases/',
+            '/manage/login/',
+            '/manage/account/',
+            '/manage/permissions/',
+        ):
             response = await c.get(path)
             assert response.status_code == 200 and response.content == index.content
             assert response.headers['content-type'].startswith('text/html')
@@ -391,6 +397,8 @@ async def test_management_relay_serves_only_static_assets_and_no_bot_api():
                 attrs = dict(attrs)
                 if tag in ('link', 'script'):self.urls.append(attrs.get('href', attrs.get('src')))
         assets = Assets();assets.urls = [];assets.feed(index.text)
+        assert "/manage/permissions.js" in assets.urls
+        assert "/arcade/aliases/relay.js" not in assets.urls
         for path in assets.urls:
             assert path.startswith('/')
             response = await c.get(path)
@@ -398,7 +406,8 @@ async def test_management_relay_serves_only_static_assets_and_no_bot_api():
             assert ('text/css' if path.endswith('.css') else 'javascript') in response.headers['content-type']
         assert (await c.get('/arcade/aliases/')).status_code == 200
         assert (await c.get("/arcade/aliases/alias-view.html")).headers["content-type"].startswith("text/html")
-        for path in ('/manage/api/me', '/manage/unknown/', '/manage/clanbattle/people/', '/manage/clanbattle/app.js'):
+        assert (await c.get('/manage/api/me')).status_code == 401
+        for path in ('/manage/unknown/', '/manage/clanbattle/people/', '/manage/clanbattle/app.js'):
             assert (await c.get(path)).status_code == 404
         assert (await c.get("/manage/%2e%2e/%2e%2e/.env")).status_code == 404
 
@@ -467,7 +476,9 @@ async def test_group_proof_reused_only_within_request_and_never_after_role_chang
     calls.clear(); c.login(999)
     assert (await c.client.get('/manage/api/clanbattle/settings')).status_code == 200
     assert calls == [(789,10000)]
-    calls.clear(); c.login(123, None)
+    calls.clear()
+    monkeypatch.setattr(c.permission, "_capabilities", {"clanbattle.view": {123}})
+    c.login(123, None)
     assert (await c.client.get('/manage/api/clanbattle/settings?group=790')).status_code == 403
     assert calls == [(790,10000)]
 
@@ -842,3 +853,172 @@ async def test_should_keep_disputed_knives_visible_and_label_only_applications(l
     items = reply.json()["items"]
     assert {e["text"] for e in items if e["qq"] == "123" and "待核验" in e["status"]} == {first, second}
     assert {(e["kind"], e["status"]) for e in items if e["qq"] == "456"} == {("tree", ""), ("apply", "有挂树登记，需确认")}
+
+
+async def test_management_alias_requires_capability_and_never_opens_permissions(
+    console,
+    seeded_song_db,
+    uuid_storage,
+):
+    from src.plugins.permission_admin import store
+    from src.plugins.platform_adapter import identity
+
+    # Arrange
+    c = console
+    async with uuid_storage.begin() as db:
+        subject = await identity.verified_user(db, number="123")
+    member = c.portal.sessions.issue(
+        platform_id="123",
+        adapter="onebot",
+        label="成员123",
+        bot_id="10000",
+        subject=subject,
+        legacy_qq="123",
+    )
+    c.client.headers["Authorization"] = f"Bearer {member.key}"
+
+    # Act / Assert: no capability means no module access.
+    denied = await c.client.get("/manage/api/aliases/games")
+    assert denied.status_code == 403
+
+    # Arrange: grant the explicit review capability in the identity database.
+    async with uuid_storage.begin() as db:
+        await store.set_capability(db, "aliases.review", subject, enabled=True)
+
+    # Act / Assert: aliases opens, but the superuser-only permissions module stays closed.
+    allowed = await c.client.get("/manage/api/aliases/games")
+    assert allowed.status_code == 200, allowed.text
+    assert "maimai" in allowed.json()
+    assert (await c.client.get("/manage/api/permissions/overview")).status_code == 403
+
+
+async def test_management_clanbattle_requires_membership_or_capability(console, monkeypatch):
+    # Arrange
+    c = console
+    monkeypatch.setattr(c.clan, "run_group", {789: {}, 790: {}})
+    monkeypatch.setattr(c.clan, "clanbattle_info", {})
+
+    # Act / Assert: an outsider sees no clanbattle module or groups.
+    outsider = c.login(111, None)
+    outsider_me = await c.client.get("/manage/api/me")
+    assert outsider_me.status_code == 200
+    assert "clanbattle" not in {module["id"] for module in outsider_me.json()["modules"]}
+    outsider_permissions = await c.portal.resolve_member_permissions(outsider)
+    assert "clanbattle" not in outsider_permissions["modules"]
+    assert outsider_permissions["clanbattle_groups"] == []
+
+    # Arrange: a plain member of group 789, while the bot is not in group 790.
+    member = c.login(123, None)
+
+    # Act / Assert: membership alone exposes only the group the member belongs to.
+    member_me = await c.client.get("/manage/api/me")
+    assert member_me.status_code == 200
+    assert "clanbattle" in {module["id"] for module in member_me.json()["modules"]}
+    member_permissions = await c.portal.resolve_member_permissions(member)
+    assert "clanbattle" in member_permissions["modules"]
+    assert member_permissions["clanbattle_groups"] == [
+        {"id": "789", "label": "789", "editable": False}
+    ]
+
+
+async def test_management_permissions_is_superuser_only_and_mutates_rules(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    from src.plugins.management import permissions_adapter
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.platform_adapter import identity
+
+    # Arrange
+    c = console
+    monkeypatch.setattr(permissions_adapter, "store_ready", lambda: True)
+    monkeypatch.setattr(PermissionManager, "_persist_to_disk", lambda self: None)
+    monkeypatch.setattr(c.permission, "_capabilities", {})
+    monkeypatch.setattr(c.permission, "_global_whitelist", set())
+    async with uuid_storage.begin() as db:
+        target_subject = await identity.verified_user(db, number="123")
+
+    # Act / Assert: a non-superuser cannot enter the module.
+    c.login(123, None)
+    assert (await c.client.get("/manage/api/permissions/overview")).status_code == 403
+
+    # Arrange: switch to the configured superuser.
+    c.login(999, None)
+    overview = await c.client.get("/manage/api/permissions/overview")
+    assert overview.status_code == 200, overview.text
+    assert overview.json()["known_capabilities"] == list(
+        permissions_adapter.KNOWN_CAPABILITIES
+    )
+
+    # Act: grant and revoke a capability, then verify both the overview and memory manager.
+    grant = await c.client.post(
+        "/manage/api/permissions/capabilities/grant",
+        json={"capability": "aliases.review", "target": "123"},
+    )
+    assert grant.status_code == 200 and grant.json() == {"ok": True}
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    capabilities = {
+        item["capability"]: item["targets"] for item in overview["capabilities"]
+    }
+    assert capabilities["aliases.review"] == [
+        {
+            "id": "123",
+            "subject_uuid": target_subject,
+            "legacy_qq": "123",
+        }
+    ]
+    assert c.permission.has_capability(123, "aliases.review")
+
+    revoke = await c.client.post(
+        "/manage/api/permissions/capabilities/revoke",
+        json={"capability": "aliases.review", "target": "123"},
+    )
+    assert revoke.status_code == 200 and revoke.json() == {"ok": True}
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    assert "aliases.review" not in {
+        item["capability"] for item in overview["capabilities"]
+    }
+    assert not c.permission.has_capability(123, "aliases.review")
+
+    # Act: add/remove a global blacklist entry.
+    blacklist = await c.client.post(
+        "/manage/api/permissions/global/blacklist",
+        json={"target": "123", "enabled": True},
+    )
+    assert blacklist.status_code == 200 and blacklist.json() == {"ok": True}
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    assert overview["global"]["blacklist"] == [
+        {
+            "id": "123",
+            "subject_uuid": target_subject,
+            "legacy_qq": "123",
+        }
+    ]
+    unblacklist = await c.client.post(
+        "/manage/api/permissions/global/blacklist",
+        json={"target": "123", "enabled": False},
+    )
+    assert unblacklist.status_code == 200 and unblacklist.json() == {"ok": True}
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    assert overview["global"]["blacklist"] == []
+
+    # Act: block/unblock a plugin in one group.
+    blocked = await c.client.post(
+        "/manage/api/permissions/plugins/group",
+        json={"plugin": "priconne", "group": "789", "blocked": True},
+    )
+    assert blocked.status_code == 200 and blocked.json() == {"ok": True}
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    plugin = next(item for item in overview["plugins"] if item["id"] == "priconne")
+    assert plugin["blocked_groups"] == ["789"]
+    unblocked = await c.client.post(
+        "/manage/api/permissions/plugins/group",
+        json={"plugin": "priconne", "group": "789", "blocked": False},
+    )
+    assert unblocked.status_code == 200 and unblocked.json() == {"ok": True}
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    assert all(
+        "789" not in item["blocked_groups"]
+        for item in overview["plugins"]
+    )

@@ -9,6 +9,9 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from nonebot import logger
+from sqlalchemy.exc import SQLAlchemyError
+
+from .session import Identity
 
 PATH = re.compile(r"(?:me|modules|logout|[a-z][a-z0-9_-]*/[A-Za-z0-9_/-]+)")
 request_scope = ContextVar("management_request", default=None)
@@ -21,6 +24,37 @@ class Module:
     plugin: str
     dispatch: object
     authorize: object
+    groups_provider: object = None
+
+
+async def member_capabilities(member) -> list[str]:
+    from src.plugins.permission_admin import store
+    from src.plugins.permission_admin.core import get_permission_manager
+    from src.plugins.platform_adapter import identity
+
+    capabilities: set[str] = set()
+    business_id = member.business_id
+    if business_id is not None and str(business_id).isdecimal():
+        capabilities.update(
+            get_permission_manager().list_user_capabilities(int(str(business_id)))
+        )
+    if member.subject is not None:
+        try:
+            async with identity.get_session() as db, db.begin():
+                owner = await member.current_subject(db)
+                stored = await store.list_capabilities(db)
+        except (SQLAlchemyError, RuntimeError, ValueError):
+            stored = {}
+        else:
+            for capability, owners in stored.items():
+                if owner in owners or member.subject in owners:
+                    capabilities.add(capability)
+    return sorted(capabilities)
+
+
+async def member_has_capability(member, *capabilities: str) -> bool:
+    available = set(await member_capabilities(member))
+    return any(capability.strip().lower() in available for capability in capabilities)
 
 
 async def context_allowed(plugin, member, group_id=None):
@@ -60,6 +94,88 @@ class Portal:
         if module.id in self.modules:
             raise ValueError(f"Duplicate management module: {module.id}")
         self.modules[module.id] = module
+
+    async def resolve_member_permissions(self, member) -> dict:
+        scope = {"id": uuid4().hex, "active": True, "groups": {}, "auth_calls": 0, "auth_seconds": 0}
+        token = request_scope.set(scope)
+        try:
+            if not await context_allowed("management", member):
+                return {
+                    "is_superuser": False,
+                    "blocked": True,
+                    "capabilities": [],
+                    "modules": [],
+                    "clanbattle_groups": [],
+                }
+            is_superuser = self.sessions.admin(member)
+            capabilities = await member_capabilities(member)
+            modules = []
+            for module in self.modules.values():
+                if await context_allowed(module.plugin, member) and await module.authorize(member):
+                    modules.append(module.id)
+            clanbattle_groups = []
+            clanbattle_module = self.modules.get("clanbattle")
+            if (
+                "clanbattle" in modules
+                and clanbattle_module is not None
+                and clanbattle_module.groups_provider is not None
+            ):
+                clanbattle_groups = await clanbattle_module.groups_provider(member)
+            return {
+                "is_superuser": is_superuser,
+                "blocked": False,
+                "capabilities": capabilities,
+                "modules": modules,
+                "clanbattle_groups": clanbattle_groups,
+            }
+        finally:
+            scope["active"] = False
+            scope["groups"].clear()
+            request_scope.reset(token)
+
+    async def dispatch_actor(
+        self,
+        module_id: str,
+        method: str,
+        subpath: str,
+        query: dict,
+        body: dict | None,
+        actor: dict,
+    ) -> tuple[int, dict]:
+        member = Identity.from_actor(actor)
+        scope = {"id": uuid4().hex, "active": True, "groups": {}, "auth_calls": 0, "auth_seconds": 0}
+        token = request_scope.set(scope)
+        try:
+            try:
+                if method not in {"GET", "POST"}:
+                    raise HTTPException(405, "操作方式不正确")
+                if not PATH.fullmatch(f"{module_id}/{subpath}"):
+                    raise HTTPException(404, "接口不存在")
+                if not await context_allowed("management", member):
+                    raise HTTPException(403, "后台访问已被禁用")
+                module = self.modules.get(module_id)
+                if module is None:
+                    raise HTTPException(404, "模块不存在")
+                if not await context_allowed(module.plugin, member) or not await module.authorize(member):
+                    raise HTTPException(403, "没有该模块的访问权限")
+                result = await module.dispatch(member, method, subpath, query, body)
+                encoded = json.dumps(result, ensure_ascii=False).encode("utf-8")
+                if len(encoded) > 480000:
+                    raise HTTPException(413, "结果过多，请缩小查询范围")
+                return 200, result
+            except HTTPException as exc:
+                return exc.status_code, {"detail": exc.detail}
+            except (ValueError, TypeError, KeyError):
+                return 422, {"detail": "请求参数不正确"}
+            except Exception:
+                logger.exception("Management dispatch failed")
+                return 503, {"detail": "服务暂时不可用，请稍后重试"}
+        finally:
+            scope["active"] = False
+            scope["groups"].clear()
+            request_scope.reset(token)
+            for cleanup in list(member.cleanup):
+                cleanup()
 
     async def handle(self, request: Request, path: str):
         started = perf_counter()

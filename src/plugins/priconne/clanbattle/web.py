@@ -1,11 +1,13 @@
 """Clan battle management adapter; all group privileges are checked on the bot."""
+from pathlib import Path
+
 from fastapi import HTTPException
 from nonebot import get_bot, require
 from time import perf_counter
 
 require("src.plugins.management")
 from src.plugins.management import portal
-from src.plugins.management.portal import Module, context_allowed, request_scope
+from src.plugins.management.portal import Module, context_allowed, member_has_capability, request_scope
 from src.qq_identity import OfficialIdentity, group_by_number, group_for, native_group
 from src.platform_identity import IdentityConflict, ProviderKey
 from src.plugins.platform_adapter import identity
@@ -13,6 +15,50 @@ from src.plugins.management.session import group_identifier
 from src.plugins.platform_adapter.legacy import OfficialGroupMembers
 from .service import battle_group, query_report, push_settings, update_push_settings, freshness
 from .service import people_data, change_member_link, remove_registration, record_rows, record_view, record_detail, change_record
+
+
+def _group_value(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        try:
+            return group_identifier(value)
+        except ValueError:
+            return None
+    return None
+
+
+def discover_clanbattle_groups() -> list[int | str]:
+    from src.plugins.priconne import clanbattle
+
+    groups: set[int | str] = set()
+    for values in (clanbattle.run_group, clanbattle.clanbattle_info):
+        if not isinstance(values, dict):
+            continue
+        for value in values.keys():
+            normalized = _group_value(value)
+            if normalized is not None:
+                groups.add(normalized)
+    clan_path = getattr(clanbattle, "clan_path", None)
+    if clan_path:
+        try:
+            root = Path(clan_path)
+            for child in root.iterdir():
+                if child.is_dir() and (child / "clanbattle.json").is_file():
+                    normalized = _group_value(child.name)
+                    if normalized is not None:
+                        groups.add(normalized)
+        except OSError:
+            pass
+    push_settings = getattr(clanbattle, "_push_settings", None)
+    if isinstance(push_settings, dict):
+        for value in push_settings:
+            normalized = _group_value(value)
+            if normalized is not None:
+                groups.add(normalized)
+    return sorted(groups, key=lambda value: (0, value) if isinstance(value, int) else (1, value))
 
 
 async def group_access(member, group_id, *, write=False):
@@ -25,10 +71,18 @@ async def group_access(member, group_id, *, write=False):
     proof = scope["groups"].get(key) if scope is not None else None
     started = perf_counter()
     try:
-        if member.group_id is None and not await context_allowed("management", member, group_id):
+        if not await context_allowed("management", member, group_id):
             raise HTTPException(403, "该群的管理后台已禁用")
         if not await context_allowed("priconne", member, group_id):
             raise HTTPException(403, "没有该群的会战访问权限")
+        is_super_or_manage = portal.sessions.admin(member) or await member_has_capability(
+            member,
+            "clanbattle.manage",
+        )
+        can_view_any = is_super_or_manage or await member_has_capability(
+            member,
+            "clanbattle.view",
+        )
         if proof is not None:
             bot, admin = proof
             if write and not admin:
@@ -55,9 +109,26 @@ async def group_access(member, group_id, *, write=False):
             async with identity.get_session() as db, db.begin():
                 user = await member.current_subject(db) if member.subject else member.legacy_qq
             if not user:
+                if can_view_any:
+                    admin = is_super_or_manage
+                    if write and not admin:
+                        raise HTTPException(403, "仅群管理员可修改设置")
+                    if scope is not None:
+                        scope["groups"][key] = (lookup, admin)
+                    return lookup, admin
                 raise HTTPException(403, "请先核验好友和群成员身份")
-            current = await lookup.get_group_member_info(group_id=group_id, user_id=user)
-            admin = current["role"] in {"admin", "owner"} or portal.sessions.admin(member)
+            try:
+                current = await lookup.get_group_member_info(group_id=group_id, user_id=user)
+            except ValueError:
+                if not can_view_any:
+                    raise
+                admin = is_super_or_manage
+                if write and not admin:
+                    raise HTTPException(403, "仅群管理员可修改设置")
+                if scope is not None:
+                    scope["groups"][key] = (lookup, admin)
+                return lookup, admin
+            admin = current["role"] in {"admin", "owner"} or is_super_or_manage
             if write and not admin:
                 raise HTTPException(403, "仅群管理员可修改设置")
             if scope is not None:
@@ -73,10 +144,16 @@ async def group_access(member, group_id, *, write=False):
         if scope is not None:
             scope["auth_calls"] += 1
         await bot.get_group_member_info(group_id=group_id, user_id=int(bot.self_id), no_cache=True)
-        if portal.sessions.admin(member):
+        if is_super_or_manage:
             if scope is not None:
                 scope["groups"][key] = (bot, True)
             return bot, True
+        if can_view_any:
+            if write:
+                raise HTTPException(403, "仅群管理员可修改设置")
+            if scope is not None:
+                scope["groups"][key] = (bot, False)
+            return bot, False
         if scope is not None:
             scope["auth_calls"] += 1
         role = await bot.get_group_member_info(group_id=group_id, user_id=int(member.platform_id), no_cache=True)
@@ -97,16 +174,53 @@ async def group_access(member, group_id, *, write=False):
             scope["auth_seconds"] += perf_counter()-started
 
 
+async def accessible_groups(member) -> list[dict]:
+    if member.adapter not in {"onebot", "qq"}:
+        return []
+    if member.group_id is not None:
+        try:
+            _, admin = await group_access(member, member.group_id)
+        except HTTPException:
+            return []
+        return [
+            {
+                "id": str(member.group_id),
+                "label": str(member.group_id),
+                "editable": bool(admin),
+            }
+        ]
+    groups = []
+    for group_id in discover_clanbattle_groups():
+        try:
+            _, admin = await group_access(member, group_id)
+        except HTTPException:
+            continue
+        groups.append(
+            {
+                "id": str(group_id),
+                "label": str(group_id),
+                "editable": bool(admin),
+            }
+        )
+    return groups
+
+
 async def authorize(member):
     if member.adapter not in {"onebot", "qq"}:
         return False
-    if member.group_id is None:
+    if member.group_id is not None:
+        try:
+            await group_access(member, member.group_id)
+            return True
+        except HTTPException:
+            return False
+    if portal.sessions.admin(member) or await member_has_capability(
+        member,
+        "clanbattle.manage",
+        "clanbattle.view",
+    ):
         return True
-    try:
-        await group_access(member, member.group_id)
-        return True
-    except HTTPException:
-        return False
+    return bool(await accessible_groups(member))
 
 
 def wire_data(value):
@@ -124,10 +238,14 @@ async def dispatch(member, method, path, query, body):
     parts = path.split("/")
     record_route = (len(parts) in (2, 3) and parts[0] == "records" and parts[1].isascii() and parts[1].isdigit()
                     and (len(parts) == 2 or parts[2] in {"preview", "save"}))
-    if path not in {"status", "daily", "members", "ranges", "queues", "carryover", "settings", "people", "people/link", "queues/delete", "records"} and not record_route:
+    if path not in {"groups", "status", "daily", "members", "ranges", "queues", "carryover", "settings", "people", "people/link", "queues/delete", "records"} and not record_route:
         raise HTTPException(404, "接口不存在")
     if set(query) - {"group", "offset", "limit", "q", "state", "pcrid", "day", "boss", "kind"}:
         raise HTTPException(422, "查询参数不正确")
+    if path == "groups":
+        if method != "GET":
+            raise HTTPException(405, "操作方式不正确")
+        return {"groups": await accessible_groups(member)}
     raw = query.get("group", str(member.group_id or ""))
     try:
         group_id = group_identifier(raw)
@@ -253,7 +371,18 @@ async def dispatch(member, method, path, query, body):
 
 
 def register():
-    portal.register(Module("clanbattle", "公会战", "priconne", dispatch, authorize))
+    if "clanbattle" in portal.modules:
+        return
+    portal.register(
+        Module(
+            "clanbattle",
+            "公会战",
+            "priconne",
+            dispatch,
+            authorize,
+            groups_provider=accessible_groups,
+        )
+    )
 
 
 def _body(body, fields):

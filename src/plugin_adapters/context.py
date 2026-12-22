@@ -27,8 +27,10 @@ async def is_admin(bot: Bot, event: GroupEvent):
 
 
 async def is_superuser(bot: Bot, event: Event):
-    if isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent)):
+    if isinstance(event, C2CMessageCreateEvent):
         return proof.official_superuser(bot, event)
+    if isinstance(event, GroupMessageCreateEvent):
+        return False
     return await SUPERUSER(bot, event)
 
 
