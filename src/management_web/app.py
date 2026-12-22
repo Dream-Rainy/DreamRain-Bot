@@ -419,6 +419,10 @@ def attach_management(
                 return code
         raise HTTPException(503, "生成验证码失败，请稍后重试")
 
+    @app.get("/manage/api/health")
+    async def health():
+        return {"ok": True, "bot_online": hub.connected}
+
     @app.post("/manage/api/auth/register", status_code=201)
     async def auth_register(request: Request):
         verify_write_origin(request, expected_origin)

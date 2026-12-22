@@ -34,20 +34,49 @@ import {
   TeamOutlined,
 } from "@ant-design/icons";
 import { apiRequest, formatDateTime, formatNumber } from "../api/client";
-import type { Profile } from "../types";
+import type { GroupEntry, Profile } from "../types";
 
 const { Text } = Typography;
 
-type ClanView = "panel" | "ranges" | "boss" | "people" | "records" | "settings";
+type ClanView =
+  | "status"
+  | "daily"
+  | "members"
+  | "ranges"
+  | "queues"
+  | "carryover"
+  | "people"
+  | "records"
+  | "settings";
 
 const CLAN_TABS: { key: ClanView; label: string }[] = [
-  { key: "panel", label: "出刀面板" },
-  { key: "ranges", label: "伤害分布" },
-  { key: "boss", label: "Boss 进度" },
-  { key: "people", label: "成员管理" },
-  { key: "records", label: "出刀记录" },
-  { key: "settings", label: "群设置" },
+  { key: "status", label: "会战状态" },
+  { key: "daily", label: "今日出刀" },
+  { key: "members", label: "五日明细" },
+  { key: "ranges", label: "刀伤分档" },
+  { key: "queues", label: "登记队列" },
+  { key: "carryover", label: "补偿库存" },
+  { key: "people", label: "人员管理" },
+  { key: "records", label: "出刀纠正" },
+  { key: "settings", label: "播报设置" },
 ];
+
+const formatGroupSubtext = (g: GroupEntry): string => {
+  const parts: string[] = [];
+  if (g.legacy_group) {
+    parts.push(`群号 ${g.legacy_group}`);
+  } else if (/^[0-9]+$/.test(String(g.id))) {
+    parts.push(`群号 ${g.id}`);
+  }
+  if (g.group_openid) {
+    parts.push(
+      `OpenID ${g.group_openid.length > 16 ? `${g.group_openid.slice(0, 8)}…${g.group_openid.slice(-6)}` : g.group_openid}`,
+    );
+  } else if (!/^[0-9]+$/.test(String(g.id))) {
+    parts.push(`UUID ${String(g.id).slice(0, 8)}…`);
+  }
+  return parts.join(" · ");
+};
 
 const STATE_LABELS: Record<string, { text: string; color: string }> = {
   bound: { text: "已关联", color: "success" },
@@ -72,16 +101,26 @@ interface ClanbattlePageProps {
 
 export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const { message } = AntdApp.useApp();
-  const groups = profile.clanbattle_groups || profile.groups || [];
-  const [groupId, setGroupId] = useState<string>(groups[0]?.id ? String(groups[0].id) : "");
-  const [manualGroup, setManualGroup] = useState<string>(groups[0]?.id ? String(groups[0].id) : "");
-  const [view, setView] = useState<ClanView>("panel");
+  const initialGroups = profile.clanbattle_groups || profile.groups || [];
+  const [groups, setGroups] = useState<GroupEntry[]>(initialGroups);
+  const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupId, setGroupId] = useState<string>(
+    initialGroups[0]?.id ? String(initialGroups[0].id) : "",
+  );
+  const [showManualInput, setShowManualInput] = useState(false);
+  const [manualGroup, setManualGroup] = useState<string>("");
+  const [view, setView] = useState<ClanView>("status");
   const [offset, setOffset] = useState(0);
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState<string>("");
   const [refreshedAt, setRefreshedAt] = useState<string>("");
+  const canManualOverride = Boolean(
+    profile.admin ||
+      profile.capabilities.includes("clanbattle.manage") ||
+      profile.capabilities.includes("clanbattle.view"),
+  );
 
   // Settings form state
   const [settingsDraft, setSettingsDraft] = useState<{ broadcast: boolean; rankline: boolean }>({
@@ -105,11 +144,32 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const [corrPreviewing, setCorrPreviewing] = useState(false);
   const [corrSaving, setCorrSaving] = useState(false);
 
+  const loadGroups = useCallback(async () => {
+    setGroupsLoading(true);
+    try {
+      const res = await apiRequest<{ groups?: GroupEntry[] }>("clanbattle/groups");
+      const next = Array.isArray(res?.groups) ? res.groups : [];
+      setGroups(next);
+      setGroupId((current) => {
+        if (current && (next.some((g) => String(g.id) === current) || showManualInput)) {
+          return current;
+        }
+        return next[0]?.id ? String(next[0].id) : current;
+      });
+    } catch {
+      // Keep profile-seeded groups if the refresh call fails.
+    } finally {
+      setGroupsLoading(false);
+    }
+  }, [showManualInput]);
+
+  useEffect(() => {
+    loadGroups();
+  }, [loadGroups]);
+
   useEffect(() => {
     if (!groupId && groups.length > 0) {
-      const first = String(groups[0].id);
-      setGroupId(first);
-      setManualGroup(first);
+      setGroupId(String(groups[0].id));
     }
   }, [groups, groupId]);
 
@@ -163,8 +223,8 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
 
   const handleGroupSwitch = (next: string) => {
     const clean = next.trim();
+    if (!clean) return;
     setGroupId(clean);
-    setManualGroup(clean);
     setOffset(0);
     setData(null);
   };
@@ -467,6 +527,8 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           </Row>
         ) : null}
 
+        {report.note ? <Alert type="info" showIcon message={report.note} /> : null}
+
         {(report.sections || []).map(
           ([title, cols, rows]: [string, string[], any[][]], sIdx: number) => (
             <Card key={sIdx} size="small" title={title || undefined}>
@@ -486,6 +548,48 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
             </Card>
           ),
         )}
+
+        {view === "queues" && data?.editable && Array.isArray(data?.items) && data.items.length > 0 ? (
+          <Card size="small" title="队列清理（管理员）">
+            <Table<any>
+              size="small"
+              pagination={false}
+              scroll={{ x: "max-content" }}
+              rowKey={(item) => `${item.kind}-${item.id}`}
+              dataSource={data.items}
+              columns={[
+                {
+                  title: "类型",
+                  dataIndex: "kind",
+                  render: (kind: string) => (
+                    <Tag color={kind === "tree" ? "orange" : kind === "subscribe" ? "purple" : "blue"}>
+                      {kind === "tree" ? "挂树" : kind === "subscribe" ? "预约" : "申请"}
+                    </Tag>
+                  ),
+                },
+                { title: "目标", render: (_, item) => `${item.boss}王${item.lap ? ` · ${item.lap}周目` : ""}` },
+                { title: "成员", dataIndex: "name", render: (v: string, item: any) => v || item.qq || "—" },
+                { title: "留言 / 状态", render: (_, item) => [item.text, item.status].filter(Boolean).join(" · ") || "—" },
+                {
+                  title: "操作",
+                  key: "action",
+                  render: (_, item) => (
+                    <Popconfirm
+                      title="确认清理这条登记？"
+                      onConfirm={() => handleDeleteQueue(item)}
+                      okText="清理"
+                      cancelText="取消"
+                    >
+                      <Button size="small" danger>
+                        清理
+                      </Button>
+                    </Popconfirm>
+                  ),
+                },
+              ]}
+            />
+          </Card>
+        ) : null}
       </Space>
     );
   };
@@ -911,32 +1015,87 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Card size="small">
         <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
-          <Space wrap>
+          <Space wrap align="center">
             <TeamOutlined />
-            {groups.length > 0 ? (
-              <Select
-                style={{ minWidth: 220 }}
-                value={groups.some((g) => String(g.id) === groupId) ? groupId : undefined}
-                placeholder="快捷选择已授权公会群"
-                onChange={(val) => handleGroupSwitch(String(val))}
-                options={groups.map((g) => ({
+            <Select
+              style={{ minWidth: 280 }}
+              loading={groupsLoading}
+              showSearch
+              optionFilterProp="searchText"
+              value={groups.some((g) => String(g.id) === groupId) ? groupId : undefined}
+              placeholder={
+                groups.length > 0 ? "选择已授权的公会群" : "暂未发现有权限的公会群"
+              }
+              notFoundContent="未找到有权限的公会群"
+              onChange={(val) => {
+                setShowManualInput(false);
+                handleGroupSwitch(String(val));
+              }}
+              options={groups.map((g) => {
+                const display = g.label || g.name || String(g.id);
+                const sub = formatGroupSubtext(g);
+                return {
                   value: String(g.id),
-                  label: g.label ? `${g.label} (${g.id})` : String(g.id),
-                }))}
-              />
+                  label: display,
+                  searchText: `${display} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`,
+                  sub,
+                  adapter: g.adapter,
+                  editable: g.editable,
+                };
+              })}
+              optionRender={(option) => (
+                <div style={{ padding: "2px 0" }}>
+                  <Space size={6}>
+                    <Text strong>{option.data.label}</Text>
+                    {option.data.adapter === "qq" ? (
+                      <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                        官方群
+                      </Tag>
+                    ) : null}
+                    {option.data.editable ? (
+                      <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                        可管理
+                      </Tag>
+                    ) : null}
+                  </Space>
+                  {option.data.sub ? (
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        {option.data.sub}
+                      </Text>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            />
+            {canManualOverride ? (
+              showManualInput ? (
+                <Space.Compact>
+                  <Input
+                    style={{ width: 240 }}
+                    placeholder="群号 / 群 UUID / 官方群 OpenID"
+                    value={manualGroup}
+                    onChange={(e) => setManualGroup(e.target.value)}
+                    onPressEnter={() => handleGroupSwitch(manualGroup)}
+                  />
+                  <Button type="primary" onClick={() => handleGroupSwitch(manualGroup)}>
+                    切换
+                  </Button>
+                  <Button onClick={() => setShowManualInput(false)}>收起</Button>
+                </Space.Compact>
+              ) : (
+                <Button
+                  type="link"
+                  size="small"
+                  onClick={() => {
+                    setManualGroup(groupId);
+                    setShowManualInput(true);
+                  }}
+                >
+                  手动指定群标识
+                </Button>
+              )
             ) : null}
-            <Space.Compact>
-              <Input
-                style={{ width: 180 }}
-                placeholder="输入群号"
-                value={manualGroup}
-                onChange={(e) => setManualGroup(e.target.value)}
-                onPressEnter={() => handleGroupSwitch(manualGroup)}
-              />
-              <Button type="primary" onClick={() => handleGroupSwitch(manualGroup)}>
-                切换群
-              </Button>
-            </Space.Compact>
           </Space>
 
           <Space>
@@ -952,7 +1111,14 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
             {refreshedAt ? (
               <Badge status="success" text={`已刷新 ${refreshedAt}`} />
             ) : null}
-            <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
+            <Button
+              icon={<ReloadOutlined />}
+              loading={loading || groupsLoading}
+              onClick={() => {
+                loadGroups();
+                load();
+              }}
+            >
               刷新
             </Button>
           </Space>
@@ -961,7 +1127,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
 
       {!groupId ? (
         <Card>
-          <Empty description="请选择或输入有权限的公会群号" />
+          <Empty description="暂未发现有权限的公会群，请先在对应群内启用会战或联系管理员授权" />
         </Card>
       ) : (
         <Card>

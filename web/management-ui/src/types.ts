@@ -24,6 +24,12 @@ export interface IdentityBindingInfo {
 export interface GroupEntry {
   id: string;
   label?: string;
+  name?: string;
+  clan_name?: string;
+  adapter?: "onebot" | "qq" | string;
+  group_openid?: string;
+  legacy_group?: string;
+  editable?: boolean;
 }
 
 export interface Profile {

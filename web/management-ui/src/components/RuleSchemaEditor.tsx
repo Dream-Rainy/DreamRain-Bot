@@ -233,17 +233,19 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               onChange={(v) => commit((d) => { d.participation.mode = v; })}
               options={PARTICIPATION_MODE_OPTIONS.map((opt) => ({
                 value: opt.value,
-                label: (
-                  <div>
-                    <Text strong>{opt.label}</Text>
-                    <div>
-                      <Text type="secondary" style={{ fontSize: 11 }}>
-                        {opt.description}
-                      </Text>
-                    </div>
-                  </div>
-                ),
+                label: opt.label,
+                description: opt.description,
               }))}
+              optionRender={(option) => (
+                <div style={{ padding: "2px 0" }}>
+                  <Text strong>{option.data.label}</Text>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      {option.data.description}
+                    </Text>
+                  </div>
+                </div>
+              )}
             />
           </Col>
           <Col xs={12} md={6}>

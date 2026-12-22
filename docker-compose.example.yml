@@ -206,6 +206,35 @@ services:
     networks:
       - qq
 
+  # Optional: Standalone management web console (decoupled from bot process).
+  # Start with: docker compose --profile management up -d management-web
+  management-web:
+    hostname: management-web
+    container_name: dreamrain-management
+    image: "${MANAGEMENT_IMAGE:-ghcr.io/dream-rainy/dreamrain-management:latest}"
+    profiles:
+      - management
+    restart: unless-stopped
+    user: "${UID:-${DREAMRAIN_HOST_UID:-1000}}:${GID:-${DREAMRAIN_HOST_GID:-1000}}"
+    build:
+      context: .
+      dockerfile: Dockerfile.management
+      args:
+        UID: *runtime-uid
+        GID: *runtime-gid
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      ARCADE_RELAY_TOKEN: "${ARCADE_RELAY_TOKEN:-change-me-at-least-32-chars}"
+      ARCADE_RELAY_ORIGIN: "${ARCADE_RELAY_ORIGIN:-http://127.0.0.1:8765}"
+      MANAGEMENT_WEB_DB_URL: "${MANAGEMENT_WEB_DB_URL:-sqlite+aiosqlite:////app/data/management-web.db}"
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+    ports:
+      - "${MANAGEMENT_PORT:-8765}:8765"
+    volumes:
+      - "${MANAGEMENT_DATA_DIR:-./runtime/management-data}:/app/data"
+    networks:
+      - qq
+
 networks:
   qq:
     driver: bridge

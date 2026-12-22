@@ -1087,3 +1087,144 @@ async def test_aliases_subpage_capabilities_isolate_submit_review_and_manage(
         assert (await c.client.get("/manage/api/aliases/imports")).status_code == 200
     finally:
         await alias_portal.close()
+
+
+async def test_official_qq_clanbattle_discovers_openid_groups_and_accepts_openid_query(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    import json
+    from src.plugins.platform_adapter import identity
+    from src.plugins.priconne.clanbattle import service
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange: official QQ group & user stored via canonical identity (ProviderAlias).
+    c = console
+    app_id = "102000001"
+    user_openid = "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+    group_openid = "11223344556677889900AABBCCDDEEFF"
+    other_group_openid = "FFEEDDCCBBAA00998877665544332211"
+
+    async with uuid_storage.begin() as db:
+        user_subject = await identity.verified_user(
+            db, who=OfficialIdentity(app_id, user_openid)
+        )
+        group_subject = await identity.verified_group(
+            db, who=OfficialIdentity(app_id, "", group_openid)
+        )
+        await identity.verified_group(
+            db, who=OfficialIdentity(app_id, "", other_group_openid)
+        )
+
+    # Write a clanbattle.json with clan_name under the canonical group UUID.
+    group_dir = c.path / group_subject
+    group_dir.mkdir(parents=True, exist_ok=True)
+    (group_dir / "clanbattle.json").write_text(
+        json.dumps({"clan_battle_id": 42, "clan_name": "美食殿堂"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(c.clan, "run_group", {})
+    monkeypatch.setattr(c.clan, "clanbattle_info", {})
+
+    class OfficialBot:
+        self_id = app_id
+
+        async def get_group_bot_state(self, *, group_id):
+            if group_id not in {group_openid, other_group_openid}:
+                raise ValueError("bot not in group")
+            return {"status": 1}
+
+        async def get_group_info(self, *, group_id):
+            if group_id == group_openid:
+                return {"group_name": "公主连结官方群"}
+            return {"group_name": "其他群"}
+
+        async def get_group_member(self, *, group_openid: str, member_openid: str):
+            if group_openid == "11223344556677889900AABBCCDDEEFF" and member_openid == user_openid:
+                return SimpleNamespace(
+                    member_openid=user_openid,
+                    bot=False,
+                    username="佑树",
+                    member_role="admin",
+                )
+            raise ValueError("not a member")
+
+    monkeypatch.setattr(c.web, "get_bot", lambda bot_id: OfficialBot())
+
+    async def fake_query_report(bot, gid, path, *, group_number=None):
+        assert gid == group_subject
+        assert path == "status"
+        return {
+            "title": "会战状态",
+            "metadata": "",
+            "cards": [[30, "今日已出"]],
+            "sections": [],
+        }
+
+    monkeypatch.setattr(c.web, "query_report", fake_query_report)
+    monkeypatch.setattr(c.web, "battle_group", lambda gid: _async_return(gid))
+
+    member = c.portal.sessions.issue(
+        platform_id=user_openid,
+        adapter="qq",
+        label="佑树",
+        bot_id=app_id,
+        group_id=None,
+        subject=user_subject,
+    )
+    c.client.headers["Authorization"] = f"Bearer {member.key}"
+
+    # Act 1: discover accessible groups without needing numeric QQ group IDs.
+    groups_resp = await c.client.get("/manage/api/clanbattle/groups")
+
+    # Assert 1: returns only the authorized official group with readable label & OpenID metadata.
+    assert groups_resp.status_code == 200, groups_resp.text
+    groups = groups_resp.json()["groups"]
+    assert len(groups) == 1
+    entry = groups[0]
+    assert entry["id"] == group_subject
+    assert entry["group_openid"] == group_openid
+    assert entry["editable"] is True
+    assert "美食殿堂" in entry["label"] or "公主连结官方群" in entry["label"]
+
+    # Act 2: query clanbattle status directly using group_openid.
+    status_resp = await c.client.get(
+        "/manage/api/clanbattle/status", params={"group": group_openid}
+    )
+
+    # Assert 2: group_openid resolves cleanly instead of 422.
+    assert status_resp.status_code == 200, status_resp.text
+    assert status_resp.json()["report"]["title"] == "会战状态"
+
+    # Act 3: unmapped OpenID is denied (fail-closed) and malformed ID returns 422.
+    unmapped = await c.client.get(
+        "/manage/api/clanbattle/status",
+        params={"group": "00000000000000000000000000000000"},
+    )
+    assert unmapped.status_code == 403
+    malformed = await c.client.get(
+        "/manage/api/clanbattle/status",
+        params={"group": "not valid!!!"},
+    )
+    assert malformed.status_code == 422
+
+
+async def _async_return(value):
+    return value
+
+
+async def test_management_relay_health_endpoint_reports_ok_and_bot_status():
+    from scripts.management_relay import create_app
+
+    # Arrange
+    app = create_app(token="a" * 32, public_url="http://127.0.0.1")
+
+    # Act
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+        resp = await client.get("/manage/api/health")
+
+    # Assert
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"ok": True, "bot_online": False}
+
