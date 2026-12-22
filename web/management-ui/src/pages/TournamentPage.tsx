@@ -490,7 +490,7 @@ export const TournamentPage: React.FC = () => {
           <Space wrap>
             <TrophyOutlined />
             <Select
-              style={{ minWidth: 240 }}
+              style={{ minWidth: 200, maxWidth: "100%" }}
               placeholder="选择赛事"
               value={currentId ?? undefined}
               onChange={(val) => setCurrentId(Number(val))}
@@ -882,9 +882,18 @@ export const TournamentPage: React.FC = () => {
                       size="small"
                       rowKey="user_id"
                       pagination={false}
+                      scroll={{ x: "max-content" }}
                       dataSource={membersData?.items || []}
                       columns={[
-                        { title: "用户", dataIndex: "user_id" },
+                        {
+                          title: "用户",
+                          dataIndex: "user_id",
+                          render: (v: string) => (
+                            <Text className="dr-mono" style={{ wordBreak: "break-all" }}>
+                              {v}
+                            </Text>
+                          ),
+                        },
                         {
                           title: "角色预设",
                           dataIndex: "role_preset",
@@ -903,7 +912,15 @@ export const TournamentPage: React.FC = () => {
                             </Space>
                           ),
                         },
-                        { title: "授权人", dataIndex: "granted_by" },
+                        {
+                          title: "授权人",
+                          dataIndex: "granted_by",
+                          render: (v: string) => (
+                            <Text className="dr-mono" type="secondary" style={{ wordBreak: "break-all" }}>
+                              {v || "—"}
+                            </Text>
+                          ),
+                        },
                         {
                           title: "操作",
                           width: 90,
@@ -1004,7 +1021,7 @@ export const TournamentPage: React.FC = () => {
                     <Space wrap>
                       <Text strong>查看阶段：</Text>
                       <Select
-                        style={{ width: 200 }}
+                        style={{ width: 200, maxWidth: "100%" }}
                         value={partStage}
                         onChange={(v) => {
                           setPartStage(v);
@@ -1564,7 +1581,7 @@ export const TournamentPage: React.FC = () => {
                       extra={
                         <Space>
                           <Select
-                            style={{ width: 200 }}
+                            style={{ width: 200, maxWidth: "100%" }}
                             value={rankingId}
                             onChange={setRankingId}
                             options={boards.map((b) => ({
@@ -1581,6 +1598,7 @@ export const TournamentPage: React.FC = () => {
                       <Table<any>
                         size="small"
                         pagination={false}
+                        scroll={{ x: "max-content" }}
                         rowKey={(r, i) => `${r.participant_id || r.team_id || i}`}
                         dataSource={rankingData?.rows || []}
                         columns={[
@@ -1610,7 +1628,7 @@ export const TournamentPage: React.FC = () => {
                       <Space direction="vertical" size={12} style={{ width: "100%" }}>
                         <Space wrap>
                           <Select
-                            style={{ width: 180 }}
+                            style={{ width: 180, maxWidth: "100%" }}
                             value={syncStage}
                             onChange={setSyncStage}
                             options={stages.map((s) => ({
@@ -1619,7 +1637,7 @@ export const TournamentPage: React.FC = () => {
                             }))}
                           />
                           <Input
-                            style={{ width: 240 }}
+                            style={{ width: 240, maxWidth: "100%" }}
                             placeholder="指定游戏 ID（逗号分隔，留空全部）"
                             value={syncGames}
                             onChange={(e) => setSyncGames(e.target.value)}
@@ -1683,6 +1701,7 @@ export const TournamentPage: React.FC = () => {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         width={920}
+        styles={{ wrapper: { maxWidth: "100vw" } }}
         extra={
           <Button
             type="primary"

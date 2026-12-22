@@ -1435,7 +1435,7 @@ export const AliasesPage: React.FC = () => {
                                 options={gameOptions}
                               />
                               <Input.Search
-                                style={{ width: 280 }}
+                                style={{ width: 280, maxWidth: "100%" }}
                                 placeholder="搜索要调整关系的收录"
                                 value={relinkQuery}
                                 onChange={(e) => setRelinkQuery(e.target.value)}

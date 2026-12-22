@@ -351,7 +351,7 @@ export default function App() {
         </Drawer>
       )}
 
-      <Layout>
+      <Layout style={{ minWidth: 0 }}>
         <Header
           style={{
             position: "sticky",
@@ -360,6 +360,7 @@ export default function App() {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            padding: isMobile ? "0 12px" : "0 24px",
             borderBottom: "1px solid #eaedf4",
             height: 60,
             gap: 12,
@@ -429,7 +430,7 @@ export default function App() {
           </Space>
         </Header>
 
-        <Content style={{ padding: isMobile ? 14 : 24, maxWidth: 1680, width: "100%", margin: "0 auto" }}>
+        <Content style={{ padding: isMobile ? 12 : 24, maxWidth: 1680, width: "100%", minWidth: 0, margin: "0 auto" }}>
           {!profile.bot_online ? (
             <Alert
               type="warning"

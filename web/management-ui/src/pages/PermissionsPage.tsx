@@ -373,6 +373,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                   <Card size="small" title={`按群授予的能力（${groupCapabilityRows.length}）`}>
                     <Table
                       size="small"
+                      scroll={{ x: "max-content" }}
                       dataSource={groupCapabilityRows}
                       pagination={{ pageSize: 10 }}
                       locale={{ emptyText: "暂未配置群级能力授权" }}
@@ -438,6 +439,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                   <Card size="small" title={`按个人授予的能力（${capabilityRows.length}）`}>
                     <Table
                       size="small"
+                      scroll={{ x: "max-content" }}
                       dataSource={capabilityRows}
                       pagination={{ pageSize: 15 }}
                       locale={{ emptyText: "当前没有已授权的个人能力目标" }}
@@ -648,6 +650,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                     size="small"
                     rowKey="id"
                     pagination={false}
+                    scroll={{ x: "max-content" }}
                     dataSource={overview?.plugins || []}
                     columns={[
                       {
@@ -776,6 +779,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                             <Table
                               size="small"
                               pagination={false}
+                              scroll={{ x: "max-content" }}
                               rowKey={(t) => targetId(t)}
                               dataSource={overview?.global?.[rule] || []}
                               columns={[

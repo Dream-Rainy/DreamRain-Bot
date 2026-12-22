@@ -1018,7 +1018,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           <Space wrap align="center">
             <TeamOutlined />
             <Select
-              style={{ minWidth: 280 }}
+              style={{ minWidth: 220, maxWidth: "100%" }}
               loading={groupsLoading}
               showSearch
               optionFilterProp="searchText"
@@ -1072,7 +1072,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
               showManualInput ? (
                 <Space.Compact>
                   <Input
-                    style={{ width: 240 }}
+                    style={{ width: 240, maxWidth: "100%" }}
                     placeholder="群号 / 群 UUID / 官方群 OpenID"
                     value={manualGroup}
                     onChange={(e) => setManualGroup(e.target.value)}
@@ -1210,6 +1210,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           setCorrPreview(null);
         }}
         width={760}
+        styles={{ wrapper: { maxWidth: "100vw" } }}
       >
         <Spin spinning={recordLoading}>
           {recordDetail?.record ? (
@@ -1331,6 +1332,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
                           <Table
                             size="small"
                             pagination={false}
+                            scroll={{ x: "max-content" }}
                             rowKey="id"
                             dataSource={corrPreview.after?.records || []}
                             columns={[

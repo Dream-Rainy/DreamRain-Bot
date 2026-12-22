@@ -1055,6 +1055,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                           <Table<any>
                             size="small"
                             pagination={false}
+                            scroll={{ x: "max-content" }}
                             rowKey={(_, i) => String(i)}
                             dataSource={comp.rules || []}
                             columns={[
@@ -1496,6 +1497,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
           <Table<any>
             size="small"
             pagination={false}
+            scroll={{ x: "max-content" }}
             rowKey={(_, i) => String(i)}
             dataSource={tracks}
             columns={[
@@ -1893,7 +1895,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               <Space wrap>
                 <Text strong>赛道：</Text>
                 <Select
-                  style={{ width: 180 }}
+                  style={{ width: 180, maxWidth: "100%" }}
                   value={poolTrackId || undefined}
                   onChange={setPoolTrackId}
                   options={tracks.map((t) => ({
@@ -1903,7 +1905,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 />
                 <Text strong>游戏：</Text>
                 <Select
-                  style={{ width: 200 }}
+                  style={{ width: 200, maxWidth: "100%" }}
                   value={poolGameId || undefined}
                   onChange={setPoolGameId}
                   options={games.map((g) => ({
