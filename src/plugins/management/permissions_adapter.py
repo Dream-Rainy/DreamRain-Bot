@@ -260,9 +260,9 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
     qq_bots = {str(b.self_id): b for b in bots if isinstance(b, QQBot)}
     known_qq: dict[tuple[str, str], dict[str, Any]] = {}
     try:
-        from src.qq_identity import GroupBinding
+        from src.qq_identity import GroupBinding, store_ready as qq_store_ready
 
-        if store_ready():
+        if qq_store_ready():
             for row in await GroupBinding.all():
                 if row.official_present is False:
                     continue

@@ -644,7 +644,7 @@ class LegacyKeys:
 
 
 def store_ready():
-    return "GroupBinding" in Tortoise.apps.get("models", {})
+    return bool(Tortoise._inited and "GroupBinding" in Tortoise.apps.get("models", {}))
 
 
 async def group_for_event(bot, event) -> GroupBinding | None:

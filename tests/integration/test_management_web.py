@@ -1031,7 +1031,7 @@ async def test_management_permissions_is_superuser_only_and_mutates_rules(
 
 
 async def test_aliases_subpage_capabilities_isolate_submit_review_and_manage(
-    console, tmp_path, monkeypatch
+    console, seeded_song_db, tmp_path, monkeypatch
 ):
     from arcade_helper.storage.tortoise.catalog_models import GameSong
     from src.plugins.chiffon_bot.app.web import _register_management
