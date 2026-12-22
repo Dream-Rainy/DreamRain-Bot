@@ -187,7 +187,9 @@ export const TournamentPage: React.FC = () => {
           description: d.description || "",
           status: d.status,
           visibility_mode: d.visibility_mode,
-          allowed_group_ids: (d.allowed_group_ids || []).join(", "),
+          allowed_group_ids: Array.isArray(d.allowed_group_ids)
+            ? d.allowed_group_ids.map(String)
+            : [],
           timezone: d.timezone,
         });
         const firstStage = d.rule_spec?.stages?.[0]?.stage_id || "";
@@ -354,6 +356,45 @@ export const TournamentPage: React.FC = () => {
   const activeInputFields: any[] =
     activeTaskSpec?.input_fields_override || activeGameSpec?.input_fields || [];
 
+  const normalizeGroupIds = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? Array.from(new Set(value.map((x) => String(x || "").trim()).filter(Boolean)))
+      : splitList(String(value || ""));
+
+  const botGroupOptions = (listData?.groups || []).map((g: any) => {
+    const display = g.name ? `${g.name} (${g.id})` : String(g.id);
+    return {
+      value: String(g.id),
+      label: display,
+      name: g.name || String(g.id),
+      adapter: g.adapter,
+      memberCount: g.member_count,
+      searchText: `${g.name || ""} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`.toLowerCase(),
+    };
+  });
+
+  const renderGroupOption = (option: any) => (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+      <div>
+        <Text strong>{option.data.name || option.data.label}</Text>
+        <div>
+          <Text type="secondary" className="dr-mono" style={{ fontSize: 11 }}>
+            {option.data.value}
+            {option.data.memberCount ? ` · ${option.data.memberCount}人` : ""}
+          </Text>
+        </div>
+      </div>
+      {option.data.adapter ? (
+        <Tag
+          color={option.data.adapter === "onebot" ? "blue" : "cyan"}
+          style={{ marginInlineEnd: 0 }}
+        >
+          {option.data.adapter === "onebot" ? "OneBot" : "QQ 官方"}
+        </Tag>
+      ) : null}
+    </div>
+  );
+
   const handleCreateSubmit = async (values: any) => {
     setCreating(true);
     try {
@@ -362,7 +403,7 @@ export const TournamentPage: React.FC = () => {
         name: values.name.trim(),
         description: values.description || "",
         visibility_mode: values.visibility_mode || "public",
-        allowed_group_ids: splitList(values.allowed_group_ids),
+        allowed_group_ids: normalizeGroupIds(values.allowed_group_ids),
         timezone: values.timezone?.trim() || "Asia/Shanghai",
         rule_spec: createRuleSpec,
       });
@@ -388,7 +429,7 @@ export const TournamentPage: React.FC = () => {
         description: values.description || "",
         status: values.status,
         visibility_mode: values.visibility_mode,
-        allowed_group_ids: splitList(values.allowed_group_ids),
+        allowed_group_ids: normalizeGroupIds(values.allowed_group_ids),
         timezone: values.timezone?.trim() || "Asia/Shanghai",
       });
       setDetail(updated);
@@ -487,6 +528,7 @@ export const TournamentPage: React.FC = () => {
                   createForm.setFieldsValue({
                     visibility_mode: "public",
                     timezone: detail?.timezone || "Asia/Shanghai",
+                    allowed_group_ids: [],
                   });
                   setCreateOpen(true);
                 }}
@@ -555,8 +597,19 @@ export const TournamentPage: React.FC = () => {
                                 </Form.Item>
                               </Col>
                             </Row>
-                            <Form.Item label="允许群号（逗号分隔）" name="allowed_group_ids">
-                              <Input />
+                            <Form.Item
+                              label="允许群聊（仅「指定群可见」时生效，支持下拉选择或手动输入）"
+                              name="allowed_group_ids"
+                            >
+                              <Select
+                                mode="tags"
+                                allowClear
+                                showSearch
+                                optionFilterProp="searchText"
+                                placeholder="下拉选择 Bot 已加入的群，或输入群号 / group_openid"
+                                options={botGroupOptions}
+                                optionRender={renderGroupOption}
+                              />
                             </Form.Item>
                             <Form.Item label="简介" name="description">
                               <Input.TextArea rows={3} />
@@ -1670,9 +1723,20 @@ export const TournamentPage: React.FC = () => {
                 <Input />
               </Form.Item>
             </Col>
-            <Col xs={24} sm={8}>
-              <Form.Item label="允许群号（逗号分隔）" name="allowed_group_ids">
-                <Input />
+            <Col xs={24}>
+              <Form.Item
+                label="允许群聊（仅「指定群可见」时生效，支持下拉选择或手动输入）"
+                name="allowed_group_ids"
+              >
+                <Select
+                  mode="tags"
+                  allowClear
+                  showSearch
+                  optionFilterProp="searchText"
+                  placeholder="下拉选择 Bot 已加入的群，或输入群号 / group_openid"
+                  options={botGroupOptions}
+                  optionRender={renderGroupOption}
+                />
               </Form.Item>
             </Col>
           </Row>

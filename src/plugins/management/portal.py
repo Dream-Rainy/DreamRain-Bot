@@ -108,7 +108,7 @@ async def _is_member_in_group(
     return matched
 
 
-async def member_capabilities(member) -> list[str]:
+async def member_capabilities(member, *, include_groups: bool = True) -> list[str]:
     from sqlalchemy import select
     from src.platform_identity import ProviderAlias
     from src.plugins.permission_admin import store
@@ -149,28 +149,29 @@ async def member_capabilities(member) -> list[str]:
                 if not await store.is_allowed(db, "", user=subjects):
                     return []
                 stored = await store.list_capabilities(db)
-                db_group_caps = await store.list_group_capabilities(db)
-                rooms = sorted(
-                    {room for items in db_group_caps.values() for room in items}
-                )
-                if rooms:
-                    rows = (
-                        await db.execute(
-                            select(
-                                ProviderAlias.subject,
-                                ProviderAlias.provider,
-                                ProviderAlias.scope,
-                                ProviderAlias.external,
-                            ).where(
-                                ProviderAlias.kind == "group",
-                                ProviderAlias.subject.in_(rooms),
+                if include_groups:
+                    db_group_caps = await store.list_group_capabilities(db)
+                    rooms = sorted(
+                        {room for items in db_group_caps.values() for room in items}
+                    )
+                    if rooms:
+                        rows = (
+                            await db.execute(
+                                select(
+                                    ProviderAlias.subject,
+                                    ProviderAlias.provider,
+                                    ProviderAlias.scope,
+                                    ProviderAlias.external,
+                                ).where(
+                                    ProviderAlias.kind == "group",
+                                    ProviderAlias.subject.in_(rooms),
+                                )
                             )
-                        )
-                    ).all()
-                    for room, provider, scope_json, external in rows:
-                        room_aliases.setdefault(room, []).append(
-                            (provider, scope_json, external)
-                        )
+                        ).all()
+                        for room, provider, scope_json, external in rows:
+                            room_aliases.setdefault(room, []).append(
+                                (provider, scope_json, external)
+                            )
         except (SQLAlchemyError, RuntimeError, ValueError):
             stored = {}
             db_group_caps = {}
@@ -180,8 +181,8 @@ async def member_capabilities(member) -> list[str]:
                     capabilities.add(capability)
 
     # Inherit group-level capabilities only for groups that actually have grants configured.
-    memory_group_caps = manager.list_group_capabilities()
-    if memory_group_caps or db_group_caps:
+    memory_group_caps = manager.list_group_capabilities() if include_groups else {}
+    if include_groups and (memory_group_caps or db_group_caps):
         caps_by_onebot_gid: dict[int, set[str]] = {}
         for cap, gids in memory_group_caps.items():
             for gid in gids:
@@ -220,8 +221,12 @@ async def member_capabilities(member) -> list[str]:
     return sorted(capabilities)
 
 
-async def member_has_capability(member, *capabilities: str) -> bool:
-    available = set(await member_capabilities(member))
+async def member_has_capability(
+    member, *capabilities: str, include_groups: bool = True
+) -> bool:
+    available = set(
+        await member_capabilities(member, include_groups=include_groups)
+    )
     return any(capability.strip().lower() in available for capability in capabilities)
 
 

@@ -339,7 +339,24 @@ async def _list(actor: ActorContext, query, body, *, can_view: bool = False) -> 
             ):
                 continue
             items.append(_event_payload(event, permissions))
-    return {"can_create": can_create, "providers": _providers(), "items": items}
+    groups: list[dict[str, Any]] = []
+    if (
+        actor.is_superuser
+        or can_create
+        or any("manage_event" in (item.get("my_permissions") or ()) for item in items)
+    ):
+        try:
+            from src.plugins.management.permissions_adapter import _list_bot_groups
+
+            groups = await _list_bot_groups()
+        except Exception:
+            groups = []
+    return {
+        "can_create": can_create,
+        "providers": _providers(),
+        "items": items,
+        "groups": groups,
+    }
 
 
 async def _detail(actor: ActorContext, query, body) -> dict[str, Any]:

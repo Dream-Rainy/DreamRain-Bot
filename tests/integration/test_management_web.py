@@ -1228,3 +1228,222 @@ async def test_management_relay_health_endpoint_reports_ok_and_bot_status():
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"ok": True, "bot_online": False}
 
+
+async def test_clanbattle_excludes_unrelated_official_groups_and_supports_onebot_cross_adapter_and_offline_admin(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    import json
+    from src.plugins.permission_admin import store
+    from src.plugins.platform_adapter import identity
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange:
+    # - Official QQ group XIC only has tournament.view (NOT a clanbattle group).
+    # - OneBot group 789686405 has group capability clanbattle.view.
+    # - OneBot group 888888 has clanbattle.json, but user is NOT a member of 888888.
+    c = console
+    app_id = "102000002"
+    user_openid = "A0B1C2D3E4F5061728394A5B6C7D8E9F"
+    xic_openid = "656A41777DF1037BD7C2D409258AEBD0"
+    user_qq = "246810"
+    onebot_gid = 789686405
+    other_gid = 888888
+
+    async with uuid_storage.begin() as db:
+        user_subject = await identity.verified_user(
+            db, who=OfficialIdentity(app_id, user_openid)
+        )
+        xic_subject = await identity.verified_group(
+            db, who=OfficialIdentity(app_id, "", xic_openid)
+        )
+        onebot_subject = await identity.verified_group(db, number=str(onebot_gid))
+        await store.set_group_capability(db, "tournament.view", xic_subject, enabled=True)
+        await store.set_group_capability(db, "clanbattle.view", onebot_subject, enabled=True)
+
+    other_dir = c.path / str(other_gid)
+    other_dir.mkdir(parents=True, exist_ok=True)
+    (other_dir / "clanbattle.json").write_text(
+        json.dumps({"clan_battle_id": 42, "clan_name": "其他公会"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(c.clan, "run_group", {})
+    monkeypatch.setattr(c.clan, "clanbattle_info", {})
+
+    class FakeQQBot:
+        self_id = app_id
+
+        async def get_group_bot_state(self, *, group_id):
+            if group_id == xic_openid:
+                return {"status": 1}
+            raise ValueError("not in group")
+
+        async def get_group_info(self, *, group_id):
+            if group_id == xic_openid:
+                return {"group_name": "新疆舞萌校际杯（XIC）"}
+            return {}
+
+        async def get_group_member(self, *, group_openid: str, member_openid: str):
+            if group_openid == xic_openid and member_openid == user_openid:
+                return SimpleNamespace(
+                    member_openid=user_openid,
+                    bot=False,
+                    username="测试玩家",
+                    member_role="member",
+                )
+            raise ValueError("not a member")
+
+    class FakeOneBot:
+        self_id = "10000"
+
+        async def get_group_info(self, *, group_id):
+            if group_id == onebot_gid:
+                return {"group_name": "诶嘿-公会战通知群"}
+            if group_id == other_gid:
+                return {"group_name": "其他公会群"}
+            raise ValueError("unknown group")
+
+        async def get_group_member_info(self, *, group_id, user_id, **kwargs):
+            if group_id == onebot_gid and user_id in {10000, int(user_qq)}:
+                return {"user_id": user_id, "role": "member"}
+            if group_id == other_gid and user_id == 10000:
+                return {"user_id": user_id, "role": "member"}
+            raise ValueError("not a member")
+
+    qq_bot = FakeQQBot()
+    onebot_bot = FakeOneBot()
+    online_bots: dict[str, object] = {app_id: qq_bot, "10000": onebot_bot}
+
+    monkeypatch.setattr(c.web, "get_bot", lambda bot_id: online_bots[bot_id])
+    monkeypatch.setattr(c.web, "_all_bots", lambda: list(online_bots.values()))
+    monkeypatch.setattr(c.web, "_is_onebot_bot", lambda bot: isinstance(bot, FakeOneBot))
+    monkeypatch.setattr(c.web, "_is_qq_bot", lambda bot: isinstance(bot, FakeQQBot))
+    monkeypatch.setattr(c.web, "battle_group", lambda gid: _async_return(gid))
+
+    async def fake_query_report(bot, gid, path, *, group_number=None):
+        return {
+            "title": "会战状态",
+            "metadata": "",
+            "cards": [[10, "今日已出"]],
+            "sections": [],
+        }
+
+    monkeypatch.setattr(c.web, "query_report", fake_query_report)
+
+    # Act 1: Regular Official QQ member with legacy_qq who is in XIC and 789686405.
+    regular = c.portal.sessions.issue(
+        platform_id=user_openid,
+        adapter="qq",
+        label="测试玩家",
+        bot_id=app_id,
+        group_id=None,
+        subject=user_subject,
+        legacy_qq=user_qq,
+    )
+    c.client.headers["Authorization"] = f"Bearer {regular.key}"
+    resp1 = await c.client.get("/manage/api/clanbattle/groups")
+
+    # Assert 1: Only 789686405 appears (NOT XIC, NOT 888888).
+    assert resp1.status_code == 200, resp1.text
+    groups1 = resp1.json()["groups"]
+    assert [g["id"] for g in groups1] == [str(onebot_gid)]
+    assert groups1[0]["label"] == "诶嘿-公会战通知群"
+    assert (
+        await c.client.get("/manage/api/clanbattle/status", params={"group": str(other_gid)})
+    ).status_code == 403
+
+    # Act 2: Disconnect OneBot (no online OneBot at all).
+    online_bots.pop("10000")
+
+    # Regular member cannot access pure OneBot group while OneBot is offline (fail-closed).
+    resp_offline_member = await c.client.get(
+        "/manage/api/clanbattle/status", params={"group": str(onebot_gid)}
+    )
+    assert resp_offline_member.status_code == 403
+
+    # Superuser on Official QQ CAN still see known clanbattle groups & view status offline,
+    # while unknown group 999999 remains rejected with 403.
+    monkeypatch.setattr(nonebot.get_driver().config, "superusers", {f"qq:{app_id}:{user_openid}", user_qq})
+    resp_offline_admin_groups = await c.client.get("/manage/api/clanbattle/groups")
+    assert resp_offline_admin_groups.status_code == 200, resp_offline_admin_groups.text
+    admin_group_ids = {g["id"] for g in resp_offline_admin_groups.json()["groups"]}
+    assert str(onebot_gid) in admin_group_ids
+    assert str(other_gid) in admin_group_ids
+    assert xic_subject not in admin_group_ids
+
+    resp_offline_admin_status = await c.client.get(
+        "/manage/api/clanbattle/status", params={"group": str(onebot_gid)}
+    )
+    assert resp_offline_admin_status.status_code == 200, resp_offline_admin_status.text
+    assert (
+        await c.client.get("/manage/api/clanbattle/status", params={"group": "999999"})
+    ).status_code == 403
+
+
+async def test_permissions_deduplicates_multi_scope_openid_subjects_and_revokes_all(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.management import permissions_adapter
+    from src.plugins.permission_admin import store
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange: same openid has two distinct Subject UUIDs (group scope + C2C scope).
+    c = console
+    monkeypatch.setattr(permissions_adapter, "store_ready", lambda: True)
+    monkeypatch.setattr(PermissionManager, "_persist_to_disk", lambda self: None)
+    monkeypatch.setattr(c.permission, "_capabilities", {})
+    app_id = "102000003"
+    openid = "F7E7709D5F314034BFA7A59E00060660"
+
+    async with uuid_storage.begin() as db:
+        group_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity(app_id, openid, "GROUP_X"), "user")
+        )
+        c2c_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity(app_id, openid), "user")
+        )
+        assert group_subject != c2c_subject
+        # Pre-existing legacy duplicate grants on both subjects.
+        await store.set_capability(db, "aliases.review", group_subject, enabled=True)
+        await store.set_capability(db, "aliases.review", c2c_subject, enabled=True)
+
+    c.login(999, None)
+
+    # Act 1: grant tournament.admin by OpenID.
+    grant = await c.client.post(
+        "/manage/api/permissions/capabilities/grant",
+        json={"capability": "tournament.admin", "target": openid},
+    )
+    assert grant.status_code == 200, grant.text
+
+    # Assert 1: overview deduplicates BOTH pre-existing aliases.review AND new tournament.admin to 1 row each.
+    overview = (await c.client.get("/manage/api/permissions/overview")).json()
+    caps = {row["capability"]: row["targets"] for row in overview["capabilities"]}
+    assert len(caps["tournament.admin"]) == 1
+    assert caps["tournament.admin"][0]["id"] == openid
+    assert caps["tournament.admin"][0]["subject_uuid"] == c2c_subject
+    assert len(caps["aliases.review"]) == 1
+    assert caps["aliases.review"][0]["id"] == openid
+    assert caps["aliases.review"][0]["subject_uuid"] == c2c_subject
+
+    # Assert 2: new grant only wrote 1 DB row (the canonical C2C subject).
+    async with uuid_storage() as db:
+        stored = await store.list_capabilities(db)
+        assert stored["tournament.admin"] == [c2c_subject]
+
+    # Act 2: revoking legacy duplicated aliases.review clears ALL subjects for that OpenID.
+    revoke = await c.client.post(
+        "/manage/api/permissions/capabilities/revoke",
+        json={"capability": "aliases.review", "target": openid},
+    )
+    assert revoke.status_code == 200, revoke.text
+    async with uuid_storage() as db:
+        stored_after = await store.list_capabilities(db)
+        assert "aliases.review" not in stored_after
+
+

@@ -113,34 +113,49 @@ def _memory_target(value: Any, kind: str) -> dict[str, Any]:
 def _database_targets(
     subjects: list[str],
     kind: str,
-    aliases: dict[str, list[tuple[str, str, str]]],
+    aliases: dict[str, list[tuple[str, str, str, str]]],
 ) -> list[dict[str, Any]]:
-    targets = []
+    targets: list[dict[str, Any]] = []
+    by_dedup_key: dict[str, tuple[int, int]] = {}
     for subject in subjects:
         entries = aliases.get(subject, [])
         onebot = next(
             (
                 external
-                for entry_kind, provider, external in entries
+                for entry_kind, provider, _, external in entries
                 if entry_kind == kind and provider == "onebot"
             ),
             None,
         )
-        qq = next(
-            (
-                external
-                for entry_kind, provider, external in entries
-                if entry_kind == kind and provider == "qq"
-            ),
-            None,
-        )
-        targets.append(
-            {
-                "id": onebot or qq or subject,
-                "subject_uuid": subject,
-                "legacy_qq": onebot if kind == "user" else None,
-            }
-        )
+        qq_entries = [
+            (scope, external)
+            for entry_kind, provider, scope, external in entries
+            if entry_kind == kind and provider == "qq"
+        ]
+        qq = qq_entries[0][1] if qq_entries else None
+        is_c2c = any('"c2c"' in scope for scope, _ in qq_entries)
+        qq_app = identity._scope_app(qq_entries[0][0]) if qq_entries else None
+        priority = (2 if onebot else 0) + (1 if is_c2c else 0)
+        entry = {
+            "id": onebot or qq or subject,
+            "subject_uuid": subject,
+            "legacy_qq": onebot if kind == "user" else None,
+        }
+        if kind == "user" and (onebot or qq):
+            dedup_key = (
+                f"onebot:{onebot}"
+                if onebot
+                else f"qq:{qq_app or ''}:{qq}"
+            )
+            existing = by_dedup_key.get(dedup_key)
+            if existing is not None:
+                idx, prev_priority = existing
+                if priority > prev_priority:
+                    targets[idx] = entry
+                    by_dedup_key[dedup_key] = (idx, priority)
+                continue
+            by_dedup_key[dedup_key] = (len(targets), priority)
+        targets.append(entry)
     return targets
 
 
@@ -189,7 +204,7 @@ async def _load_database_state():
             subjects.update(owners)
         for rooms in group_capabilities.values():
             subjects.update(rooms)
-        aliases: dict[str, list[tuple[str, str, str]]] = {}
+        aliases: dict[str, list[tuple[str, str, str, str]]] = {}
         if subjects:
             rows = (
                 await db.execute(
@@ -197,12 +212,15 @@ async def _load_database_state():
                         ProviderAlias.subject,
                         ProviderAlias.kind,
                         ProviderAlias.provider,
+                        ProviderAlias.scope,
                         ProviderAlias.external,
                     ).where(ProviderAlias.subject.in_(subjects))
                 )
             ).all()
-            for subject, kind, provider, external in rows:
-                aliases.setdefault(subject, []).append((kind, provider, external))
+            for subject, kind, provider, scope, external in rows:
+                aliases.setdefault(subject, []).append(
+                    (kind, provider, scope, external)
+                )
     return snapshot, capabilities, group_capabilities, aliases, snapshot.get("plugins", {})
 
 
@@ -496,7 +514,8 @@ async def _set_capability(capability: str, target: str, *, enabled: bool) -> Non
         try:
             async with identity.get_session() as db, db.begin():
                 owners, legacy = await identity.resolve_user_target(db, target)
-                for owner in owners:
+                write_targets = owners[:1] if enabled else owners
+                for owner in write_targets:
                     await store.set_capability(
                         db,
                         capability,
@@ -587,7 +606,8 @@ async def _set_user_rule(
         try:
             async with identity.get_session() as db, db.begin():
                 owners, legacy = await identity.resolve_user_target(db, target)
-                for owner in owners:
+                write_targets = owners[:1] if blocked else owners
+                for owner in write_targets:
                     await store.set_rule(
                         db,
                         rule,

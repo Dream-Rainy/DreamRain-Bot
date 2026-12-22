@@ -402,20 +402,19 @@ async def resolve_user_target(
         matched = rows
 
     subjects: list[str] = []
+    if app_id:
+        c2c_owner = await verified_user(session, who=proof.OfficialIdentity(app_id, raw))
+        subjects.append(c2c_owner)
     for subj, _ in matched:
         resolved = await active(session, subj, "user")
         if resolved not in subjects:
             subjects.append(resolved)
-    if app_id:
-        c2c_owner = await verified_user(session, who=proof.OfficialIdentity(app_id, raw))
-        if c2c_owner not in subjects:
-            subjects.append(c2c_owner)
-        if group_openid:
-            group_owner = await verified_user(
-                session, who=proof.OfficialIdentity(app_id, raw, group_openid)
-            )
-            if group_owner not in subjects:
-                subjects.append(group_owner)
+    if app_id and group_openid:
+        group_owner = await verified_user(
+            session, who=proof.OfficialIdentity(app_id, raw, group_openid)
+        )
+        if group_owner not in subjects:
+            subjects.append(group_owner)
     if not subjects:
         raise ValueError("未找到该 openid 的已记录身份，请先让用户与官方 Bot 互动，或使用 qq:<AppID>:<openid>")
 

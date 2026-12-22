@@ -153,6 +153,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
       const meta = catalogById[value];
       return {
         value,
+        searchText: `${value} ${meta?.label || ""} ${meta?.description || ""}`.toLowerCase(),
         label: meta ? (
           <div>
             <Space size={6}>
@@ -196,13 +197,22 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
     searchText: `${g.name || ""} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`.toLowerCase(),
   }));
 
+  const groupNameById: Record<string, string> = {};
+  for (const g of overview?.groups || []) {
+    const gName = g.name || "";
+    if (!gName) continue;
+    for (const k of [g.id, g.group_openid, g.legacy_group, g.subject_uuid]) {
+      if (k) groupNameById[String(k)] = gName;
+    }
+  }
+
   const pluginOptions = (overview?.plugins || []).map((p: any) => ({ value: p.id }));
 
   const capabilityRows: any[] = [];
   for (const entry of overview?.capabilities || []) {
     for (const target of entry.targets || []) {
       capabilityRows.push({
-        key: `u:${entry.capability}:${targetId(target)}`,
+        key: `u:${entry.capability}:${targetId(target)}:${target?.subject_uuid || ""}`,
         capability: entry.capability,
         target,
       });
@@ -213,7 +223,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
   for (const entry of overview?.group_capabilities || []) {
     for (const target of entry.targets || []) {
       groupCapabilityRows.push({
-        key: `g:${entry.capability}:${targetId(target)}`,
+        key: `g:${entry.capability}:${targetId(target)}:${target?.subject_uuid || ""}`,
         capability: entry.capability,
         target,
       });
@@ -309,12 +319,12 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                             >
                               <AutoComplete
                                 options={capOptions}
-                                filterOption={(input, option) =>
-                                  String(option?.value || "")
+                                filterOption={(input, option: any) =>
+                                  String(option?.searchText || option?.value || "")
                                     .toLowerCase()
                                     .includes(input.toLowerCase())
                                 }
-                                placeholder="例如 aliases.submit / aliases.review / tournament.admin"
+                                placeholder="支持中英文搜索，如 别名 / 赛事 / aliases.review"
                               />
                             </Form.Item>
                           </Col>
@@ -529,7 +539,15 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                             name="plugin"
                             rules={[{ required: true, message: "请选择或输入插件" }]}
                           >
-                            <AutoComplete options={pluginOptions} placeholder="plugin_id" />
+                            <AutoComplete
+                              options={pluginOptions}
+                              filterOption={(input, option) =>
+                                String(option?.value || "")
+                                  .toLowerCase()
+                                  .includes(input.toLowerCase())
+                              }
+                              placeholder="plugin_id"
+                            />
                           </Form.Item>
                           <Form.Item
                             label="群标识（支持下拉选择已加入的群）"
@@ -589,7 +607,15 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                             name="plugin"
                             rules={[{ required: true, message: "请选择或输入插件" }]}
                           >
-                            <AutoComplete options={pluginOptions} placeholder="plugin_id" />
+                            <AutoComplete
+                              options={pluginOptions}
+                              filterOption={(input, option) =>
+                                String(option?.value || "")
+                                  .toLowerCase()
+                                  .includes(input.toLowerCase())
+                              }
+                              placeholder="plugin_id"
+                            />
                           </Form.Item>
                           <Form.Item
                             label="用户标识"
@@ -650,7 +676,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                                     );
                                   }}
                                 >
-                                  {g}
+                                  {groupNameById[g] ? `${groupNameById[g]} (${g})` : g}
                                 </Tag>
                               ))}
                             </Space>
