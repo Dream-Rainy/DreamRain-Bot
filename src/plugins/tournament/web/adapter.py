@@ -345,6 +345,11 @@ async def _detail(actor: ActorContext, query, body) -> dict[str, Any]:
     return await _detail_payload(runtime, actor, event)
 
 
+async def _rules_schema(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    return RuleSpec.model_json_schema()
+
+
 async def _create(actor: ActorContext, query, body) -> dict[str, Any]:
     _query(query, set())
     _body(
@@ -997,6 +1002,7 @@ async def _sync_apply(actor: ActorContext, query, body) -> dict[str, Any]:
 _GET_ROUTES = {
     "list": _list,
     "detail": _detail,
+    "rules-schema": _rules_schema,
     "members": _members,
     "participants": _participants,
     "scores": _scores,

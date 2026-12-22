@@ -9,6 +9,26 @@ window.mountTournament = function(root, request, profile) {
  const splitList=value=>String(value||"").split(/[,，\s]+/).map(item=>item.trim()).filter(Boolean);
  const safeImage=url=>typeof url==="string"&&(url.startsWith("http://")||url.startsWith("https://")||(url.startsWith("/")&&!url.startsWith("//")))?url:null;
  const tabs={overview:"总览与元数据",rules:"规则与曲库",members:"人员权限",participants:"选手与队伍",scoring:"录分与审计",rankings:"榜单与同步"};
+ let rulesSchema=null,rulesSchemaPromise=null;
+ const schemaLabels={
+  schema_version:"规则版本",participation:"参赛模式",games:"游戏列表",tracks:"赛道列表",stages:"赛程阶段",leaderboards:"榜单配置",
+  mode:"模式",team_min_size:"队伍最少人数",team_max_size:"队伍最多人数",self_register:"允许自主报名",self_team_manage:"允许自主组队",
+  game_id:"游戏 ID",name:"名称",provider_game_code:"拉分平台游戏代号",weight:"权重",input_fields:"输入字段",scoring:"计分规则",
+  key:"字段键名",label:"显示名称",field_type:"字段类型",required:"必填",options:"枚举选项",min_value:"最小值",max_value:"最大值",
+  components:"计分组件",total_formula:"总分公式",tie_metrics:"破平指标映射",kind:"计算类型",source_field:"来源字段",mapping:"查表映射",
+  rules:"分段规则",default:"默认值",offset:"偏移量",factor:"系数",clamp_min:"下限截断",clamp_max:"上限截断",precision:"保留小数位",
+  expression:"公式表达式",min:"区间下界",min_inclusive:"含下界",max:"区间上界",max_inclusive:"含上界",value:"分值",
+  track_id:"赛道 ID",allowed_game_ids:"允许游戏 ID",stage_id:"阶段 ID",order:"排序序号",status:"阶段状态",start_time:"开始时间",
+  end_time:"结束时间",game_selection:"选游规则",min_games:"最少选游数",max_games:"最多选游数",allow_change_after_submit:"首录后允许改选",
+  duplicate_games_allowed:"允许重复选游",submission_policy:"提交配额策略",quota_mode:"配额模式",quota_scope:"配额范围",
+  max_count:"最大次数",require_higher_score:"要求高于历史分",track_pools:"赛道曲库映射",task_aggregation:"课题聚合",
+  game_aggregation:"游戏聚合",top_n:"取前 N 项",sync_policies:"自动同步策略",provider_id:"同步 Provider ID",
+  auto_sync_enabled:"启用自动同步",schedule_kind:"调度方式",interval_minutes:"间隔分钟数",cron_expr:"Cron 表达式",
+  task_id:"课题 ID",title:"标题",subtitle:"副标题",jacket_url:"曲绘 URL",chart_ref:"谱面引用",game_code:"平台游戏代号",
+  song_id:"歌曲 ID",chart_type:"谱面类型",level_index:"难度索引",input_fields_override:"覆盖输入字段",scoring_override:"覆盖计分规则",
+  leaderboard_id:"榜单 ID",subject:"榜单对象",stage_ids:"统计阶段 ID",team_aggregation:"团队聚合方式",top_k:"取前 K 名成员",
+  formula:"聚合公式",sort_keys:"排序键列表",field:"排序字段",cutoff:"晋级线设置",rank:"晋级名次"
+ };
  const template={
   schema_version:1,
   participation:{mode:"individual",team_min_size:1,team_max_size:4,self_register:true,self_team_manage:true},
@@ -92,12 +112,21 @@ window.mountTournament = function(root, request, profile) {
    selector.value=String(currentId);await loadDetail();
   }catch(error){message(error.message,true);}
  }
+ async function ensureRulesSchema(){
+  if(rulesSchema)return rulesSchema;
+  if(!rulesSchemaPromise){
+   rulesSchemaPromise=call("rules-schema").then(schema=>{rulesSchema=schema;return schema;}).catch(error=>{rulesSchemaPromise=null;throw error;});
+  }
+  return rulesSchemaPromise;
+ }
  async function loadDetail(){
   if(currentId==null)return;
   const stamp=++generation;
   try{
-   const data=await call("detail?"+new URLSearchParams({id:String(currentId)}));if(stamp!==generation)return;
-   detail=data;memberData=null;participantData=null;scoreData=null;logData=null;rankingData=null;syncSummary=null;
+   const data=await call("detail?"+new URLSearchParams({id:String(currentId)}));
+   if(stamp!==generation)return;
+   detail=data;
+   memberData=null;participantData=null;scoreData=null;logData=null;rankingData=null;syncSummary=null;
    const first=stages()[0]?.stage_id||"";
    participantStage=stages().some(stage=>stage.stage_id===participantStage)?participantStage:first;
    scoringStage=stages().some(stage=>stage.stage_id===scoringStage)?scoringStage:first;
@@ -125,18 +154,17 @@ window.mountTournament = function(root, request, profile) {
   const form=el("form","","tournament-card");
   const slug=input("text","");const name=input("text","");const description=textarea("");
   const visibility=select([["public","公开"],["groups","指定群"]],"public");const timezone=input("text",detail?.timezone||"Asia/Shanghai");
-  const groups=input("text","");const editor=textarea(JSON.stringify(template,null,2));
-  form.append(field("短码",slug),field("名称",name),field("简介",description),field("可见性",visibility),field("允许群号（逗号分隔）",groups),field("时区",timezone));
-  const templateRow=el("div","","tournament-actions");
-  templateRow.append(button("填入 8选3 预选赛模板",()=>{editor.value=JSON.stringify(template,null,2);}),
-   button("格式化 JSON",()=>{try{editor.value=JSON.stringify(JSON.parse(editor.value),null,2);}catch(error){message("JSON 格式不正确",true);}}));
-  form.append(el("label","规则 JSON","tournament-field"),editor,templateRow);
-  const submit=el("button","创建赛事");submit.type="submit";form.append(submit);
+  const groups=input("text","");
+  const ruleEditor=createRuleEditor({initialSpec:template,allowTemplate:true});
+  form.append(field("短码",slug),field("名称",name),field("简介",description),field("可见性",visibility),field("允许群号（逗号分隔）",groups),field("时区",timezone),
+   el("h4","赛事规则配置"),ruleEditor.node);
+  const submit=el("button","创建赛事");submit.type="submit";
+  const submitRow=el("div","","tournament-actions");submitRow.append(submit);form.append(submitRow);
   form.onsubmit=async event=>{
    event.preventDefault();submit.disabled=true;
    try{
     const body={slug:slug.value.trim(),name:name.value.trim(),description:description.value,visibility_mode:visibility.value,
-     allowed_group_ids:splitList(groups.value),timezone:timezone.value.trim()||"Asia/Shanghai",rule_spec:JSON.parse(editor.value)};
+     allowed_group_ids:splitList(groups.value),timezone:timezone.value.trim()||"Asia/Shanghai",rule_spec:ruleEditor.getSpec()};
     const created=await call("create",body);creating=false;await loadList(created.id);message("赛事已创建。");
    }catch(error){message(error.message,true);}
    finally{if(submit.isConnected)submit.disabled=false;}
@@ -196,24 +224,479 @@ window.mountTournament = function(root, request, profile) {
   return wrap;
  }
 
+ function cloneJson(value){return value===undefined?undefined:JSON.parse(JSON.stringify(value));}
+
+ function resolveRef(rootSchema,ref){
+  if(typeof ref!=="string"||!ref.startsWith("#/"))return null;
+  let current=rootSchema;
+  for(const part of ref.slice(2).split("/")){
+   if(!current||typeof current!=="object")return null;
+   current=current[part.replace(/~1/g,"/").replace(/~0/g,"~")];
+  }
+  return current&&typeof current==="object"?current:null;
+ }
+
+ function resolveSchema(rootSchema,raw){
+  let node=raw&&typeof raw==="object"?raw:{};
+  let nullable=false;
+  const meta={title:node.title,default:node.default,description:node.description};
+  if(Array.isArray(node.anyOf)){
+   const nonNull=node.anyOf.filter(item=>item?.type!=="null");
+   if(nonNull.length!==node.anyOf.length)nullable=true;
+   if(nonNull.length>0)node=nonNull[0];
+  }
+  if(node.$ref){
+   const target=resolveRef(rootSchema,node.$ref);
+   if(target)node={...target,...node,$ref:undefined};
+  }
+  return {
+   schema:node,
+   nullable,
+   title:meta.title||node.title||"",
+   defaultValue:meta.default!==undefined?meta.default:node.default,
+   description:meta.description||node.description||""
+  };
+ }
+
+ function labelFor(key,title){return schemaLabels[key]||title||key||"";}
+
+ function isComplexSchema(rootSchema,raw){
+  const {schema}=resolveSchema(rootSchema,raw);
+  return schema.type==="object"||schema.type==="array";
+ }
+
+ function defaultForSchema(rootSchema,raw,materializeNull=false){
+  const {schema,nullable,defaultValue}=resolveSchema(rootSchema,raw);
+  if(Object.prototype.hasOwnProperty.call(schema,"const"))return cloneJson(schema.const);
+  if(!materializeNull&&nullable&&(defaultValue===null||defaultValue===undefined))return null;
+  if(defaultValue!==undefined&&(defaultValue!==null||!materializeNull))return cloneJson(defaultValue);
+  if(Array.isArray(schema.enum)&&schema.enum.length>0)return schema.enum[0];
+  if(schema.type==="boolean")return false;
+  if(schema.type==="integer"||schema.type==="number")return schema.minimum!==undefined?schema.minimum:0;
+  if(schema.type==="string")return "";
+  if(schema.type==="array"){
+   const count=Number(schema.minItems)||0;
+   const items=[];
+   for(let i=0;i<count;i++)items.push(defaultForSchema(rootSchema,schema.items||{},true));
+   return items;
+  }
+  if(schema.type==="object"){
+   if(schema.properties){
+    const required=new Set(schema.required||[]);
+    const obj={};
+    for(const [propKey,propSchema] of Object.entries(schema.properties)){
+     obj[propKey]=defaultForSchema(rootSchema,propSchema,required.has(propKey));
+    }
+    return obj;
+   }
+   return {};
+  }
+  return null;
+ }
+
+ function itemSummary(value,index){
+  if(value&&typeof value==="object"&&!Array.isArray(value)){
+   const primary=value.name||value.title||value.label||"";
+   const id=value.game_id||value.stage_id||value.track_id||value.task_id||value.leaderboard_id||value.key||value.field||value.provider_id||"";
+   if(primary&&id&&primary!==id)return `#${index+1} · ${primary} (${id})`;
+   if(primary||id)return `#${index+1} · ${primary||id}`;
+   return `#${index+1}`;
+  }
+  if(value===null||value===undefined||value==="")return `#${index+1} · （空）`;
+  return `#${index+1} · ${String(value)}`;
+ }
+
+ function renderSchemaNode(rootSchema,rawSchema,value,onChange,opts={}){
+  const {keyName="",depth=0,labelText=null,required=false,forceNonNull=false}=opts;
+  const resolved=resolveSchema(rootSchema,rawSchema);
+  const {schema}=resolved;
+  const nullable=forceNonNull?false:resolved.nullable;
+  const title=labelText!==null?labelText:labelFor(keyName,resolved.title);
+  const labelWithMark=title?(required?`${title} *`:title):"";
+
+  if(Object.prototype.hasOwnProperty.call(schema,"const")){
+   const ctrl=input("text",String(schema.const));
+   ctrl.disabled=true;
+   if(value!==schema.const)onChange(cloneJson(schema.const));
+   return labelWithMark?field(labelWithMark,ctrl):ctrl;
+  }
+
+  if(nullable&&(schema.type==="object"||schema.type==="array")){
+   const box=el("div","","tournament-schema-nullable");
+   const toggleLabel=el("label","","tournament-schema-check");
+   const toggle=input("checkbox");
+   let current=value===undefined?null:value;
+   toggle.checked=current!==null;
+   toggleLabel.append(toggle,el("span",`启用 ${labelWithMark||keyName}`));
+   const body=el("div","","tournament-schema-nullable-body");
+   function drawNullable(){
+    body.replaceChildren();
+    if(current!==null){
+     body.append(renderSchemaNode(rootSchema,rawSchema,current,next=>{current=next;onChange(current);},{
+      keyName,depth:depth+1,labelText:"",forceNonNull:true
+     }));
+    }
+   }
+   toggle.onchange=()=>{
+    current=toggle.checked?defaultForSchema(rootSchema,rawSchema,true):null;
+    onChange(current);
+    drawNullable();
+   };
+   drawNullable();
+   box.append(toggleLabel,body);
+   return box;
+  }
+
+  if(Array.isArray(schema.enum)){
+   const options=[];
+   if(nullable)options.push(["","（未设置）"]);
+   for(const item of schema.enum)options.push([String(item),String(item)]);
+   const ctrl=select(options,value==null?"":String(value));
+   ctrl.onchange=()=>{onChange(nullable&&ctrl.value===""?null:ctrl.value);};
+   return labelWithMark?field(labelWithMark,ctrl):ctrl;
+  }
+
+  if(schema.type==="boolean"){
+   const wrap=el("label","","tournament-schema-check");
+   const ctrl=input("checkbox");
+   ctrl.checked=Boolean(value);
+   ctrl.onchange=()=>{onChange(ctrl.checked);};
+   wrap.append(ctrl,el("span",labelWithMark||keyName));
+   return wrap;
+  }
+
+  if(schema.type==="integer"||schema.type==="number"){
+   const ctrl=input("number",value==null?"":String(value));
+   ctrl.step=schema.type==="integer"?"1":"any";
+   if(schema.minimum!==undefined)ctrl.min=String(schema.minimum);
+   if(nullable)ctrl.placeholder="留空表示未设置";
+   ctrl.oninput=()=>{
+    const text=ctrl.value.trim();
+    if(text===""){onChange(nullable?null:"");return;}
+    const parsed=Number(text);
+    if(!Number.isFinite(parsed)){onChange(text);return;}
+    onChange(schema.type==="integer"?Math.trunc(parsed):parsed);
+   };
+   return labelWithMark?field(labelWithMark,ctrl):ctrl;
+  }
+
+  if(schema.type==="string"){
+   const ctrl=input("text",value==null?"":String(value));
+   if(schema.format==="date-time")ctrl.placeholder="ISO 时间，如 2026-12-31T23:59:59+08:00";
+   else if(nullable)ctrl.placeholder="留空表示未设置";
+   if(schema.pattern)ctrl.pattern=schema.pattern;
+   ctrl.oninput=()=>{onChange(nullable&&ctrl.value===""?null:ctrl.value);};
+   return labelWithMark?field(labelWithMark,ctrl):ctrl;
+  }
+
+  if(schema.type==="array"){
+   const itemSchema=schema.items||{};
+   const primitiveItem=!isComplexSchema(rootSchema,itemSchema);
+   const listVal=Array.isArray(value)?value:[];
+   if(!Array.isArray(value))onChange(listVal);
+   const body=el("div","","tournament-schema-body");
+   const listHost=el("div","","tournament-schema-list");
+   let summaryText=null;
+   let openIndex=-1;
+   function updateCount(){
+    if(summaryText)summaryText.textContent=`${labelWithMark||"列表"}（${listVal.length} 项）`;
+   }
+   function drawList(){
+    listHost.replaceChildren();
+    updateCount();
+    if(!listVal.length){
+     listHost.append(el("p","暂无条目。","tournament-meta"));
+     return;
+    }
+    listVal.forEach((item,index)=>{
+     const moveUp=button("↑",event=>{
+      event.preventDefault();event.stopPropagation();
+      if(index===0)return;
+      [listVal[index-1],listVal[index]]=[listVal[index],listVal[index-1]];
+      openIndex=index-1;onChange(listVal);drawList();
+     });
+     moveUp.disabled=index===0;
+     const moveDown=button("↓",event=>{
+      event.preventDefault();event.stopPropagation();
+      if(index>=listVal.length-1)return;
+      [listVal[index],listVal[index+1]]=[listVal[index+1],listVal[index]];
+      openIndex=index+1;onChange(listVal);drawList();
+     });
+     moveDown.disabled=index>=listVal.length-1;
+     const remove=button("删除",event=>{
+      event.preventDefault();event.stopPropagation();
+      listVal.splice(index,1);openIndex=-1;onChange(listVal);drawList();
+     });
+     if(primitiveItem){
+      const rowBox=el("div","","tournament-schema-row");
+      const ctrlWrap=el("div","","tournament-schema-row-control");
+      ctrlWrap.append(renderSchemaNode(rootSchema,itemSchema,item,next=>{listVal[index]=next;onChange(listVal);},{depth:depth+1,labelText:""}));
+      const actions=el("div","","tournament-schema-row-actions");
+      actions.append(moveUp,moveDown,remove);
+      rowBox.append(ctrlWrap,actions);
+      listHost.append(rowBox);
+      return;
+     }
+     const itemDetails=el("details","","tournament-schema-item");
+     if(index===openIndex||(openIndex===-1&&index===0&&depth<2))itemDetails.open=true;
+     const itemSum=el("summary","","tournament-schema-item-summary");
+     const sumTitle=el("span",itemSummary(item,index));
+     const actions=el("span","","tournament-schema-row-actions");
+     actions.append(moveUp,moveDown,remove);
+     itemSum.append(sumTitle,actions);
+     const itemBody=el("div","","tournament-schema-body");
+     itemBody.append(renderSchemaNode(rootSchema,itemSchema,item,next=>{
+      listVal[index]=next;
+      sumTitle.textContent=itemSummary(next,index);
+      onChange(listVal);
+     },{depth:depth+1,labelText:""}));
+     itemDetails.append(itemSum,itemBody);
+     listHost.append(itemDetails);
+    });
+   }
+   const addBtn=button("+ 添加条目",()=>{
+    listVal.push(defaultForSchema(rootSchema,itemSchema,true));
+    openIndex=listVal.length-1;
+    onChange(listVal);
+    drawList();
+   });
+   const footer=el("div","","tournament-actions");footer.append(addBtn);
+   body.append(listHost,footer);
+   if(!labelWithMark){drawList();return body;}
+   const section=el("details","","tournament-schema-section");
+   if(depth<2)section.open=true;
+   const sum=el("summary");summaryText=el("span");sum.append(summaryText);
+   section.append(sum,body);
+   drawList();
+   return section;
+  }
+
+  if(schema.type==="object"&&schema.properties){
+   const objVal=value&&typeof value==="object"&&!Array.isArray(value)?value:defaultForSchema(rootSchema,rawSchema,true);
+   if(objVal!==value)onChange(objVal);
+   const requiredSet=new Set(schema.required||[]);
+   const body=el("div","",depth===0?"tournament-schema-root":"tournament-schema-body");
+   const simpleGrid=el("div","","tournament-grid");
+   const complexNodes=[];
+   for(const [propKey,propSchema] of Object.entries(schema.properties)){
+    const propVal=Object.prototype.hasOwnProperty.call(objVal,propKey)?objVal[propKey]:defaultForSchema(rootSchema,propSchema,requiredSet.has(propKey));
+    if(!Object.prototype.hasOwnProperty.call(objVal,propKey))objVal[propKey]=propVal;
+    const node=renderSchemaNode(rootSchema,propSchema,propVal,next=>{objVal[propKey]=next;onChange(objVal);},{
+     keyName:propKey,depth:depth+1,required:requiredSet.has(propKey)
+    });
+    if(isComplexSchema(rootSchema,propSchema))complexNodes.push(node);
+    else simpleGrid.append(node);
+   }
+   if(simpleGrid.childElementCount>0)body.append(simpleGrid);
+   for(const node of complexNodes)body.append(node);
+   if(depth===0||!labelWithMark)return body;
+   const section=el("details","","tournament-schema-section");
+   if(depth<2)section.open=true;
+   section.append(el("summary",labelWithMark),body);
+   return section;
+  }
+
+  if(schema.type==="object"){
+   const valueSchema=schema.additionalProperties&&typeof schema.additionalProperties==="object"?schema.additionalProperties:{type:"string"};
+   const primitiveVal=!isComplexSchema(rootSchema,valueSchema);
+   const mapVal=value&&typeof value==="object"&&!Array.isArray(value)?value:{};
+   let entries=Object.entries(mapVal).map(([entryKey,entryVal])=>({key:entryKey,val:entryVal}));
+   const body=el("div","","tournament-schema-body");
+   const entriesHost=el("div","","tournament-schema-list");
+   let summaryText=null;
+   let openIndex=-1;
+   function commitMap(){
+    const rebuilt={};
+    for(const item of entries){
+     const cleanKey=String(item.key);
+     if(cleanKey==="")continue;
+     rebuilt[cleanKey]=item.val;
+    }
+    onChange(rebuilt);
+   }
+   function updateCount(){
+    if(summaryText)summaryText.textContent=`${labelWithMark||"映射表"}（${entries.length} 项）`;
+   }
+   function drawEntries(){
+    entriesHost.replaceChildren();
+    updateCount();
+    if(!entries.length){
+     entriesHost.append(el("p","暂无映射项。","tournament-meta"));
+     return;
+    }
+    entries.forEach((entry,index)=>{
+     const keyCtrl=input("text",entry.key);
+     keyCtrl.placeholder="键名";
+     keyCtrl.className="tournament-schema-key";
+     const remove=button("删除",event=>{
+      event.preventDefault();event.stopPropagation();
+      entries.splice(index,1);openIndex=-1;commitMap();drawEntries();
+     });
+     if(primitiveVal){
+      const rowBox=el("div","","tournament-schema-row");
+      keyCtrl.oninput=()=>{entry.key=keyCtrl.value;commitMap();};
+      const valWrap=el("div","","tournament-schema-row-control");
+      valWrap.append(renderSchemaNode(rootSchema,valueSchema,entry.val,next=>{entry.val=next;commitMap();},{depth:depth+1,labelText:""}));
+      rowBox.append(keyCtrl,valWrap,remove);
+      entriesHost.append(rowBox);
+      return;
+     }
+     const itemDetails=el("details","","tournament-schema-item");
+     if(index===openIndex||(openIndex===-1&&index===0&&depth<2))itemDetails.open=true;
+     const itemSum=el("summary","","tournament-schema-item-summary");
+     const sumTitle=el("span",entry.key||`#${index+1}（未命名键）`);
+     const actions=el("span","","tournament-schema-row-actions");
+     actions.append(remove);
+     itemSum.append(sumTitle,actions);
+     keyCtrl.oninput=()=>{
+      entry.key=keyCtrl.value;
+      sumTitle.textContent=entry.key||`#${index+1}（未命名键）`;
+      commitMap();
+     };
+     const itemBody=el("div","","tournament-schema-body");
+     itemBody.append(field("映射键名",keyCtrl),
+      renderSchemaNode(rootSchema,valueSchema,entry.val,next=>{entry.val=next;commitMap();},{depth:depth+1,labelText:""}));
+     itemDetails.append(itemSum,itemBody);
+     entriesHost.append(itemDetails);
+    });
+   }
+   const addBtn=button("+ 添加映射项",()=>{
+    let seq=entries.length+1;
+    let nextKey=`key_${seq}`;
+    const used=new Set(entries.map(item=>item.key));
+    while(used.has(nextKey)){seq+=1;nextKey=`key_${seq}`;}
+    entries.push({key:nextKey,val:defaultForSchema(rootSchema,valueSchema,true)});
+    openIndex=entries.length-1;
+    commitMap();
+    drawEntries();
+   });
+   const footer=el("div","","tournament-actions");footer.append(addBtn);
+   body.append(entriesHost,footer);
+   if(!labelWithMark){drawEntries();return body;}
+   const section=el("details","","tournament-schema-section");
+   if(depth<2)section.open=true;
+   const sum=el("summary");summaryText=el("span");sum.append(summaryText);
+   section.append(sum,body);
+   drawEntries();
+   return section;
+  }
+
+  const fallback=textarea(JSON.stringify(value??null,null,2));
+  fallback.oninput=()=>{try{onChange(JSON.parse(fallback.value));}catch(_error){}};
+  return labelWithMark?field(labelWithMark,fallback):fallback;
+ }
+
+ function createRuleEditor({initialSpec,allowTemplate=false,onSpecChange=null}){
+  let currentSpec=cloneJson(initialSpec||{});
+  let mode="form";
+  const node=el("div","","tournament-rule-editor");
+  const modeBar=el("div","","tournament-actions tournament-schema-toolbar");
+  const formBtn=button("可视化表单",()=>switchMode("form"));
+  const jsonBtn=button("JSON 源码",()=>switchMode("json"));
+  const formatBtn=button("格式化 JSON",()=>{
+   try{jsonEditor.value=JSON.stringify(JSON.parse(jsonEditor.value),null,2);}
+   catch(_error){message("JSON 格式不正确",true);}
+  });
+  modeBar.append(formBtn,jsonBtn);
+  if(allowTemplate){
+   modeBar.append(button("填入 8选3 预选赛模板",()=>{setSpec(template);message("已载入 8选3 预选赛模板。");}));
+  }
+  modeBar.append(formatBtn);
+
+  const formHost=el("div","","tournament-schema-form");
+  const jsonEditor=textarea(JSON.stringify(currentSpec,null,2));
+  jsonEditor.oninput=()=>{
+   if(!onSpecChange)return;
+   try{onSpecChange(JSON.parse(jsonEditor.value));}catch(_error){}
+  };
+  node.append(modeBar,formHost,jsonEditor);
+
+  function updateToolbar(){
+   formBtn.setAttribute("aria-pressed",mode==="form"?"true":"false");
+   jsonBtn.setAttribute("aria-pressed",mode==="json"?"true":"false");
+   formHost.hidden=mode!=="form";
+   jsonEditor.hidden=mode!=="json";
+   formatBtn.hidden=mode!=="json";
+  }
+
+  function renderForm(){
+   if(!rulesSchema){
+    formHost.replaceChildren(el("p","正在加载规则 Schema…","tournament-meta"));
+    ensureRulesSchema().then(()=>{
+     if(!formHost.isConnected||mode!=="form")return;
+     renderForm();
+    }).catch(error=>{
+     if(!formHost.isConnected)return;
+     mode="json";
+     jsonEditor.value=JSON.stringify(currentSpec,null,2);
+     updateToolbar();
+     message(`加载规则 Schema 失败，已切换至 JSON 模式：${error.message}`,true);
+    });
+    return;
+   }
+   formHost.replaceChildren(renderSchemaNode(rulesSchema,rulesSchema,currentSpec,next=>{
+    currentSpec=next;
+    if(onSpecChange)onSpecChange(currentSpec);
+   },{depth:0}));
+  }
+
+  function switchMode(nextMode){
+   if(nextMode===mode)return;
+   if(nextMode==="json"){
+    jsonEditor.value=JSON.stringify(currentSpec,null,2);
+    mode="json";
+    updateToolbar();
+    return;
+   }
+   try{
+    currentSpec=JSON.parse(jsonEditor.value);
+   }catch(_error){
+    message("JSON 格式不正确，请修正后再切换到可视化表单。",true);
+    return;
+   }
+   mode="form";
+   updateToolbar();
+   renderForm();
+   if(onSpecChange)onSpecChange(currentSpec);
+  }
+
+  function getSpec(){
+   if(mode==="json"){
+    currentSpec=JSON.parse(jsonEditor.value);
+    return cloneJson(currentSpec);
+   }
+   return cloneJson(currentSpec);
+  }
+
+  function setSpec(nextSpec){
+   currentSpec=cloneJson(nextSpec||{});
+   jsonEditor.value=JSON.stringify(currentSpec,null,2);
+   if(mode==="form")renderForm();
+   if(onSpecChange)onSpecChange(currentSpec);
+  }
+
+  updateToolbar();
+  renderForm();
+  return {node,getSpec,setSpec};
+ }
+
  function renderRules(){
   const spec=detail.rule_spec||{};
   content.append(renderRuleOverview(spec));
-  const editor=textarea(JSON.stringify(spec,null,2));
+  const ruleEditor=createRuleEditor({initialSpec:spec});
   const save=el("button","保存规则");save.type="button";
   save.onclick=async()=>{
    save.disabled=true;
-   try{const updated=await call("update-rule",{id:detail.id,expected_version:detail.rule_version,rule_spec:JSON.parse(editor.value)});detail=updated;await loadList(updated.id);message("规则已保存。");}
+   try{const updated=await call("update-rule",{id:detail.id,expected_version:detail.rule_version,rule_spec:ruleEditor.getSpec()});detail=updated;await loadList(updated.id);message("规则已保存。");}
    catch(error){message(error.message,true);}
    finally{if(save.isConnected)save.disabled=false;}
   };
-  const actions=el("div","","tournament-actions");actions.append(save,
-   button("格式化 JSON",()=>{try{editor.value=JSON.stringify(JSON.parse(editor.value),null,2);}catch(error){message("JSON 格式不正确",true);}}));
-  const editorCard=card("规则 JSON 编辑器");editorCard.append(editor,actions);
-  content.append(editorCard,renderSandbox(editor));
+  const actions=el("div","","tournament-actions");actions.append(save);
+  const editorCard=card("规则配置编辑器");editorCard.append(ruleEditor.node,actions);
+  content.append(editorCard,renderSandbox(ruleEditor));
  }
 
- function renderSandbox(editor){
+ function renderSandbox(ruleEditor){
   const sandbox=card("规则试算沙盒");
   const rule=detail.rule_spec||{};
   const stage=select(stageOptions(),stages()[0]?.stage_id);
@@ -229,7 +712,7 @@ window.mountTournament = function(root, request, profile) {
   const run=button("执行试算",async()=>{
    result.replaceChildren(el("p","计算中…","tournament-meta"));
    try{
-    const data=await call("test-rule",{id:detail.id,rule_spec:JSON.parse(editor.value),stage_id:stage.value,track_id:track.value,game_id:game.value,
+    const data=await call("test-rule",{id:detail.id,rule_spec:ruleEditor.getSpec(),stage_id:stage.value,track_id:track.value,game_id:game.value,
      task_id:task.value,raw_payload:JSON.parse(payload.value)});
     result.replaceChildren(el("p",`总分 ${data.total_points}`),el("pre",JSON.stringify({components:data.components,tie_metrics:data.tie_metrics},null,2)));
    }catch(error){result.replaceChildren(el("p",error.message,"tournament-error"));}

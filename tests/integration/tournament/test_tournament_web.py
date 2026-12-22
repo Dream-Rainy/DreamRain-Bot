@@ -578,3 +578,31 @@ async def test_should_authorize_and_create_tournament_for_plain_openid_user_with
     assert created.json()["slug"] == "openid-cup"
     assert created.json()["created_by"] == openid
 
+
+async def test_should_return_rule_spec_json_schema_for_authorized_user_and_reject_invalid_access(
+    console,
+):
+    from src.plugins.tournament.domain.schema import RuleSpec
+
+    # Arrange: unauthorized outsider cannot fetch rules-schema
+    console.login(2002)
+    denied = await console.client.get("/manage/api/tournament/rules-schema")
+
+    # Act: authorized tournament admin fetches rules-schema and detail
+    console.login(1001)
+    schema_response = await console.client.get("/manage/api/tournament/rules-schema")
+    unexpected_query = await console.client.get(
+        "/manage/api/tournament/rules-schema", params={"extra": "1"}
+    )
+    detail_response = await console.client.get(
+        "/manage/api/tournament/detail", params={"id": console.seeded.id}
+    )
+
+    # Assert
+    assert denied.status_code == 403
+    assert unexpected_query.status_code == 422
+    assert schema_response.status_code == 200
+    assert schema_response.json() == RuleSpec.model_json_schema()
+    assert detail_response.status_code == 200
+    assert detail_response.json()["id"] == console.seeded.id
+
