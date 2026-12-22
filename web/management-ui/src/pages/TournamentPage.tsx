@@ -415,6 +415,12 @@ export const TournamentPage: React.FC = () => {
     else if (activeTab === "rankings") loadRanking();
   }, [activeTab, detail, partStage, partPage, scoreStage, scorePage, logPage, rankingId]);
 
+  const perms = new Set<string>(detail?.permissions || []);
+  const canManageEvent = perms.has("manage_event");
+  const canManageParticipants = perms.has("manage_participants") || canManageEvent;
+  const canScore = perms.has("submit_score") || perms.has("override_score") || canManageEvent;
+  const canSync = perms.has("sync_score") || canManageEvent;
+
   const stages: any[] = detail?.rule_spec?.stages || [];
   const tracks: any[] = detail?.rule_spec?.tracks || [];
   const games: any[] = detail?.rule_spec?.games || [];
@@ -552,7 +558,7 @@ export const TournamentPage: React.FC = () => {
             ) : null}
             {detail ? (
               <Text type="secondary" style={{ fontSize: 12 }}>
-                我的权限：{(detail.permissions || []).join(" / ") || "无"}
+                我的权限：{(detail.permissions || []).join(" / ") || "只读查看"}
               </Text>
             ) : null}
           </Space>
@@ -599,71 +605,75 @@ export const TournamentPage: React.FC = () => {
                 label: "总览与元数据",
                 children: (
                   <Row gutter={[16, 16]}>
-                    <Col xs={24} lg={14}>
-                      <Card size="small" title="编辑赛事元数据">
-                        <Form form={metaForm} layout="vertical" onFinish={handleSaveMeta}>
-                          <Row gutter={12}>
-                            <Col xs={24} sm={12}>
-                              <Form.Item
-                                label="名称"
-                                name="name"
-                                rules={[{ required: true, message: "请输入赛事名称" }]}
-                              >
-                                <Input />
-                              </Form.Item>
-                            </Col>
-                            <Col xs={24} sm={12}>
-                              <Form.Item label="状态" name="status">
-                                <Select
-                                  options={[
-                                    { value: "draft", label: "草稿" },
-                                    { value: "registration", label: "报名中" },
-                                    { value: "active", label: "进行中" },
-                                    { value: "frozen", label: "冻结" },
-                                    { value: "archived", label: "已归档" },
-                                  ]}
-                                />
-                              </Form.Item>
-                            </Col>
-                            <Col xs={24} sm={12}>
-                              <Form.Item label="可见性" name="visibility_mode">
-                                <Select
-                                  options={[
-                                    { value: "public", label: "公开" },
-                                    { value: "groups", label: "指定群" },
-                                  ]}
-                                />
-                              </Form.Item>
-                            </Col>
-                            <Col xs={24} sm={12}>
-                              <Form.Item label="时区" name="timezone">
-                                <Input />
-                              </Form.Item>
-                            </Col>
-                          </Row>
-                          <Form.Item label="允许群号（逗号分隔）" name="allowed_group_ids">
-                            <Input />
-                          </Form.Item>
-                          <Form.Item label="简介" name="description">
-                            <Input.TextArea rows={3} />
-                          </Form.Item>
-                          <Button
-                            type="primary"
-                            htmlType="submit"
-                            icon={<SaveOutlined />}
-                            loading={savingMeta}
-                          >
-                            保存元数据
-                          </Button>
-                        </Form>
-                      </Card>
-                    </Col>
+                    {canManageEvent ? (
+                      <Col xs={24} lg={14}>
+                        <Card size="small" title="编辑赛事元数据">
+                          <Form form={metaForm} layout="vertical" onFinish={handleSaveMeta}>
+                            <Row gutter={12}>
+                              <Col xs={24} sm={12}>
+                                <Form.Item
+                                  label="名称"
+                                  name="name"
+                                  rules={[{ required: true, message: "请输入赛事名称" }]}
+                                >
+                                  <Input />
+                                </Form.Item>
+                              </Col>
+                              <Col xs={24} sm={12}>
+                                <Form.Item label="状态" name="status">
+                                  <Select
+                                    options={[
+                                      { value: "draft", label: "草稿" },
+                                      { value: "registration", label: "报名中" },
+                                      { value: "active", label: "进行中" },
+                                      { value: "frozen", label: "冻结" },
+                                      { value: "archived", label: "已归档" },
+                                    ]}
+                                  />
+                                </Form.Item>
+                              </Col>
+                              <Col xs={24} sm={12}>
+                                <Form.Item label="可见性" name="visibility_mode">
+                                  <Select
+                                    options={[
+                                      { value: "public", label: "公开" },
+                                      { value: "groups", label: "指定群" },
+                                    ]}
+                                  />
+                                </Form.Item>
+                              </Col>
+                              <Col xs={24} sm={12}>
+                                <Form.Item label="时区" name="timezone">
+                                  <Input />
+                                </Form.Item>
+                              </Col>
+                            </Row>
+                            <Form.Item label="允许群号（逗号分隔）" name="allowed_group_ids">
+                              <Input />
+                            </Form.Item>
+                            <Form.Item label="简介" name="description">
+                              <Input.TextArea rows={3} />
+                            </Form.Item>
+                            <Button
+                              type="primary"
+                              htmlType="submit"
+                              icon={<SaveOutlined />}
+                              loading={savingMeta}
+                            >
+                              保存元数据
+                            </Button>
+                          </Form>
+                        </Card>
+                      </Col>
+                    ) : null}
 
-                    <Col xs={24} lg={10}>
+                    <Col xs={24} lg={canManageEvent ? 10 : 24}>
                       <Space direction="vertical" size={16} style={{ width: "100%" }}>
                         <Card size="small" title="基本信息">
                           <Descriptions size="small" column={1} bordered>
+                            <Descriptions.Item label="名称">{detail.name}</Descriptions.Item>
                             <Descriptions.Item label="短码">{detail.slug}</Descriptions.Item>
+                            <Descriptions.Item label="简介">{detail.description || "—"}</Descriptions.Item>
                             <Descriptions.Item label="规则版本">
                               v{detail.rule_version}
                             </Descriptions.Item>
@@ -674,40 +684,42 @@ export const TournamentPage: React.FC = () => {
                           </Descriptions>
                         </Card>
 
-                        <Card size="small" title="全量重算">
-                          <Space direction="vertical" style={{ width: "100%" }}>
-                            <Select
-                              style={{ width: "100%" }}
-                              value={recalcStage}
-                              onChange={setRecalcStage}
-                              options={stages.map((s) => ({
-                                value: s.stage_id,
-                                label: s.name || s.stage_id,
-                              }))}
-                            />
-                            <Button
-                              loading={recalcBusy}
-                              onClick={async () => {
-                                setRecalcBusy(true);
-                                try {
-                                  const r = await tourApi<any>("recalculate", {
-                                    id: detail.id,
-                                    stage_id: recalcStage,
-                                  });
-                                  message.success(
-                                    `重算完成：更新 ${r.updated_count}，未变 ${r.unchanged_count}，跳过 ${r.skipped_count}`,
-                                  );
-                                } catch (err: any) {
-                                  message.error(err.message);
-                                } finally {
-                                  setRecalcBusy(false);
-                                }
-                              }}
-                            >
-                              重算所选阶段
-                            </Button>
-                          </Space>
-                        </Card>
+                        {canManageEvent ? (
+                          <Card size="small" title="全量重算">
+                            <Space direction="vertical" style={{ width: "100%" }}>
+                              <Select
+                                style={{ width: "100%" }}
+                                value={recalcStage}
+                                onChange={setRecalcStage}
+                                options={stages.map((s) => ({
+                                  value: s.stage_id,
+                                  label: s.name || s.stage_id,
+                                }))}
+                              />
+                              <Button
+                                loading={recalcBusy}
+                                onClick={async () => {
+                                  setRecalcBusy(true);
+                                  try {
+                                    const r = await tourApi<any>("recalculate", {
+                                      id: detail.id,
+                                      stage_id: recalcStage,
+                                    });
+                                    message.success(
+                                      `重算完成：更新 ${r.updated_count}，未变 ${r.unchanged_count}，跳过 ${r.skipped_count}`,
+                                    );
+                                  } catch (err: any) {
+                                    message.error(err.message);
+                                  } finally {
+                                    setRecalcBusy(false);
+                                  }
+                                }}
+                              >
+                                重算所选阶段
+                              </Button>
+                            </Space>
+                          </Card>
+                        ) : null}
                       </Space>
                     </Col>
                   </Row>
@@ -773,30 +785,32 @@ export const TournamentPage: React.FC = () => {
                       ))}
                     </Row>
 
-                    <Card
-                      size="small"
-                      title="规则配置编辑器"
-                      extra={
-                        <Button
-                          type="primary"
-                          icon={<SaveOutlined />}
-                          loading={savingRule}
-                          onClick={handleSaveRule}
+                    {canManageEvent ? (
+                      <>
+                        <Card
+                          size="small"
+                          title="规则配置编辑器"
+                          extra={
+                            <Button
+                              type="primary"
+                              icon={<SaveOutlined />}
+                              loading={savingRule}
+                              onClick={handleSaveRule}
+                            >
+                              保存规则
+                            </Button>
+                          }
                         >
-                          保存规则
-                        </Button>
-                      }
-                    >
-                      <RuleSchemaEditor
-                        schema={rulesSchema}
-                        schemaLoading={schemaLoading}
-                        schemaError={schemaError}
-                        value={ruleDraft}
-                        onChange={setRuleDraft}
-                      />
-                    </Card>
+                          <RuleSchemaEditor
+                            schema={rulesSchema}
+                            schemaLoading={schemaLoading}
+                            schemaError={schemaError}
+                            value={ruleDraft}
+                            onChange={setRuleDraft}
+                          />
+                        </Card>
 
-                    <Card size="small" title="规则试算沙盒">
+                        <Card size="small" title="规则试算沙盒">
                       <Space direction="vertical" size={12} style={{ width: "100%" }}>
                         <Row gutter={[12, 12]}>
                           <Col xs={12} sm={6}>
@@ -891,12 +905,16 @@ export const TournamentPage: React.FC = () => {
                         ) : null}
                       </Space>
                     </Card>
+                      </>
+                    ) : null}
                   </Space>
                 ),
               },
-              {
-                key: "members",
-                label: "人员权限",
+              ...(canManageEvent
+                ? [
+                    {
+                      key: "members",
+                      label: "人员权限",
                 children: (
                   <Space direction="vertical" size={16} style={{ width: "100%" }}>
                     <Table
@@ -1004,9 +1022,13 @@ export const TournamentPage: React.FC = () => {
                   </Space>
                 ),
               },
-              {
-                key: "participants",
-                label: "选手与队伍",
+                  ]
+                : []),
+              ...(canManageParticipants
+                ? [
+                    {
+                      key: "participants",
+                      label: "选手与队伍",
                 children: (
                   <Space direction="vertical" size={16} style={{ width: "100%" }}>
                     <Space wrap>
@@ -1281,9 +1303,13 @@ export const TournamentPage: React.FC = () => {
                   </Space>
                 ),
               },
-              {
-                key: "scoring",
-                label: "录分与审计",
+                  ]
+                : []),
+              ...(canScore
+                ? [
+                    {
+                      key: "scoring",
+                      label: "录分与审计",
                 children: (
                   <Space direction="vertical" size={16} style={{ width: "100%" }}>
                     <Card size="small" title="录分预览 / 提交 / 强改">
@@ -1541,9 +1567,11 @@ export const TournamentPage: React.FC = () => {
                   </Space>
                 ),
               },
+                  ]
+                : []),
               {
                 key: "rankings",
-                label: "榜单与同步",
+                label: canSync ? "榜单与同步" : "实时榜单",
                 children: (
                   <Space direction="vertical" size={16} style={{ width: "100%" }}>
                     <Card
@@ -1585,15 +1613,16 @@ export const TournamentPage: React.FC = () => {
                       />
                     </Card>
 
-                    <Card
-                      size="small"
-                      title={
-                        <Space>
-                          <SyncOutlined />
-                          <span>外置自动拉分同步</span>
-                        </Space>
-                      }
-                    >
+                    {canSync ? (
+                      <Card
+                        size="small"
+                        title={
+                          <Space>
+                            <SyncOutlined />
+                            <span>外置自动拉分同步</span>
+                          </Space>
+                        }
+                      >
                       <Space direction="vertical" size={12} style={{ width: "100%" }}>
                         <Space wrap>
                           <Select
@@ -1656,6 +1685,7 @@ export const TournamentPage: React.FC = () => {
                         ) : null}
                       </Space>
                     </Card>
+                    ) : null}
                   </Space>
                 ),
               },

@@ -534,3 +534,130 @@ async def test_member_capabilities_resolves_same_openid_across_qq_group_and_c2c(
 
     # Assert
     assert "aliases.review" in caps
+
+
+async def test_group_capability_grants_members_and_lists_joined_bot_groups(
+    uplink_env, monkeypatch
+):
+    import nonebot
+    from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
+    from nonebot.adapters.onebot.v11 import Bot as OneBot
+    from src.platform_identity import ProviderKey, resolve
+    from src.qq_identity import OfficialIdentity
+
+    env = uplink_env
+
+    # Arrange: an online OneBot with 1 joined group (777888) containing member 555001, plus 1 recorded official group.
+    onebot = OneBot(OneBotAdapter(nonebot.get_driver()), self_id="10000")
+
+    async def fake_group_list():
+        return [
+            {
+                "group_id": 777888,
+                "group_name": "音游交流主群",
+                "member_count": 42,
+            }
+        ]
+
+    async def fake_member_info(*, group_id, user_id, no_cache=True):
+        if int(group_id) == 777888 and int(user_id) in {555001, 555003}:
+            return {"group_id": 777888, "user_id": int(user_id), "role": "member"}
+        raise RuntimeError("not in group")
+
+    monkeypatch.setattr(onebot, "get_group_list", fake_group_list, raising=False)
+    monkeypatch.setattr(
+        onebot, "get_group_member_info", fake_member_info, raising=False
+    )
+    monkeypatch.setattr(nonebot, "get_bots", lambda: {"10000": onebot})
+
+    async with env.identity_sessions() as db, db.begin():
+        await resolve(
+            db,
+            ProviderKey.official(
+                OfficialIdentity("official-app", "", "GROUP_OPENID_ABC123"), "group"
+            ),
+        )
+
+    admin_client = await env.client()
+    await _register(admin_client, "SuperGrp")
+    await _bind(env, admin_client, "SuperGrp", platform_id="999")
+
+    # Act: fetch joined groups dropdown list and grant aliases.submit to group 777888.
+    groups_resp = await _api(admin_client, "GET", "/manage/api/permissions/groups")
+    assert groups_resp.status_code == 200, groups_resp.text
+    groups = groups_resp.json()["groups"]
+    assert any(
+        g["id"] == "777888" and g["name"] == "音游交流主群" and g["adapter"] == "onebot"
+        for g in groups
+    )
+    assert any(
+        g["id"] == "GROUP_OPENID_ABC123" and g["adapter"] == "qq" for g in groups
+    )
+
+    grant_resp = await _api(
+        admin_client,
+        "POST",
+        "/manage/api/permissions/capabilities/group/grant",
+        json_body={"capability": "aliases.submit", "group": "777888"},
+        write=True,
+    )
+    assert grant_resp.status_code == 200, grant_resp.text
+
+    # Assert: member 555001 (in group 777888) inherits aliases.submit, outsider 555002 does not.
+    member_client = await env.client()
+    await _register(member_client, "InGroupUser")
+    await _bind(env, member_client, "InGroupUser", platform_id="555001")
+    member_me = (await _api(member_client, "GET", "/manage/api/me?refresh=1")).json()
+    assert "aliases.submit" in member_me["capabilities"]
+
+    outsider_client = await env.client()
+    await _register(outsider_client, "OutsideUser")
+    await _bind(env, outsider_client, "OutsideUser", platform_id="555002")
+    outsider_me = (
+        await _api(outsider_client, "GET", "/manage/api/me?refresh=1")
+    ).json()
+    assert "aliases.submit" not in outsider_me["capabilities"]
+
+    # Blacklisted member 555003 in group 777888 is blocked from portal and inherits no group capabilities.
+    black_client = await env.client()
+    await _register(black_client, "BlackUser")
+    black_subject, _ = await _bind(env, black_client, "BlackUser", platform_id="555003")
+    await _api(
+        admin_client,
+        "POST",
+        "/manage/api/permissions/global/blacklist",
+        json_body={"target": "555003", "enabled": True},
+        write=True,
+    )
+    black_resp = await _api(black_client, "GET", "/manage/api/me?refresh=1")
+    assert black_resp.status_code == 403
+    from src.plugins.management.portal import member_capabilities
+    from src.plugins.management.session import Identity
+
+    black_caps = await member_capabilities(
+        Identity(
+            key="black-check",
+            platform_id="555003",
+            adapter="onebot",
+            label="BlackUser",
+            expires=9999999999,
+            bot_id="10000",
+            subject=black_subject,
+            legacy_qq="555003",
+        )
+    )
+    assert "aliases.submit" not in black_caps
+
+    # Revoking group capability removes inherited capability from member 555001.
+    revoke_resp = await _api(
+        admin_client,
+        "POST",
+        "/manage/api/permissions/capabilities/group/revoke",
+        json_body={"capability": "aliases.submit", "group": "777888"},
+        write=True,
+    )
+    assert revoke_resp.status_code == 200, revoke_resp.text
+    after_revoke = (
+        await _api(member_client, "GET", "/manage/api/me?refresh=1")
+    ).json()
+    assert "aliases.submit" not in after_revoke["capabilities"]

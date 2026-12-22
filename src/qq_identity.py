@@ -466,6 +466,16 @@ async def group_for(who):
 
 async def record_group_presence(app, room, *, present: bool, observed_at: int) -> None:
     """Record an explicit membership event for a known app and room."""
+    if present:
+        await GroupBinding.get_or_create(
+            app_id=app,
+            group_openid=room,
+            defaults={
+                "delivery": "qq",
+                "official_present": True,
+                "official_presence_at": observed_at,
+            },
+        )
     await GroupBinding.filter(app_id=app, group_openid=room).filter(
         Q(official_presence_at__lt=observed_at)
         | Q(official_presence_at=observed_at, official_present=not present),

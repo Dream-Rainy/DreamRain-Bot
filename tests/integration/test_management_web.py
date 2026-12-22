@@ -1028,3 +1028,62 @@ async def test_management_permissions_is_superuser_only_and_mutates_rules(
         "789" not in item["blocked_groups"]
         for item in overview["plugins"]
     )
+
+
+async def test_aliases_subpage_capabilities_isolate_submit_review_and_manage(
+    console, tmp_path, monkeypatch
+):
+    from arcade_helper.storage.tortoise.catalog_models import GameSong
+    from src.plugins.chiffon_bot.app.web import _register_management
+    from src.plugins.chiffon_bot.app.web.alias_portal import AliasPortal
+    from src.plugins.chiffon_bot.app.web.session import EditorSessions
+    from src.plugins.chiffon_bot.integrations.lxns.client import lxns_client
+    from src.plugins import chiffon_bot
+
+    c = console
+    alias_sessions = EditorSessions(superusers=lambda: {"999"})
+    alias_portal = AliasPortal(lxns_client, alias_sessions)
+    monkeypatch.setattr(chiffon_bot, "alias_portal", alias_portal)
+    _register_management(alias_portal)
+
+    try:
+        # 1. User 401 with only aliases.submit: can access /me & submit, cannot access review queue or candidates/imports.
+        c.permission.grant_capability("aliases.submit", 401)
+        c.login(401)
+        me_submit = await c.client.get("/manage/api/aliases/me")
+        assert me_submit.status_code == 200
+        assert me_submit.json()["can_review"] is False
+        assert me_submit.json()["can_manage"] is False
+        assert (
+            await c.client.get("/manage/api/aliases/requests", params={"mine": "false"})
+        ).status_code == 403
+        assert (await c.client.get("/manage/api/aliases/candidates")).status_code == 403
+        assert (await c.client.get("/manage/api/aliases/imports")).status_code == 403
+
+        # 2. User 402 with aliases.review: can open review queue, still blocked from candidates/imports (manage).
+        c.permission.grant_capability("aliases.review", 402)
+        c.login(402)
+        me_review = await c.client.get("/manage/api/aliases/me")
+        assert me_review.status_code == 200
+        assert me_review.json()["can_review"] is True
+        assert me_review.json()["can_manage"] is False
+        assert (
+            await c.client.get("/manage/api/aliases/requests", params={"mine": "false"})
+        ).status_code == 200
+        assert (await c.client.get("/manage/api/aliases/candidates")).status_code == 403
+        assert (await c.client.get("/manage/api/aliases/imports")).status_code == 403
+
+        # 3. User 403 with aliases.manage: can access both review queue and manage subpages (candidates/imports).
+        c.permission.grant_capability("aliases.manage", 403)
+        c.login(403)
+        me_manage = await c.client.get("/manage/api/aliases/me")
+        assert me_manage.status_code == 200
+        assert me_manage.json()["can_review"] is True
+        assert me_manage.json()["can_manage"] is True
+        assert (
+            await c.client.get("/manage/api/aliases/requests", params={"mine": "false"})
+        ).status_code == 200
+        assert (await c.client.get("/manage/api/aliases/candidates")).status_code == 200
+        assert (await c.client.get("/manage/api/aliases/imports")).status_code == 200
+    finally:
+        await alias_portal.close()

@@ -99,7 +99,14 @@ class _PluginEntry:
 class PermissionManager:
     """按 plugin id 记录「在哪些群禁用」。未出现在表中的插件 = 全群可用。"""
 
-    __slots__ = ("_lock", "_by_plugin", "_global_blacklist", "_global_whitelist", "_capabilities")
+    __slots__ = (
+        "_lock",
+        "_by_plugin",
+        "_global_blacklist",
+        "_global_whitelist",
+        "_capabilities",
+        "_group_capabilities",
+    )
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -107,6 +114,7 @@ class PermissionManager:
         self._global_blacklist: set[int] = set()
         self._global_whitelist: set[int] = set()
         self._capabilities: dict[str, set[int]] = {}
+        self._group_capabilities: dict[str, set[int]] = {}
 
     def _snapshot_for_json(self) -> dict[str, Any]:
         plugins: dict[str, Any] = {}
@@ -130,6 +138,11 @@ class PermissionManager:
             cap: sorted(uids)
             for cap, uids in sorted(self._capabilities.items())
             if uids
+        }
+        result["group_capabilities"] = {
+            cap: sorted(gids)
+            for cap, gids in sorted(self._group_capabilities.items())
+            if gids
         }
         return result
 
@@ -160,12 +173,14 @@ class PermissionManager:
         plugins = data.get("plugins")
         global_section = data.get("global")
         capabilities = data.get("capabilities")
+        group_capabilities = data.get("group_capabilities")
 
         with self._lock:
             self._by_plugin.clear()
             self._global_blacklist.clear()
             self._global_whitelist.clear()
             self._capabilities.clear()
+            self._group_capabilities.clear()
 
             if isinstance(global_section, dict):
                 bl = global_section.get("blacklist", [])
@@ -192,6 +207,24 @@ class PermissionManager:
                             )
                     if uids:
                         self._capabilities.setdefault(cap, set()).update(uids)
+
+            if isinstance(group_capabilities, dict):
+                for raw_cap, raw_gids in group_capabilities.items():
+                    if not isinstance(raw_cap, str) or not isinstance(raw_gids, list):
+                        continue
+                    cap = raw_cap.strip().lower()
+                    if not cap:
+                        continue
+                    gids: set[int] = set()
+                    for raw_gid in raw_gids:
+                        try:
+                            gids.add(int(raw_gid))
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                f"permission_admin 跳过损坏的群能力记录: {cap!r} {raw_gid!r}"
+                            )
+                    if gids:
+                        self._group_capabilities.setdefault(cap, set()).update(gids)
 
             if isinstance(plugins, dict):
                 for pid, row in plugins.items():
@@ -371,9 +404,44 @@ class PermissionManager:
     def list_user_capabilities(self, user_id: int) -> list[str]:
         uid = int(user_id)
         with self._lock:
+            if uid in self._global_blacklist:
+                return []
             return sorted(
                 cap for cap, uids in self._capabilities.items() if uid in uids
             )
+
+    def grant_group_capability(self, capability: str, group_id: int) -> None:
+        cap = _normalize_capability(capability)
+        gid = int(group_id)
+        with self._lock:
+            self._group_capabilities.setdefault(cap, set()).add(gid)
+        self._persist_to_disk()
+
+    def revoke_group_capability(self, capability: str, group_id: int) -> None:
+        cap = _normalize_capability(capability)
+        gid = int(group_id)
+        with self._lock:
+            gids = self._group_capabilities.get(cap)
+            if gids is None:
+                return
+            gids.discard(gid)
+            if not gids:
+                self._group_capabilities.pop(cap, None)
+        self._persist_to_disk()
+
+    def list_group_capabilities(
+        self, capability: str | None = None
+    ) -> dict[str, list[int]]:
+        cap = _normalize_capability(capability) if capability is not None else None
+        with self._lock:
+            if cap is not None:
+                gids = self._group_capabilities.get(cap)
+                return {cap: sorted(gids)} if gids else {}
+            return {
+                name: sorted(gids)
+                for name, gids in sorted(self._group_capabilities.items())
+                if gids
+            }
 
     def has_capability(
         self,

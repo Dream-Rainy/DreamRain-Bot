@@ -39,6 +39,7 @@ TABLES = (PermissionRule.__table__, MatcherLevel.__table__, PermissionState.__ta
 GLOBAL = ("blacklist", "whitelist")
 PLUGIN = ("blocked_users", "blocked_groups")
 CAPABILITY = "capability"
+GROUP_CAPABILITY = "group_cap"
 STANDARD_RULES = (*GLOBAL, *PLUGIN)
 
 
@@ -176,6 +177,36 @@ async def list_capabilities(session, capability=None):
     result: dict[str, list[str]] = {}
     for name, owner in rows:
         result.setdefault(name, []).append(owner)
+    return result
+
+
+async def set_group_capability(session, capability, group_subject, *, enabled):
+    cap = _capability(capability)
+    room = await active(session, group_subject, "group")
+    state = await _state(session, write=True)
+    existing = await session.get(PermissionRule, (room, GROUP_CAPABILITY, cap))
+    if (existing is not None) == enabled:
+        return
+    if enabled:
+        session.add(PermissionRule(subject=room, rule=GROUP_CAPABILITY, plugin=cap))
+    else:
+        await session.delete(existing)
+    state.revision += 1
+    await session.flush()
+
+
+async def list_group_capabilities(session, capability=None):
+    cap = _capability(capability) if capability is not None else None
+    await _state(session, write=False)
+    query = select(PermissionRule.plugin, PermissionRule.subject).where(
+        PermissionRule.rule == GROUP_CAPABILITY
+    )
+    if cap is not None:
+        query = query.where(PermissionRule.plugin == cap)
+    rows = (await session.execute(query.order_by(PermissionRule.plugin, PermissionRule.subject))).all()
+    result: dict[str, list[str]] = {}
+    for name, room in rows:
+        result.setdefault(name, []).append(room)
     return result
 
 

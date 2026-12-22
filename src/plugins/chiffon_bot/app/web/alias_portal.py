@@ -85,8 +85,14 @@ class AliasPortal:
 
     def admin(self, request):
         member = self.member(request)
-        if not self.sessions.admin(member):
-            raise HTTPException(403, "此操作需要管理员权限")
+        if not self.sessions.can_manage(member):
+            raise HTTPException(403, "此操作需要别名管理权限（aliases.manage）")
+        return member
+
+    def reviewer(self, request):
+        member = self.member(request)
+        if not self.sessions.can_review(member):
+            raise HTTPException(403, "此操作需要别名审核权限（aliases.review）")
         return member
 
     def service(self, request, *, mine=False):
@@ -96,8 +102,16 @@ class AliasPortal:
                             daily_limit=old.daily_limit, pending_limit=old.pending_limit)
 
     def profile(self, member):
-        return {"user_id": member.user_id, "label": member.label, "admin": self.sessions.admin(member),
-                "expires_in": max(0, int(member.expires - self.sessions.clock()))}
+        can_manage = self.sessions.can_manage(member)
+        can_review = self.sessions.can_review(member)
+        return {
+            "user_id": member.user_id,
+            "label": member.label,
+            "admin": can_manage,
+            "can_review": can_review,
+            "can_manage": can_manage,
+            "expires_in": max(0, int(member.expires - self.sessions.clock())),
+        }
 
     async def songs(self, ids):
         rows = await GameSong.filter(id__in=set(ids)).values(
@@ -195,7 +209,7 @@ class AliasPortal:
             related = await GameSong.filter(work_id=row.work_id).values_list("id", flat=True)
             metadata = await self.songs(related)
             return {"song": metadata[row.id], "music_variant": row.catalog_payload.get("music_variant"),
-                    "entries": list(metadata.values()), "evidence": await self.service(request).get_effective_aliases(song_id, include_inactive=self.sessions.admin(self.member(request)), actor_id=self.member(request).user_id)}
+                    "entries": list(metadata.values()), "evidence": await self.service(request).get_effective_aliases(song_id, include_inactive=self.sessions.can_manage(self.member(request)), actor_id=self.member(request).user_id)}
 
         @router.post("/api/requests")
         async def submit(request: Request, body: Submission):
@@ -216,7 +230,7 @@ class AliasPortal:
         @router.get("/api/requests")
         async def requests(request: Request, status: str = Query(default="pending", max_length=24), after: Cursor = 0, mine: bool = True):
             if not mine:
-                self.admin(request)
+                self.reviewer(request)
             result = await self.service(request, mine=mine).list_requests(actor_id=self.member(request).user_id,
                 status=status or None, after_id=after, limit=30, include_details=False)
             owned = set(await AliasRequest.filter(id__in=[r["id"] for r in result["items"]],
@@ -236,7 +250,7 @@ class AliasPortal:
 
         @router.post("/api/requests/{request_id}/review")
         async def review(request: Request, request_id: int, body: Decision):
-            member = self.admin(request)
+            member = self.reviewer(request)
             await self.service(request).review(request_id, actor_id=member.user_id, approve=body.approve,
                 expected_version=body.version, reason=body.reason, expected_target_versions=body.confirmed_target_versions)
             self.client.data.catalog.invalidate_search_cache()

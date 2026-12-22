@@ -28,17 +28,104 @@ class Module:
     groups_provider: object = None
 
 
+async def _is_member_in_group(
+    member,
+    *,
+    onebot_gid: int | None = None,
+    qq_rooms: list[tuple[str, str]] | None = None,
+) -> bool:
+    import nonebot
+    from nonebot.adapters.onebot.v11 import Bot as OneBot
+    from nonebot.adapters.qq import Bot as QQBot
+
+    scope = request_scope.get()
+    if scope is not None and not scope.get("active"):
+        scope = None
+    cache = scope.setdefault("group_membership", {}) if scope is not None else None
+    cache_key = (
+        getattr(member, "key", None),
+        onebot_gid,
+        tuple(sorted(qq_rooms or ())),
+    )
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    matched = False
+    bots = list(nonebot.get_bots().values())
+
+    # 1. Check OneBot membership when we know both a numeric group ID and a QQ number.
+    qq_num = getattr(member, "legacy_qq", None) or (
+        member.platform_id
+        if getattr(member, "adapter", None) == "onebot"
+        and str(getattr(member, "platform_id", "")).isdecimal()
+        else None
+    )
+    if onebot_gid is not None and qq_num and str(qq_num).isdecimal():
+        onebots = [b for b in bots if isinstance(b, OneBot)]
+        onebots.sort(key=lambda b: 0 if str(b.self_id) == str(getattr(member, "bot_id", "")) else 1)
+        for bot in onebots:
+            try:
+                info = await bot.get_group_member_info(
+                    group_id=int(onebot_gid),
+                    user_id=int(qq_num),
+                    no_cache=True,
+                )
+                if isinstance(info, dict) and str(info.get("user_id")) == str(qq_num):
+                    matched = True
+                    break
+            except Exception:
+                continue
+
+    # 2. Check Official QQ group membership when we have (app_id, group_openid) + member openid.
+    if not matched and qq_rooms:
+        openid = (
+            str(member.platform_id)
+            if getattr(member, "adapter", None) == "qq" and getattr(member, "platform_id", None)
+            else None
+        )
+        if openid:
+            qq_bots = {str(b.self_id): b for b in bots if isinstance(b, QQBot)}
+            for app_id, group_openid in qq_rooms:
+                bot = qq_bots.get(str(app_id))
+                if bot is None:
+                    continue
+                try:
+                    profile = await bot.get_group_member(
+                        group_openid=group_openid,
+                        member_openid=openid,
+                    )
+                    if (
+                        getattr(profile, "member_openid", None) == openid
+                        and not getattr(profile, "bot", False)
+                    ):
+                        matched = True
+                        break
+                except Exception:
+                    continue
+
+    if cache is not None:
+        cache[cache_key] = matched
+    return matched
+
+
 async def member_capabilities(member) -> list[str]:
+    from sqlalchemy import select
+    from src.platform_identity import ProviderAlias
     from src.plugins.permission_admin import store
     from src.plugins.permission_admin.core import get_permission_manager
     from src.plugins.platform_adapter import identity
 
+    manager = get_permission_manager()
     capabilities: set[str] = set()
     business_id = member.business_id
     if business_id is not None and str(business_id).isdecimal():
-        capabilities.update(
-            get_permission_manager().list_user_capabilities(int(str(business_id)))
-        )
+        uid = int(str(business_id))
+        if uid in manager.get_blacklist():
+            return []
+        capabilities.update(manager.list_user_capabilities(uid))
+
+    db_group_caps: dict[str, list[str]] = {}
+    room_aliases: dict[str, list[tuple[str, str, str]]] = {}
     if member.subject is not None:
         try:
             async with identity.get_session() as db, db.begin():
@@ -59,13 +146,77 @@ async def member_capabilities(member) -> list[str]:
                     )
                 )
                 subjects.add(member.subject)
+                if not await store.is_allowed(db, "", user=subjects):
+                    return []
                 stored = await store.list_capabilities(db)
+                db_group_caps = await store.list_group_capabilities(db)
+                rooms = sorted(
+                    {room for items in db_group_caps.values() for room in items}
+                )
+                if rooms:
+                    rows = (
+                        await db.execute(
+                            select(
+                                ProviderAlias.subject,
+                                ProviderAlias.provider,
+                                ProviderAlias.scope,
+                                ProviderAlias.external,
+                            ).where(
+                                ProviderAlias.kind == "group",
+                                ProviderAlias.subject.in_(rooms),
+                            )
+                        )
+                    ).all()
+                    for room, provider, scope_json, external in rows:
+                        room_aliases.setdefault(room, []).append(
+                            (provider, scope_json, external)
+                        )
         except (SQLAlchemyError, RuntimeError, ValueError):
             stored = {}
+            db_group_caps = {}
         else:
             for capability, owners in stored.items():
                 if subjects & set(owners):
                     capabilities.add(capability)
+
+    # Inherit group-level capabilities only for groups that actually have grants configured.
+    memory_group_caps = manager.list_group_capabilities()
+    if memory_group_caps or db_group_caps:
+        caps_by_onebot_gid: dict[int, set[str]] = {}
+        for cap, gids in memory_group_caps.items():
+            for gid in gids:
+                caps_by_onebot_gid.setdefault(int(gid), set()).add(cap)
+
+        checked_rooms: dict[str, set[str]] = {}
+        for cap, rooms in db_group_caps.items():
+            for room in rooms:
+                checked_rooms.setdefault(room, set()).add(cap)
+
+        for room, caps in checked_rooms.items():
+            if caps <= capabilities:
+                continue
+            onebot_gid: int | None = None
+            qq_rooms: list[tuple[str, str]] = []
+            for provider, scope_json, external in room_aliases.get(room, ()):
+                if provider == "onebot" and str(external).isdecimal():
+                    onebot_gid = int(external)
+                elif provider == "qq":
+                    parsed_app = identity._scope_app(scope_json)
+                    if parsed_app:
+                        qq_rooms.append((parsed_app, str(external)))
+            if onebot_gid is not None and onebot_gid in caps_by_onebot_gid:
+                caps = caps | caps_by_onebot_gid.pop(onebot_gid)
+            if await _is_member_in_group(
+                member, onebot_gid=onebot_gid, qq_rooms=qq_rooms
+            ):
+                capabilities.update(caps)
+
+        for gid, caps in caps_by_onebot_gid.items():
+            if caps <= capabilities:
+                continue
+            if await _is_member_in_group(member, onebot_gid=gid):
+                capabilities.update(caps)
+
     return sorted(capabilities)
 
 

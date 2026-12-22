@@ -13,13 +13,52 @@ from src.qq_identity import number, store_ready
 
 from .portal import Module
 
-KNOWN_CAPABILITIES = (
-    "tournament.admin",
-    "aliases.review",
-    "aliases.manage",
-    "clanbattle.manage",
-    "clanbattle.view",
+CAPABILITY_CATALOG = (
+    {
+        "id": "aliases.submit",
+        "module": "aliases",
+        "label": "别名审批 · 检索与提交",
+        "description": "可进入别名页，搜索曲库、提交别名申请并管理自己的申请",
+    },
+    {
+        "id": "aliases.review",
+        "module": "aliases",
+        "label": "别名审批 · 审核队列",
+        "description": "额外解锁「审核队列」子页，可通过或拒绝他人的别名申请",
+    },
+    {
+        "id": "aliases.manage",
+        "module": "aliases",
+        "label": "别名审批 · 曲库与映射管理",
+        "description": "额外解锁「作品关系与来源映射」子页及撤回/替换/屏蔽别名操作",
+    },
+    {
+        "id": "clanbattle.view",
+        "module": "clanbattle",
+        "label": "公会战 · 只读查看",
+        "description": "可查看公会战出刀面板、伤害分布、Boss 进度与记录",
+    },
+    {
+        "id": "clanbattle.manage",
+        "module": "clanbattle",
+        "label": "公会战 · 管理与修正",
+        "description": "可修改群播报设置、管理成员关联、清理队列与纠正出刀",
+    },
+    {
+        "id": "tournament.view",
+        "module": "tournament",
+        "label": "赛事管理 · 只读查看",
+        "description": "可进入赛事页查看赛事总览、规则曲库与实时榜单",
+    },
+    {
+        "id": "tournament.admin",
+        "module": "tournament",
+        "label": "赛事管理 · 创建与全局管理",
+        "description": "可创建新赛事并管理全部赛事子页面（单场赛内权限仍可细分）",
+    },
 )
+
+KNOWN_CAPABILITIES = tuple(item["id"] for item in CAPABILITY_CATALOG)
 
 
 async def authorize(member) -> bool:
@@ -135,10 +174,11 @@ async def _load_database_state():
     from src.plugins.permission_admin import store
 
     if not store_ready():
-        return {}, {}, {}, {}
+        return {}, {}, {}, {}, {}
     async with identity.get_session() as db, db.begin():
         snapshot = await store.snapshot(db)
         capabilities = await store.list_capabilities(db)
+        group_capabilities = await store.list_group_capabilities(db)
         subjects: set[str] = set()
         subjects.update(snapshot.get("global", {}).get("blacklist", []))
         subjects.update(snapshot.get("global", {}).get("whitelist", []))
@@ -147,6 +187,8 @@ async def _load_database_state():
             subjects.update(entry.get("blocked_users", []))
         for owners in capabilities.values():
             subjects.update(owners)
+        for rooms in group_capabilities.values():
+            subjects.update(rooms)
         aliases: dict[str, list[tuple[str, str, str]]] = {}
         if subjects:
             rows = (
@@ -161,14 +203,149 @@ async def _load_database_state():
             ).all()
             for subject, kind, provider, external in rows:
                 aliases.setdefault(subject, []).append((kind, provider, external))
-    return snapshot, capabilities, aliases, snapshot.get("plugins", {})
+    return snapshot, capabilities, group_capabilities, aliases, snapshot.get("plugins", {})
+
+
+async def _list_bot_groups() -> list[dict[str, Any]]:
+    import nonebot
+    from nonebot.adapters.onebot.v11 import Bot as OneBot
+    from nonebot.adapters.qq import Bot as QQBot
+
+    groups: dict[str, dict[str, Any]] = {}
+    bots = list(nonebot.get_bots().values())
+
+    # 1. Real-time OneBot group list via get_group_list().
+    for bot in bots:
+        if not isinstance(bot, OneBot):
+            continue
+        try:
+            raw_groups = await bot.get_group_list()
+        except Exception as exc:
+            logger.debug(f"OneBot get_group_list failed: {type(exc).__name__}")
+            continue
+        for item in raw_groups or ():
+            if not isinstance(item, dict) or item.get("group_id") is None:
+                continue
+            gid = str(item["group_id"])
+            name = str(item.get("group_name") or "").strip()
+            groups[f"onebot:{gid}"] = {
+                "id": gid,
+                "name": name or f"QQ 群 {gid}",
+                "adapter": "onebot",
+                "bot_id": str(bot.self_id),
+                "member_count": item.get("member_count"),
+                "group_openid": None,
+                "legacy_group": gid,
+            }
+
+    # 2. Known Official QQ groups from GroupBinding & identity ProviderAlias.
+    qq_bots = {str(b.self_id): b for b in bots if isinstance(b, QQBot)}
+    known_qq: dict[tuple[str, str], dict[str, Any]] = {}
+    try:
+        from src.qq_identity import GroupBinding
+
+        if store_ready():
+            for row in await GroupBinding.all():
+                if row.official_present is False:
+                    continue
+                known_qq[(str(row.app_id), str(row.group_openid))] = {
+                    "app_id": str(row.app_id),
+                    "group_openid": str(row.group_openid),
+                    "legacy_group": str(row.legacy_group) if row.legacy_group else None,
+                    "subject_uuid": None,
+                }
+    except Exception as exc:
+        logger.debug(f"GroupBinding list failed: {type(exc).__name__}")
+
+    if store_ready():
+        try:
+            async with identity.get_session() as db:
+                alias_rows = (
+                    await db.execute(
+                        select(
+                            ProviderAlias.subject,
+                            ProviderAlias.provider,
+                            ProviderAlias.scope,
+                            ProviderAlias.external,
+                        ).where(ProviderAlias.kind == "group")
+                    )
+                ).all()
+            onebot_by_subj = {
+                subj: str(ext)
+                for subj, prov, _, ext in alias_rows
+                if prov == "onebot"
+            }
+            for subj, prov, scope_json, ext in alias_rows:
+                if prov != "qq":
+                    continue
+                app_id = identity._scope_app(scope_json) or ""
+                key = (app_id, str(ext))
+                entry = known_qq.setdefault(
+                    key,
+                    {
+                        "app_id": app_id,
+                        "group_openid": str(ext),
+                        "legacy_group": onebot_by_subj.get(subj),
+                        "subject_uuid": subj,
+                    },
+                )
+                entry["subject_uuid"] = entry.get("subject_uuid") or subj
+                if not entry.get("legacy_group") and subj in onebot_by_subj:
+                    entry["legacy_group"] = onebot_by_subj[subj]
+        except Exception as exc:
+            logger.debug(f"ProviderAlias group list failed: {type(exc).__name__}")
+
+    for (app_id, group_openid), info in known_qq.items():
+        legacy = info.get("legacy_group")
+        existing = groups.get(f"onebot:{legacy}") if legacy else None
+        if existing is not None:
+            existing["group_openid"] = group_openid
+            if info.get("subject_uuid"):
+                existing["subject_uuid"] = info["subject_uuid"]
+            continue
+        name = ""
+        bot = qq_bots.get(app_id)
+        if bot is not None:
+            try:
+                ginfo = await bot.get_group_info(group_id=group_openid)
+                name = str(
+                    getattr(ginfo, "group_name", None)
+                    or getattr(ginfo, "name", None)
+                    or ""
+                ).strip()
+            except Exception:
+                name = ""
+        target_id = legacy or group_openid
+        groups[f"qq:{app_id}:{group_openid}"] = {
+            "id": target_id,
+            "name": name or (f"QQ 群 {legacy}" if legacy else f"官方群 {group_openid[:10]}…"),
+            "adapter": "qq",
+            "bot_id": app_id or None,
+            "member_count": None,
+            "group_openid": group_openid,
+            "legacy_group": legacy,
+            "subject_uuid": info.get("subject_uuid"),
+        }
+
+    return sorted(
+        groups.values(),
+        key=lambda g: (0 if g["adapter"] == "onebot" else 1, g["name"], g["id"]),
+    )
 
 
 async def _overview() -> dict[str, Any]:
     from src.plugins.permission_admin.core import get_permission_manager
 
     manager = get_permission_manager()
-    snapshot, capabilities, aliases, stored_plugins = await _load_database_state()
+    snapshot, capabilities, group_capabilities, aliases, stored_plugins = (
+        await _load_database_state()
+    )
+    bot_groups = await _list_bot_groups()
+    group_names: dict[str, str] = {}
+    for g in bot_groups:
+        for k in (g.get("id"), g.get("group_openid"), g.get("legacy_group"), g.get("subject_uuid")):
+            if k:
+                group_names[str(k)] = g["name"]
     loaded_plugins = {
         row["plugin_id"]
         for row in manager.list_loaded_plugins_with_blocks(set())
@@ -229,6 +406,29 @@ async def _overview() -> dict[str, Any]:
                 {"capability": capability, "targets": targets}
             )
 
+    memory_group_capabilities = manager.list_group_capabilities()
+    group_capability_rows = []
+    for capability in sorted(set(group_capabilities) | set(memory_group_capabilities)):
+        targets = _merge_targets(
+            _database_targets(
+                group_capabilities.get(capability, []),
+                "group",
+                aliases,
+            ),
+            memory_group_capabilities.get(capability, []),
+            "group",
+        )
+        for target in targets:
+            target["name"] = (
+                group_names.get(str(target.get("id")))
+                or group_names.get(str(target.get("subject_uuid")))
+                or None
+            )
+        if targets:
+            group_capability_rows.append(
+                {"capability": capability, "targets": targets}
+            )
+
     global_entries = {}
     for rule, memory_values in (
         ("blacklist", manager.get_blacklist()),
@@ -247,7 +447,10 @@ async def _overview() -> dict[str, Any]:
     return {
         "plugins": plugins,
         "capabilities": capability_rows,
+        "group_capabilities": group_capability_rows,
         "known_capabilities": list(KNOWN_CAPABILITIES),
+        "capability_catalog": list(CAPABILITY_CATALOG),
+        "groups": bot_groups,
         "global": global_entries,
     }
 
@@ -309,6 +512,37 @@ async def _set_capability(capability: str, target: str, *, enabled: bool) -> Non
         update = manager.grant_capability if enabled else manager.revoke_capability
         update(capability, int(legacy))
     await _notify(primary_subject)
+
+
+async def _set_group_capability(
+    capability: str, target: str, *, enabled: bool
+) -> None:
+    from src.plugins.permission_admin import store
+    from src.plugins.permission_admin.core import get_permission_manager
+
+    manager = get_permission_manager()
+    if store_ready():
+        try:
+            async with identity.get_session() as db, db.begin():
+                room, legacy = await identity.resolve_group_target(db, target)
+                await store.set_group_capability(
+                    db,
+                    capability,
+                    room,
+                    enabled=enabled,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    else:
+        legacy = _fallback_group_legacy(target)
+    if legacy is not None:
+        update = (
+            manager.grant_group_capability
+            if enabled
+            else manager.revoke_group_capability
+        )
+        update(capability, int(legacy))
+    await _notify(None)
 
 
 async def _set_group_rule(plugin: str, target: str, *, blocked: bool) -> None:
@@ -397,9 +631,16 @@ async def dispatch(
             raise HTTPException(405, "操作方式不正确")
         return await _overview()
 
+    if path == "groups":
+        if method != "GET":
+            raise HTTPException(405, "操作方式不正确")
+        return {"groups": await _list_bot_groups()}
+
     routes = {
         "capabilities/grant",
         "capabilities/revoke",
+        "capabilities/group/grant",
+        "capabilities/group/revoke",
         "plugins/group",
         "plugins/user",
         "global/blacklist",
@@ -417,6 +658,17 @@ async def dispatch(
         await _set_capability(
             capability,
             target,
+            enabled=path.endswith("/grant"),
+        )
+        return {"ok": True}
+
+    if path in {"capabilities/group/grant", "capabilities/group/revoke"}:
+        data = _body_fields(body, {"capability", "group"})
+        capability = _capability(data["capability"])
+        group = _target(data["group"])
+        await _set_group_capability(
+            capability,
+            group,
             enabled=path.endswith("/grant"),
         )
         return {"ok": True}

@@ -614,6 +614,8 @@ export const AliasesPage: React.FC = () => {
   ];
 
   const evidenceAliases = (selectedSong?.evidence || []).filter((e: any) => e.kind === "alias");
+  const canManage = Boolean(me?.can_manage ?? me?.admin);
+  const canReview = Boolean(me?.can_review ?? me?.admin);
 
   return (
     <Spin spinning={initLoading}>
@@ -623,9 +625,9 @@ export const AliasesPage: React.FC = () => {
             <TagsOutlined />
             <span>曲库别名审批工作台</span>
             {me ? (
-              <Tag color={me.admin ? "blue" : "default"}>
+              <Tag color={canManage ? "blue" : canReview ? "cyan" : "default"}>
                 {me.label}
-                {me.admin ? " · 管理员" : ""}
+                {canManage ? " · 曲库管理" : canReview ? " · 审核员" : " · 提交者"}
               </Tag>
             ) : null}
           </Space>
@@ -750,7 +752,7 @@ export const AliasesPage: React.FC = () => {
                                   renderItem={(ev: any) => (
                                     <List.Item
                                       actions={
-                                        me?.admin
+                                        canManage
                                           ? [
                                               <Button
                                                 key="retract"
@@ -987,7 +989,7 @@ export const AliasesPage: React.FC = () => {
                 </Space>
               ),
             },
-            ...(me?.admin
+            ...(canReview
               ? [
                   {
                     key: "review",
@@ -1073,6 +1075,10 @@ export const AliasesPage: React.FC = () => {
                       </Row>
                     ),
                   },
+                ]
+              : []),
+            ...(canManage
+              ? [
                   {
                     key: "match",
                     label: "作品关系与来源映射",

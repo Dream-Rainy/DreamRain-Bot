@@ -46,7 +46,7 @@ __plugin_meta__ = PluginMetadata(
         "perm level list|set|reset — 管理 matcher 级最低特权等级\n"
         "perm blacklist add|del <uid|@成员> | list — 管理全局黑名单\n"
         "perm whitelist add|del <uid|@成员> | list — 管理全局白名单\n"
-        "perm cap grant|revoke <capability> <uid|@成员> | list [capability] — 管理全局能力授权"
+        "perm cap grant|revoke <capability> <uid|@成员> | group grant|revoke <capability> <群> | list [capability] — 管理全局/群能力授权"
     ),
 )
 
@@ -82,7 +82,7 @@ def _help(official=False) -> str:
             "perm level list|set|reset\n"
             "perm blacklist add|del <QQ号/OpenID/用户UUID/@成员> | list\n"
             "perm whitelist add|del <QQ号/OpenID/用户UUID/@成员> | list\n"
-            "perm cap grant|revoke <capability> <QQ号/OpenID/用户UUID/@成员> | list [capability]"
+            "perm cap grant|revoke <capability> <QQ号/OpenID/用户UUID/@成员> | group grant|revoke <capability> <群> | list [capability]"
         )
     return (
         "[perm] SUPERUSER\n"
@@ -96,7 +96,7 @@ def _help(official=False) -> str:
         "perm level list|set <pid> <handler> <level>|reset <pid> <handler>\n"
         "perm blacklist add|del <uid|@成员> | list\n"
         "perm whitelist add|del <uid|@成员> | list\n"
-        "perm cap grant|revoke <capability> <uid|@成员> | list [capability]"
+        "perm cap grant|revoke <capability> <uid|@成员> | group grant|revoke <capability> <群> | list [capability]"
     )
 
 
@@ -140,6 +140,24 @@ async def _set_capability(
         update(capability, int(legacy))
     await _notify_management(owners[0] if owners else None)
     return legacy
+
+
+async def _set_group_capability(capability, target, *, enabled, app_id=None):
+    async with identity.get_session() as db, db.begin():
+        room, legacy_gid = await identity.resolve_group_target(
+            db, str(target), app_id=app_id
+        )
+        await store.set_group_capability(db, capability, room, enabled=enabled)
+    if legacy_gid is not None:
+        manager = get_permission_manager()
+        update = (
+            manager.grant_group_capability
+            if enabled
+            else manager.revoke_group_capability
+        )
+        update(capability, int(legacy_gid))
+    await _notify_management(None)
+    return legacy_gid
 
 
 async def _resolve_user_arg(
@@ -224,6 +242,46 @@ async def _list_capabilities_display(cap_arg, mgr, *, uuid_permissions):
                 label = labels.get(owner, owner)
                 if label not in target_list:
                     target_list.append(label)
+    for name, gids in mgr.list_group_capabilities(cap_arg).items():
+        target_list = caps.setdefault(name, [])
+        for gid in gids:
+            label = f"群:{gid}"
+            if label not in target_list:
+                target_list.append(label)
+    if uuid_permissions:
+        async with identity.get_session() as db, db.begin():
+            db_group_caps = await store.list_group_capabilities(db, cap_arg)
+            rooms = sorted({room for items in db_group_caps.values() for room in items})
+            group_labels: dict[str, str] = {}
+            if rooms:
+                aliases = (
+                    await db.execute(
+                        select(
+                            ProviderAlias.subject,
+                            ProviderAlias.provider,
+                            ProviderAlias.external,
+                        ).where(
+                            ProviderAlias.kind == "group",
+                            ProviderAlias.subject.in_(rooms),
+                        )
+                    )
+                ).all()
+                by_room: dict[str, list[tuple[str, str]]] = {}
+                for room, provider, external in aliases:
+                    by_room.setdefault(room, []).append((provider, external))
+                for room in rooms:
+                    entries = by_room.get(room, [])
+                    onebot_ids = [ext for prov, ext in entries if prov == "onebot"]
+                    qq_ids = [ext for prov, ext in entries if prov == "qq"]
+                    group_labels[room] = (
+                        onebot_ids[0] if onebot_ids else qq_ids[0] if qq_ids else room
+                    )
+            for name, items in db_group_caps.items():
+                target_list = caps.setdefault(name, [])
+                for room in items:
+                    label = f"群:{group_labels.get(room, room)}"
+                    if label not in target_list:
+                        target_list.append(label)
     return {name: values for name, values in sorted(caps.items()) if values}
 
 
@@ -611,10 +669,34 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
     # ── cap ───────────────────────────────────────────────────
 
     if sub == "cap":
-        usage = "用法：perm cap grant|revoke <capability> <uid|@成员> | list [capability]"
+        usage = "用法：perm cap grant|revoke <capability> <uid|@成员> | group grant|revoke <capability> <群> | list [capability]"
         if len(parts) < 2:
             await _cmd.finish(usage)
         action = parts[1].lower()
+        if action == "group":
+            if len(parts) < 5 or parts[2].lower() not in ("grant", "revoke"):
+                await _cmd.finish(usage)
+            enabled = parts[2].lower() == "grant"
+            cap_name = parts[3]
+            target_group = parts[4]
+            try:
+                cap_norm = store._capability(cap_name)
+                if uuid_permissions:
+                    await _set_group_capability(
+                        cap_norm, target_group, enabled=enabled, app_id=app_id
+                    )
+                else:
+                    gid = int(number(target_group))
+                    if enabled:
+                        mgr.grant_group_capability(cap_norm, gid)
+                    else:
+                        mgr.revoke_group_capability(cap_norm, gid)
+                    await _notify_management()
+            except ValueError as exc:
+                await _cmd.finish(f"无法设置群能力：{exc}")
+            if enabled:
+                await _cmd.finish(f"已授予群 {target_group} 能力 {cap_norm}")
+            await _cmd.finish(f"已撤销群 {target_group} 的能力 {cap_norm}")
         if action == "list":
             if len(parts) > 3:
                 await _cmd.finish(usage)

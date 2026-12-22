@@ -84,7 +84,11 @@ ARCADE_RELAY_TOKEN="dev-token-at-least-32-ascii-chars" uv run python scripts/man
 
 `/manage/permissions/` 仅对 `SUPERUSER` 开放，包含四个标签页：
 
-- **能力授权**：授予或撤销全局能力（如 `tournament.admin`、`aliases.review`、`aliases.manage`、`clanbattle.manage`、`clanbattle.view`），支持数字 QQ、用户 UUID 与官方 OpenID 目标。
+- **能力授权**：支持按**个人**或按**整个群聊**授予/撤销能力（群聊支持从 Bot 已加入的 OneBot 群与已记录的官方 QQ 群下拉选择；群级能力在用户登录/请求时由 Bot 实时核验群成员身份后继承，黑名单优先拒绝）：
+  - `aliases.submit`：解锁别名页及「检索与提交」子页；`aliases.review`：解锁「审核队列」子页；`aliases.manage`：解锁「作品关系与来源映射」子页与证据管理。
+  - `clanbattle.view`：公会战只读查看；`clanbattle.manage`：公会战群设置、成员关联与出刀修正。
+  - `tournament.view`：赛事总览与榜单只读查看；`tournament.admin`：赛事创建与全局管理（单场赛事内仍可按 5 项权限细分）。
+  - 也可在 QQ 内使用 `/perm cap grant|revoke <能力> <目标>` 或 `/perm cap group grant|revoke <能力> <群标识>` 管理。
 - **插件开关**：按群或按用户封禁/解除封禁指定插件。
 - **全局黑白名单**：维护全局黑名单与白名单。
 - **网页账号**：查看所有后台注册账号与绑定状态，支持启用/禁用账号、强制解绑与强制下线。

@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.plugins.management import portal
-from src.plugins.management.portal import Module
+from src.plugins.management.portal import Module, member_has_capability
 from src.plugins.tournament.commands.handlers import get_runtime
 from src.plugins.tournament.domain import (
     InvalidStateError,
@@ -315,7 +315,7 @@ async def _has_any_member_permission(runtime, actor: ActorContext) -> bool:
     return False
 
 
-async def _list(actor: ActorContext, query, body) -> dict[str, Any]:
+async def _list(actor: ActorContext, query, body, *, can_view: bool = False) -> dict[str, Any]:
     _query(query, set())
     runtime = get_runtime()
     can_create = await runtime.permission_service.can_create_tournament(actor)
@@ -330,6 +330,12 @@ async def _list(actor: ActorContext, query, body) -> dict[str, Any]:
                 not actor.is_superuser
                 and not permissions
                 and not actor.matches_user(event.created_by)
+                and not (
+                    can_view
+                    and runtime.permission_service.can_view_tournament(
+                        event, actor, permissions
+                    )
+                )
             ):
                 continue
             items.append(_event_payload(event, permissions))
@@ -1034,6 +1040,11 @@ _POST_ROUTES = {
 async def dispatch(member, method: str, path: str, query, body):
     actor = await _actor(member)
     try:
+        if method == "GET" and path == "list":
+            can_view = await member_has_capability(
+                member, "tournament.view", "tournament.admin"
+            )
+            return await _list(actor, query, body, can_view=can_view)
         if method == "GET" and path in _GET_ROUTES:
             return await _GET_ROUTES[path](actor, query, body)
         if method == "POST" and path in _POST_ROUTES:
@@ -1063,6 +1074,10 @@ async def dispatch(member, method: str, path: str, query, body):
 async def authorize(member) -> bool:
     runtime = get_runtime()
     if portal.sessions.admin(member):
+        return True
+    if await member_has_capability(
+        member, "tournament.admin", "tournament.view"
+    ):
         return True
     actor = await _actor(member)
     if await runtime.permission_service.can_create_tournament(actor):

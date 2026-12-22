@@ -89,6 +89,7 @@ def _register_management(alias):
         from src.plugins.management.portal import member_has_capability
         return management.sessions.admin(member) or await member_has_capability(
             member,
+            "aliases.submit",
             "aliases.review",
             "aliases.manage",
         )
@@ -117,6 +118,11 @@ def _register_management(alias):
                 members.pop(member.key, None)
                 alias.sessions.revoke(linked.key)
             member.cleanup.append(cleanup)
+        from src.plugins.management.portal import member_capabilities
+        caps = set(await member_capabilities(member))
+        is_super = management.sessions.admin(member)
+        linked.can_manage = is_super or "aliases.manage" in caps
+        linked.can_review = linked.can_manage or "aliases.review" in caps
         if path == "logout":
             raise HTTPException(403, "请使用后台的退出按钮")
         response = await alias.internal_client().request(method, BASE + "/api/" + path, params=query,

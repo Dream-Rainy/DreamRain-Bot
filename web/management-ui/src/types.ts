@@ -34,7 +34,8 @@ export interface Profile {
   blocked?: boolean;
   modules: string[];
   capabilities: string[];
-  groups: GroupEntry[];
+  groups?: GroupEntry[];
+  clanbattle_groups?: GroupEntry[];
   bot_online: boolean;
   permissions_stale?: boolean;
 }

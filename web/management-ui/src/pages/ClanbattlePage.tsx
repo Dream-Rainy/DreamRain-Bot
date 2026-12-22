@@ -72,7 +72,7 @@ interface ClanbattlePageProps {
 
 export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const { message } = AntdApp.useApp();
-  const groups = profile.groups || [];
+  const groups = profile.clanbattle_groups || profile.groups || [];
   const [groupId, setGroupId] = useState<string>(groups[0]?.id ? String(groups[0].id) : "");
   const [manualGroup, setManualGroup] = useState<string>(groups[0]?.id ? String(groups[0].id) : "");
   const [view, setView] = useState<ClanView>("panel");
