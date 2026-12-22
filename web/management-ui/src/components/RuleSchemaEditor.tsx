@@ -5,756 +5,169 @@ import {
   Card,
   Checkbox,
   Col,
-  Collapse,
+  Divider,
+  Dropdown,
   Empty,
+  Image,
   Input,
   InputNumber,
   Row,
   Segmented,
   Select,
   Space,
-  Spin,
+  Steps,
   Switch,
+  Table,
+  Tag,
+  Tooltip,
   Typography,
 } from "antd";
 import {
-  ArrowDownOutlined,
-  ArrowUpOutlined,
+  AppstoreAddOutlined,
+  CalculatorOutlined,
   CodeOutlined,
+  CopyOutlined,
   DeleteOutlined,
   FormOutlined,
+  InfoCircleOutlined,
   PlusOutlined,
+  ThunderboltOutlined,
 } from "@ant-design/icons";
+import { safeImageUrl } from "../api/client";
+import {
+  AGGREGATION_MODE_OPTIONS,
+  CHUNITHM_RANGE_RULES,
+  COMPONENT_KIND_OPTIONS,
+  FIELD_TYPE_OPTIONS,
+  FORMULA_EXAMPLES,
+  LEADERBOARD_SUBJECT_OPTIONS,
+  MAIMAI_RANGE_RULES,
+  PARTICIPATION_MODE_OPTIONS,
+  QUOTA_MODE_OPTIONS,
+  QUOTA_SCOPE_OPTIONS,
+  RULE_TEMPLATES,
+  SORT_ORDER_OPTIONS,
+  STAGE_STATUS_OPTIONS,
+  TEAM_AGGREGATION_OPTIONS,
+  TEAM_FORMULA_EXAMPLES,
+  TEAM_FORMULA_VARS,
+  makeGamePreset,
+} from "../utils/tournamentI18n";
 
 const { Text } = Typography;
 
-const SCHEMA_LABELS: Record<string, string> = {
-  schema_version: "规则版本",
-  participation: "参赛模式",
-  games: "游戏列表",
-  tracks: "赛道列表",
-  stages: "赛程阶段",
-  leaderboards: "榜单配置",
-  mode: "模式",
-  team_min_size: "队伍最少人数",
-  team_max_size: "队伍最多人数",
-  self_register: "允许自主报名",
-  self_team_manage: "允许自主组队",
-  game_id: "游戏 ID",
-  name: "名称",
-  provider_game_code: "拉分平台游戏代号",
-  weight: "权重",
-  input_fields: "输入字段",
-  scoring: "计分规则",
-  key: "字段键名",
-  label: "显示名称",
-  field_type: "字段类型",
-  required: "必填",
-  options: "枚举选项",
-  min_value: "最小值",
-  max_value: "最大值",
-  components: "计分组件",
-  total_formula: "总分公式",
-  tie_metrics: "破平指标映射",
-  kind: "计算类型",
-  source_field: "来源字段",
-  mapping: "查表映射",
-  rules: "分段规则",
-  default: "默认值",
-  offset: "偏移量",
-  factor: "系数",
-  clamp_min: "下限截断",
-  clamp_max: "上限截断",
-  precision: "保留小数位",
-  expression: "公式表达式",
-  min: "区间下界",
-  min_inclusive: "含下界",
-  max: "区间上界",
-  max_inclusive: "含上界",
-  value: "分值",
-  track_id: "赛道 ID",
-  allowed_game_ids: "允许游戏 ID",
-  stage_id: "阶段 ID",
-  order: "排序序号",
-  status: "阶段状态",
-  start_time: "开始时间",
-  end_time: "结束时间",
-  game_selection: "选游规则",
-  min_games: "最少选游数",
-  max_games: "最多选游数",
-  allow_change_after_submit: "首录后允许改选",
-  duplicate_games_allowed: "允许重复选游",
-  submission_policy: "提交配额策略",
-  quota_mode: "配额模式",
-  quota_scope: "配额范围",
-  max_count: "最大次数",
-  require_higher_score: "要求高于历史分",
-  track_pools: "赛道曲库映射",
-  task_aggregation: "课题聚合",
-  game_aggregation: "游戏聚合",
-  top_n: "取前 N 项",
-  sync_policies: "自动同步策略",
-  provider_id: "同步 Provider ID",
-  auto_sync_enabled: "启用自动同步",
-  schedule_kind: "调度方式",
-  interval_minutes: "间隔分钟数",
-  cron_expr: "Cron 表达式",
-  task_id: "课题 ID",
-  title: "标题",
-  subtitle: "副标题",
-  jacket_url: "曲绘 URL",
-  chart_ref: "谱面引用",
-  game_code: "平台游戏代号",
-  song_id: "歌曲 ID",
-  chart_type: "谱面类型",
-  level_index: "难度索引",
-  input_fields_override: "覆盖输入字段",
-  scoring_override: "覆盖计分规则",
-  leaderboard_id: "榜单 ID",
-  subject: "榜单对象",
-  stage_ids: "统计阶段 ID",
-  team_aggregation: "团队聚合方式",
-  top_k: "取前 K 名成员",
-  formula: "聚合公式",
-  sort_keys: "排序键列表",
-  field: "排序字段",
-  cutoff: "晋级线设置",
-  rank: "晋级名次",
-};
-
-function cloneJson<T>(value: T): T {
+function clone<T>(value: T): T {
   return value === undefined ? value : JSON.parse(JSON.stringify(value));
 }
 
-function resolveRef(rootSchema: any, ref?: string): any {
-  if (typeof ref !== "string" || !ref.startsWith("#/")) return null;
-  let current = rootSchema;
-  for (const part of ref.slice(2).split("/")) {
-    if (!current || typeof current !== "object") return null;
-    current = current[part.replace(/~1/g, "/").replace(/~0/g, "~")];
-  }
-  return current && typeof current === "object" ? current : null;
-}
-
-function resolveSchema(rootSchema: any, raw: any) {
-  let node = raw && typeof raw === "object" ? raw : {};
-  let nullable = false;
-  const meta = { title: node.title, default: node.default };
-  if (Array.isArray(node.anyOf)) {
-    const nonNull = node.anyOf.filter((item: any) => item?.type !== "null");
-    if (nonNull.length !== node.anyOf.length) nullable = true;
-    if (nonNull.length > 0) node = nonNull[0];
-  }
-  if (node.$ref) {
-    const target = resolveRef(rootSchema, node.$ref);
-    if (target) node = { ...target, ...node, $ref: undefined };
-  }
+function normalizeSpec(raw: any) {
+  const base = raw && typeof raw === "object" ? clone(raw) : {};
   return {
-    schema: node,
-    nullable,
-    title: meta.title || node.title || "",
-    defaultValue: meta.default !== undefined ? meta.default : node.default,
+    schema_version: 1 as const,
+    participation: {
+      mode: "individual",
+      team_min_size: 1,
+      team_max_size: 4,
+      self_register: true,
+      self_team_manage: true,
+      ...(base.participation || {}),
+    },
+    games: Array.isArray(base.games) ? base.games : [],
+    tracks:
+      Array.isArray(base.tracks) && base.tracks.length
+        ? base.tracks
+        : [{ track_id: "default", name: "默认赛道", allowed_game_ids: null }],
+    stages: Array.isArray(base.stages) ? base.stages : [],
+    leaderboards: Array.isArray(base.leaderboards) ? base.leaderboards : [],
   };
 }
 
-function isComplex(rootSchema: any, raw: any): boolean {
-  const { schema } = resolveSchema(rootSchema, raw);
-  return schema.type === "object" || schema.type === "array";
-}
-
-function defaultForSchema(rootSchema: any, raw: any, materializeNull = false): any {
-  const { schema, nullable, defaultValue } = resolveSchema(rootSchema, raw);
-  if (Object.prototype.hasOwnProperty.call(schema, "const")) return cloneJson(schema.const);
-  if (!materializeNull && nullable && (defaultValue === null || defaultValue === undefined)) {
-    return null;
-  }
-  if (defaultValue !== undefined && (defaultValue !== null || !materializeNull)) {
-    return cloneJson(defaultValue);
-  }
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
-  if (schema.type === "boolean") return false;
-  if (schema.type === "integer" || schema.type === "number") {
-    return schema.minimum !== undefined ? schema.minimum : 0;
-  }
-  if (schema.type === "string") return "";
-  if (schema.type === "array") {
-    const count = Number(schema.minItems) || 0;
-    const out: any[] = [];
-    for (let i = 0; i < count; i++) {
-      out.push(defaultForSchema(rootSchema, schema.items || {}, true));
-    }
-    return out;
-  }
-  if (schema.type === "object") {
-    if (schema.properties) {
-      const req = new Set<string>(schema.required || []);
-      const obj: Record<string, any> = {};
-      for (const [k, prop] of Object.entries(schema.properties)) {
-        obj[k] = defaultForSchema(rootSchema, prop, req.has(k));
-      }
-      return obj;
-    }
-    return {};
-  }
-  return null;
-}
-
-function labelFor(key: string, title?: string): string {
-  return SCHEMA_LABELS[key] || title || key || "";
-}
-
-function itemSummary(value: any, index: number): string {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const primary = value.name || value.title || value.label || "";
-    const id =
-      value.game_id ||
-      value.stage_id ||
-      value.track_id ||
-      value.task_id ||
-      value.leaderboard_id ||
-      value.key ||
-      value.field ||
-      value.provider_id ||
-      "";
-    if (primary && id && primary !== id) return `#${index + 1} · ${primary} (${id})`;
-    if (primary || id) return `#${index + 1} · ${primary || id}`;
-  }
-  return `#${index + 1}`;
-}
-
-interface NodeProps {
-  rootSchema: any;
-  rawSchema: any;
-  value: any;
-  onChange: (next: any) => void;
-  keyName?: string;
-  depth?: number;
-  labelText?: string | null;
-  required?: boolean;
-  forceNonNull?: boolean;
-}
-
-const SchemaFieldNode: React.FC<NodeProps> = ({
-  rootSchema,
-  rawSchema,
-  value,
-  onChange,
-  keyName = "",
-  depth = 0,
-  labelText = null,
-  required = false,
-  forceNonNull = false,
-}) => {
-  const resolved = resolveSchema(rootSchema, rawSchema);
-  const { schema } = resolved;
-  const nullable = forceNonNull ? false : resolved.nullable;
-  const title = labelText !== null ? labelText : labelFor(keyName, resolved.title);
-  const label = title ? (required ? `${title} *` : title) : "";
-
-  const wrapField = (control: React.ReactNode) =>
-    label ? (
-      <div>
-        <Text type="secondary" style={{ display: "block", fontSize: 12, marginBottom: 4 }}>
-          {label}
-        </Text>
-        {control}
-      </div>
-    ) : (
-      <>{control}</>
-    );
-
-  if (Object.prototype.hasOwnProperty.call(schema, "const")) {
-    return wrapField(<Input disabled value={String(schema.const)} />);
-  }
-
-  if (nullable && (schema.type === "object" || schema.type === "array")) {
-    const enabled = value !== null && value !== undefined;
-    return (
-      <Card size="small" style={{ borderStyle: "dashed", background: "#fafcff" }}>
-        <Space direction="vertical" size={10} style={{ width: "100%" }}>
-          <Checkbox
-            checked={enabled}
-            onChange={(e) => {
-              onChange(
-                e.target.checked ? defaultForSchema(rootSchema, rawSchema, true) : null,
-              );
-            }}
-          >
-            启用 {label || keyName}
-          </Checkbox>
-          {enabled ? (
-            <SchemaFieldNode
-              rootSchema={rootSchema}
-              rawSchema={rawSchema}
-              value={value}
-              onChange={onChange}
-              keyName={keyName}
-              depth={depth + 1}
-              labelText=""
-              forceNonNull
-            />
-          ) : null}
-        </Space>
-      </Card>
-    );
-  }
-
-  if (Array.isArray(schema.enum)) {
-    const options = [
-      ...(nullable ? [{ value: "__NULL__", label: "（未设置）" }] : []),
-      ...schema.enum.map((opt: any) => ({ value: String(opt), label: String(opt) })),
-    ];
-    return wrapField(
-      <Select
-        style={{ width: "100%" }}
-        value={value == null ? (nullable ? "__NULL__" : undefined) : String(value)}
-        onChange={(v) => onChange(nullable && v === "__NULL__" ? null : v)}
-        options={options}
-      />,
-    );
-  }
-
-  if (schema.type === "boolean") {
-    return (
-      <Space style={{ paddingTop: 20 }}>
-        <Switch checked={Boolean(value)} onChange={onChange} />
-        <Text>{label || keyName}</Text>
-      </Space>
-    );
-  }
-
-  if (schema.type === "integer" || schema.type === "number") {
-    return wrapField(
-      <InputNumber
-        style={{ width: "100%" }}
-        precision={schema.type === "integer" ? 0 : undefined}
-        min={schema.minimum}
-        placeholder={nullable ? "留空表示未设置" : undefined}
-        value={value === "" || value === undefined ? null : value}
-        onChange={(next) => {
-          if (next === null || next === undefined) {
-            onChange(nullable ? null : "");
-          } else {
-            onChange(schema.type === "integer" ? Math.trunc(Number(next)) : Number(next));
-          }
-        }}
-      />,
-    );
-  }
-
-  if (schema.type === "string") {
-    return wrapField(
-      <Input
-        value={value == null ? "" : String(value)}
-        placeholder={
-          schema.format === "date-time"
-            ? "ISO 时间，如 2026-12-31T23:59:59+08:00"
-            : nullable
-              ? "留空表示未设置"
-              : undefined
-        }
-        onChange={(e) => onChange(nullable && e.target.value === "" ? null : e.target.value)}
-      />,
-    );
-  }
-
-  if (schema.type === "array") {
-    const itemSchema = schema.items || {};
-    const primitiveItem = !isComplex(rootSchema, itemSchema);
-    const listVal: any[] = Array.isArray(value) ? value : [];
-
-    const updateList = (next: any[]) => onChange([...next]);
-    const move = (idx: number, delta: number) => {
-      const target = idx + delta;
-      if (target < 0 || target >= listVal.length) return;
-      const copy = [...listVal];
-      [copy[idx], copy[target]] = [copy[target], copy[idx]];
-      updateList(copy);
-    };
-
-    const body = (
-      <Space direction="vertical" size={10} style={{ width: "100%" }}>
-        {!listVal.length ? (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无条目" />
-        ) : primitiveItem ? (
-          listVal.map((item, idx) => (
-            <Space key={idx} style={{ width: "100%" }}>
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <SchemaFieldNode
-                  rootSchema={rootSchema}
-                  rawSchema={itemSchema}
-                  value={item}
-                  onChange={(nextItem) => {
-                    const copy = [...listVal];
-                    copy[idx] = nextItem;
-                    updateList(copy);
-                  }}
-                  depth={depth + 1}
-                  labelText=""
-                />
-              </div>
-              <Button
-                size="small"
-                icon={<ArrowUpOutlined />}
-                disabled={idx === 0}
-                onClick={() => move(idx, -1)}
-              />
-              <Button
-                size="small"
-                icon={<ArrowDownOutlined />}
-                disabled={idx === listVal.length - 1}
-                onClick={() => move(idx, 1)}
-              />
-              <Button
-                size="small"
-                danger
-                icon={<DeleteOutlined />}
-                onClick={() => updateList(listVal.filter((_, i) => i !== idx))}
-              />
-            </Space>
-          ))
-        ) : (
-          <Collapse
-            size="small"
-            defaultActiveKey={depth < 2 ? ["0"] : []}
-            items={listVal.map((item, idx) => ({
-              key: String(idx),
-              label: itemSummary(item, idx),
-              extra: (
-                <Space size={4} onClick={(e) => e.stopPropagation()}>
-                  <Button
-                    size="small"
-                    type="text"
-                    icon={<ArrowUpOutlined />}
-                    disabled={idx === 0}
-                    onClick={() => move(idx, -1)}
-                  />
-                  <Button
-                    size="small"
-                    type="text"
-                    icon={<ArrowDownOutlined />}
-                    disabled={idx === listVal.length - 1}
-                    onClick={() => move(idx, 1)}
-                  />
-                  <Button
-                    size="small"
-                    type="text"
-                    danger
-                    icon={<DeleteOutlined />}
-                    onClick={() => updateList(listVal.filter((_, i) => i !== idx))}
-                  />
-                </Space>
-              ),
-              children: (
-                <SchemaFieldNode
-                  rootSchema={rootSchema}
-                  rawSchema={itemSchema}
-                  value={item}
-                  onChange={(nextItem) => {
-                    const copy = [...listVal];
-                    copy[idx] = nextItem;
-                    updateList(copy);
-                  }}
-                  depth={depth + 1}
-                  labelText=""
-                />
-              ),
-            }))}
-          />
-        )}
-        <Button
-          type="dashed"
-          icon={<PlusOutlined />}
-          onClick={() =>
-            updateList([...listVal, defaultForSchema(rootSchema, itemSchema, true)])
-          }
-        >
-          添加条目
-        </Button>
-      </Space>
-    );
-
-    if (!label) return body;
-    return (
-      <Collapse
-        size="small"
-        defaultActiveKey={depth < 2 ? ["section"] : []}
-        items={[
-          {
-            key: "section",
-            label: `${label}（${listVal.length} 项）`,
-            children: body,
-          },
-        ]}
-      />
-    );
-  }
-
-  if (schema.type === "object" && schema.properties) {
-    const objVal =
-      value && typeof value === "object" && !Array.isArray(value)
-        ? value
-        : defaultForSchema(rootSchema, rawSchema, true);
-    const reqSet = new Set<string>(schema.required || []);
-    const entries = Object.entries<any>(schema.properties);
-    const simpleEntries = entries.filter(([, prop]) => !isComplex(rootSchema, prop));
-    const complexEntries = entries.filter(([, prop]) => isComplex(rootSchema, prop));
-
-    const body = (
-      <Space direction="vertical" size={12} style={{ width: "100%" }}>
-        {simpleEntries.length > 0 ? (
-          <Row gutter={[12, 12]}>
-            {simpleEntries.map(([propKey, propSchema]) => (
-              <Col xs={24} sm={12} md={8} key={propKey}>
-                <SchemaFieldNode
-                  rootSchema={rootSchema}
-                  rawSchema={propSchema}
-                  value={
-                    Object.prototype.hasOwnProperty.call(objVal, propKey)
-                      ? objVal[propKey]
-                      : defaultForSchema(rootSchema, propSchema, reqSet.has(propKey))
-                  }
-                  onChange={(nextVal) => onChange({ ...objVal, [propKey]: nextVal })}
-                  keyName={propKey}
-                  depth={depth + 1}
-                  required={reqSet.has(propKey)}
-                />
-              </Col>
-            ))}
-          </Row>
-        ) : null}
-        {complexEntries.map(([propKey, propSchema]) => (
-          <SchemaFieldNode
-            key={propKey}
-            rootSchema={rootSchema}
-            rawSchema={propSchema}
-            value={
-              Object.prototype.hasOwnProperty.call(objVal, propKey)
-                ? objVal[propKey]
-                : defaultForSchema(rootSchema, propSchema, reqSet.has(propKey))
-            }
-            onChange={(nextVal) => onChange({ ...objVal, [propKey]: nextVal })}
-            keyName={propKey}
-            depth={depth + 1}
-            required={reqSet.has(propKey)}
-          />
-        ))}
-      </Space>
-    );
-
-    if (depth === 0 || !label) return body;
-    return (
-      <Collapse
-        size="small"
-        defaultActiveKey={depth < 2 ? ["obj"] : []}
-        items={[{ key: "obj", label, children: body }]}
-      />
-    );
-  }
-
-  if (schema.type === "object") {
-    const valSchema =
-      schema.additionalProperties && typeof schema.additionalProperties === "object"
-        ? schema.additionalProperties
-        : { type: "string" };
-    const primitiveVal = !isComplex(rootSchema, valSchema);
-    const mapVal =
-      value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    const entries = Object.entries<any>(mapVal);
-
-    const commit = (pairs: [string, any][]) => {
-      const rebuilt: Record<string, any> = {};
-      for (const [k, v] of pairs) {
-        if (k) rebuilt[k] = v;
-      }
-      onChange(rebuilt);
-    };
-
-    const body = (
-      <Space direction="vertical" size={10} style={{ width: "100%" }}>
-        {!entries.length ? (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无映射项" />
-        ) : primitiveVal ? (
-          entries.map(([entryKey, entryVal], idx) => (
-            <Row key={idx} gutter={8} align="middle">
-              <Col xs={9} sm={7}>
-                <Input
-                  value={entryKey}
-                  placeholder="键名"
-                  onChange={(e) => {
-                    const nextPairs: [string, any][] = entries.map(([k, v], i) =>
-                      i === idx ? [e.target.value, v] : [k, v],
-                    );
-                    commit(nextPairs);
-                  }}
-                />
-              </Col>
-              <Col xs={12} sm={14}>
-                <SchemaFieldNode
-                  rootSchema={rootSchema}
-                  rawSchema={valSchema}
-                  value={entryVal}
-                  onChange={(nextVal) => {
-                    const nextPairs: [string, any][] = entries.map(([k, v], i) =>
-                      i === idx ? [k, nextVal] : [k, v],
-                    );
-                    commit(nextPairs);
-                  }}
-                  depth={depth + 1}
-                  labelText=""
-                />
-              </Col>
-              <Col xs={3}>
-                <Button
-                  size="small"
-                  danger
-                  icon={<DeleteOutlined />}
-                  onClick={() => commit(entries.filter((_, i) => i !== idx))}
-                />
-              </Col>
-            </Row>
-          ))
-        ) : (
-          <Collapse
-            size="small"
-            defaultActiveKey={depth < 2 ? ["0"] : []}
-            items={entries.map(([entryKey, entryVal], idx) => ({
-              key: String(idx),
-              label: entryKey || `#${idx + 1}（未命名键）`,
-              extra: (
-                <Button
-                  size="small"
-                  type="text"
-                  danger
-                  icon={<DeleteOutlined />}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    commit(entries.filter((_, i) => i !== idx));
-                  }}
-                />
-              ),
-              children: (
-                <Space direction="vertical" size={10} style={{ width: "100%" }}>
-                  <div>
-                    <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
-                      映射键名
-                    </Text>
-                    <Input
-                      value={entryKey}
-                      onChange={(e) => {
-                        const nextPairs: [string, any][] = entries.map(([k, v], i) =>
-                          i === idx ? [e.target.value, v] : [k, v],
-                        );
-                        commit(nextPairs);
-                      }}
-                    />
-                  </div>
-                  <SchemaFieldNode
-                    rootSchema={rootSchema}
-                    rawSchema={valSchema}
-                    value={entryVal}
-                    onChange={(nextVal) => {
-                      const nextPairs: [string, any][] = entries.map(([k, v], i) =>
-                        i === idx ? [k, nextVal] : [k, v],
-                      );
-                      commit(nextPairs);
-                    }}
-                    depth={depth + 1}
-                    labelText=""
-                  />
-                </Space>
-              ),
-            }))}
-          />
-        )}
-        <Button
-          type="dashed"
-          icon={<PlusOutlined />}
-          onClick={() => {
-            const used = new Set(entries.map(([k]) => k));
-            let seq = entries.length + 1;
-            let nextKey = `key_${seq}`;
-            while (used.has(nextKey)) {
-              seq += 1;
-              nextKey = `key_${seq}`;
-            }
-            commit([
-              ...entries,
-              [nextKey, defaultForSchema(rootSchema, valSchema, true)],
-            ]);
-          }}
-        >
-          添加映射项
-        </Button>
-      </Space>
-    );
-
-    if (!label) return body;
-    return (
-      <Collapse
-        size="small"
-        defaultActiveKey={depth < 2 ? ["map"] : []}
-        items={[
-          {
-            key: "map",
-            label: `${label}（${entries.length} 项）`,
-            children: body,
-          },
-        ]}
-      />
-    );
-  }
-
-  return wrapField(
-    <Input.TextArea
-      rows={3}
-      value={JSON.stringify(value ?? null, null, 2)}
-      onChange={(e) => {
-        try {
-          onChange(JSON.parse(e.target.value));
-        } catch {
-          // ignore while editing
-        }
-      }}
-    />,
-  );
-};
+const FieldLabel: React.FC<{ title: string; tip?: string }> = ({ title, tip }) => (
+  <Space size={4} style={{ marginBottom: 4 }}>
+    <Text type="secondary" style={{ fontSize: 12 }}>
+      {title}
+    </Text>
+    {tip ? (
+      <Tooltip title={tip}>
+        <InfoCircleOutlined style={{ fontSize: 12, color: "#8c9bb3", cursor: "help" }} />
+      </Tooltip>
+    ) : null}
+  </Space>
+);
 
 export interface RuleSchemaEditorProps {
-  schema: any;
+  schema?: any;
   schemaLoading?: boolean;
   schemaError?: string;
   value: any;
   onChange: (next: any) => void;
   template?: any;
+  providers?: { provider_id: string; display_name?: string }[];
 }
 
 export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
-  schema,
-  schemaLoading,
-  schemaError,
   value,
   onChange,
   template,
+  providers = [],
 }) => {
-  const [mode, setMode] = useState<"form" | "json">(schemaError ? "json" : "form");
+  const [mode, setMode] = useState<"guided" | "json">("guided");
+  const [step, setStep] = useState<number>(0);
+  const [selectedGameIdx, setSelectedGameIdx] = useState<number>(0);
+  const [selectedStageIdx, setSelectedStageIdx] = useState<number>(0);
+  const [poolTrackId, setPoolTrackId] = useState<string>("");
+  const [poolGameId, setPoolGameId] = useState<string>("");
   const [jsonText, setJsonText] = useState<string>(() => JSON.stringify(value ?? {}, null, 2));
   const [jsonError, setJsonError] = useState<string>("");
 
+  const spec = normalizeSpec(value);
+  const games: any[] = spec.games;
+  const tracks: any[] = spec.tracks;
+  const stages: any[] = spec.stages;
+  const leaderboards: any[] = spec.leaderboards;
+
+  const safeGameIdx = games.length ? Math.min(selectedGameIdx, games.length - 1) : 0;
+  const activeGame = games[safeGameIdx] || null;
+  const safeStageIdx = stages.length ? Math.min(selectedStageIdx, stages.length - 1) : 0;
+  const activeStage = stages[safeStageIdx] || null;
+
   useEffect(() => {
-    if (mode === "form") {
+    if (mode === "guided") {
       setJsonText(JSON.stringify(value ?? {}, null, 2));
       setJsonError("");
     }
   }, [value, mode]);
 
   useEffect(() => {
-    if (schemaError) setMode("json");
-  }, [schemaError]);
+    if (tracks.length && !tracks.some((t) => t.track_id === poolTrackId)) {
+      setPoolTrackId(tracks[0].track_id);
+    }
+  }, [tracks, poolTrackId]);
 
-  const handleModeChange = (nextMode: "form" | "json") => {
+  useEffect(() => {
+    if (games.length && !games.some((g) => g.game_id === poolGameId)) {
+      setPoolGameId(games[0].game_id);
+    }
+  }, [games, poolGameId]);
+
+  const commit = (updater: (draft: ReturnType<typeof normalizeSpec>) => void) => {
+    const draft = normalizeSpec(value);
+    updater(draft);
+    onChange(draft);
+  };
+
+  const applyTemplateSpec = (nextSpec: any) => {
+    const cloned = clone(nextSpec);
+    onChange(cloned);
+    setJsonText(JSON.stringify(cloned, null, 2));
+    setJsonError("");
+    setSelectedGameIdx(0);
+    setSelectedStageIdx(0);
+  };
+
+  const handleModeSwitch = (nextMode: "guided" | "json") => {
     if (nextMode === "json") {
-      setJsonText(JSON.stringify(value ?? {}, null, 2));
+      setJsonText(JSON.stringify(spec, null, 2));
       setJsonError("");
       setMode("json");
       return;
@@ -763,42 +176,2133 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
       const parsed = JSON.parse(jsonText);
       setJsonError("");
       onChange(parsed);
-      setMode("form");
+      setMode("guided");
     } catch {
-      setJsonError("JSON 格式不正确，请修正后再切换到可视化表单。");
+      setJsonError("JSON 格式有误，请修正后再切换到可视化向导。");
     }
   };
 
+  // Helper: variables available in formula for a given game & optional component index
+  const numericFieldKeys = (game: any): { key: string; label: string }[] =>
+    (game?.input_fields || [])
+      .filter((f: any) => ["number", "integer", "boolean"].includes(f.field_type) && f.key)
+      .map((f: any) => ({ key: f.key, label: f.label || f.key }));
+
+  const componentVarsBefore = (game: any, beforeIdx?: number): { key: string; label: string }[] => {
+    const list: any[] = game?.scoring?.components || [];
+    const slice = beforeIdx === undefined ? list : list.slice(0, beforeIdx);
+    return slice
+      .filter((c) => c.key)
+      .map((c) => ({ key: c.key, label: c.label || c.key }));
+  };
+
+  // All tie_metric keys across games for leaderboard sort_keys dropdown
+  const allTieMetricOptions = Array.from(
+    new Set(
+      games.flatMap((g) => Object.keys(g?.scoring?.tie_metrics || {})),
+    ),
+  ).map((key) => ({
+    value: `tie_sum.${key}`,
+    label: `破平指标之和：${key} (tie_sum.${key})`,
+  }));
+
+  const sortFieldOptions = [
+    { value: "total_points", label: "总分 (total_points)" },
+    { value: "task_count", label: "完成课题曲数 (task_count)" },
+    { value: "last_achieved_at", label: "最后达成时间 (last_achieved_at)" },
+    ...allTieMetricOptions,
+  ];
+
+  const renderStepParticipation = () => (
+    <Card size="small" title="步骤 1：参赛方式与报名规则">
+      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        <Alert
+          type="info"
+          showIcon
+          message="这里决定选手以个人还是组队方式参加比赛，以及是否允许玩家直接在 QQ 群用 /tour join 自主报名。"
+        />
+        <Row gutter={[16, 16]}>
+          <Col xs={24} md={12}>
+            <FieldLabel
+              title="参赛模式"
+              tip="个人赛只计算个人成绩；团队赛要求选手组队；混合赛可同时开设个人榜和团队榜"
+            />
+            <Select
+              style={{ width: "100%" }}
+              value={spec.participation.mode}
+              onChange={(v) => commit((d) => { d.participation.mode = v; })}
+              options={PARTICIPATION_MODE_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: (
+                  <div>
+                    <Text strong>{opt.label}</Text>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        {opt.description}
+                      </Text>
+                    </div>
+                  </div>
+                ),
+              }))}
+            />
+          </Col>
+          <Col xs={12} md={6}>
+            <FieldLabel title="队伍最少人数" tip="团队赛/混合赛时每支队伍至少需要的成员数" />
+            <InputNumber
+              style={{ width: "100%" }}
+              min={1}
+              precision={0}
+              value={spec.participation.team_min_size}
+              onChange={(v) =>
+                commit((d) => {
+                  d.participation.team_min_size = Math.max(1, Number(v || 1));
+                })
+              }
+            />
+          </Col>
+          <Col xs={12} md={6}>
+            <FieldLabel title="队伍最多人数" tip="每支队伍允许加入的最大成员数" />
+            <InputNumber
+              style={{ width: "100%" }}
+              min={1}
+              precision={0}
+              value={spec.participation.team_max_size}
+              onChange={(v) =>
+                commit((d) => {
+                  d.participation.team_max_size = Math.max(
+                    d.participation.team_min_size,
+                    Number(v || 1),
+                  );
+                })
+              }
+            />
+          </Col>
+          <Col xs={24} sm={12}>
+            <Space>
+              <Switch
+                checked={Boolean(spec.participation.self_register)}
+                onChange={(checked) =>
+                  commit((d) => {
+                    d.participation.self_register = checked;
+                  })
+                }
+              />
+              <div>
+                <Text strong>允许选手自助报名</Text>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    开启后选手可在 QQ 使用 /tour join 报名；关闭则仅管理员手动录入
+                  </Text>
+                </div>
+              </div>
+            </Space>
+          </Col>
+          <Col xs={24} sm={12}>
+            <Space>
+              <Switch
+                checked={Boolean(spec.participation.self_team_manage)}
+                onChange={(checked) =>
+                  commit((d) => {
+                    d.participation.self_team_manage = checked;
+                  })
+                }
+              />
+              <div>
+                <Text strong>允许选手自助建队 / 加退队</Text>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    开启后选手可通过 /tour team 自行创建或加入队伍
+                  </Text>
+                </div>
+              </div>
+            </Space>
+          </Col>
+        </Row>
+      </Space>
+    </Card>
+  );
+
+  const renderStepGames = () => {
+    const updateActiveGame = (fn: (game: any) => void) => {
+      commit((d) => {
+        if (d.games[safeGameIdx]) fn(d.games[safeGameIdx]);
+      });
+    };
+
+    const addGame = (preset: "maimai" | "chunithm" | "generic") => {
+      commit((d) => {
+        const nextIdx = d.games.length + 1;
+        const g = makeGamePreset(preset, nextIdx);
+        const existing = new Set(d.games.map((x: any) => x.game_id));
+        let suffix = nextIdx;
+        while (existing.has(g.game_id)) {
+          suffix += 1;
+          g.game_id = `${preset === "generic" ? "g" : preset + "_"}${suffix}`;
+        }
+        d.games.push(g);
+        setSelectedGameIdx(d.games.length - 1);
+      });
+    };
+
+    const inputFields: any[] = activeGame?.input_fields || [];
+    const components: any[] = activeGame?.scoring?.components || [];
+    const totalVars = [...numericFieldKeys(activeGame), ...componentVarsBefore(activeGame)];
+    const tieEntries = Object.entries<string>(activeGame?.scoring?.tie_metrics || {});
+
+    return (
+      <Space direction="vertical" size={14} style={{ width: "100%" }}>
+        <Alert
+          type="info"
+          showIcon
+          message="配置顺序：① 定义录分时要填的「录入字段」（如难度、分数） → ② 配置如何把字段换算成「计分项」 → ③ 可选自定义「总分公式」与「破平指标」。下方已自动联动，无需手敲键名。"
+        />
+
+        <Card
+          size="small"
+          title={`游戏列表（共 ${games.length} 款）`}
+          extra={
+            <Space wrap>
+              <Dropdown
+                menu={{
+                  items: [
+                    { key: "maimai", label: "添加：舞萌 DX（达成率直算）", onClick: () => addGame("maimai") },
+                    { key: "chunithm", label: "添加：中二节奏（分数分段底分）", onClick: () => addGame("chunithm") },
+                    { key: "generic", label: "添加：通用音游（难度+分数双底分）", onClick: () => addGame("generic") },
+                  ],
+                }}
+              >
+                <Button type="primary" icon={<PlusOutlined />}>
+                  新增游戏
+                </Button>
+              </Dropdown>
+              {activeGame ? (
+                <Button
+                  icon={<CopyOutlined />}
+                  onClick={() =>
+                    commit((d) => {
+                      const copy = clone(d.games[safeGameIdx]);
+                      const used = new Set(d.games.map((x: any) => x.game_id));
+                      let n = d.games.length + 1;
+                      let id = `g${n}`;
+                      while (used.has(id)) {
+                        n += 1;
+                        id = `g${n}`;
+                      }
+                      copy.game_id = id;
+                      copy.name = `${copy.name} 副本`;
+                      d.games.push(copy);
+                      setSelectedGameIdx(d.games.length - 1);
+                    })
+                  }
+                >
+                  复制当前游戏
+                </Button>
+              ) : null}
+            </Space>
+          }
+        >
+          {!games.length ? (
+            <Empty description="暂无游戏，请点击右上角「新增游戏」" />
+          ) : (
+            <Space wrap>
+              {games.map((g, idx) => (
+                <Tag
+                  key={`${g.game_id}-${idx}`}
+                  color={idx === safeGameIdx ? "blue" : "default"}
+                  style={{ cursor: "pointer", padding: "4px 10px", fontSize: 13 }}
+                  closable={games.length > 1}
+                  onClick={() => setSelectedGameIdx(idx)}
+                  onClose={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    commit((d) => {
+                      d.games.splice(idx, 1);
+                    });
+                    setSelectedGameIdx(Math.max(0, idx - 1));
+                  }}
+                >
+                  {g.name || g.game_id} ({g.game_id})
+                </Tag>
+              ))}
+            </Space>
+          )}
+        </Card>
+
+        {activeGame ? (
+          <Card size="small" title={`正在编辑：${activeGame.name || activeGame.game_id}`}>
+            <Space direction="vertical" size={16} style={{ width: "100%" }}>
+              <Row gutter={[12, 12]}>
+                <Col xs={24} sm={6}>
+                  <FieldLabel title="游戏 ID（英文短码）" tip="用于关联曲库与拉分，例如 g1、maimai、chuni" />
+                  <Input
+                    value={activeGame.game_id}
+                    onChange={(e) => updateActiveGame((g) => { g.game_id = e.target.value; })}
+                  />
+                </Col>
+                <Col xs={24} sm={6}>
+                  <FieldLabel title="游戏显示名称" tip="展示在 QQ 指令、曲库和榜单上的中文名称" />
+                  <Input
+                    value={activeGame.name}
+                    onChange={(e) => updateActiveGame((g) => { g.name = e.target.value; })}
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="自动拉分游戏代号（选填）" tip="仅启用外置自动拉分时填写，如 maimai / chunithm" />
+                  <Input
+                    placeholder="留空表示手动录分"
+                    value={activeGame.provider_game_code || ""}
+                    onChange={(e) =>
+                      updateActiveGame((g) => {
+                        g.provider_game_code = e.target.value.trim() || null;
+                      })
+                    }
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="游戏权重" tip="仅在阶段聚合方式为「加权求和」时生效，默认 1.0" />
+                  <InputNumber
+                    style={{ width: "100%" }}
+                    min={0}
+                    step={0.1}
+                    value={activeGame.weight ?? 1}
+                    onChange={(v) => updateActiveGame((g) => { g.weight = Number(v ?? 1); })}
+                  />
+                </Col>
+              </Row>
+
+              <Divider orientation="left" style={{ margin: "4px 0" }}>
+                ① 录分输入字段（裁判或自动拉分提交哪些原始数据）
+              </Divider>
+
+              <Table<any>
+                size="small"
+                pagination={false}
+                scroll={{ x: "max-content" }}
+                rowKey={(_, i) => String(i)}
+                dataSource={inputFields}
+                columns={[
+                  {
+                    title: "字段键名 (英文字母开头)",
+                    width: 150,
+                    render: (_, f, idx) => (
+                      <Input
+                        size="small"
+                        value={f.key}
+                        placeholder="如 score"
+                        onChange={(e) =>
+                          updateActiveGame((g) => {
+                            g.input_fields[idx].key = e.target.value;
+                          })
+                        }
+                      />
+                    ),
+                  },
+                  {
+                    title: "中文显示名",
+                    width: 140,
+                    render: (_, f, idx) => (
+                      <Input
+                        size="small"
+                        value={f.label}
+                        placeholder="如 分数"
+                        onChange={(e) =>
+                          updateActiveGame((g) => {
+                            g.input_fields[idx].label = e.target.value;
+                          })
+                        }
+                      />
+                    ),
+                  },
+                  {
+                    title: "字段类型",
+                    width: 210,
+                    render: (_, f, idx) => (
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        value={f.field_type}
+                        onChange={(v) =>
+                          updateActiveGame((g) => {
+                            const item = g.input_fields[idx];
+                            item.field_type = v;
+                            if (v === "enum" && !item.options?.length) {
+                              item.options = ["1", "2", "3", "4"];
+                            }
+                            if (v !== "enum") item.options = null;
+                          })
+                        }
+                        options={FIELD_TYPE_OPTIONS}
+                      />
+                    ),
+                  },
+                  {
+                    title: "选项 / 取值范围",
+                    render: (_, f, idx) =>
+                      f.field_type === "enum" ? (
+                        <Input
+                          size="small"
+                          placeholder="逗号分隔，如 1, 2, 3, 4"
+                          value={(f.options || []).join(", ")}
+                          onChange={(e) =>
+                            updateActiveGame((g) => {
+                              g.input_fields[idx].options = e.target.value
+                                .split(/[,，]+/)
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                            })
+                          }
+                        />
+                      ) : f.field_type === "number" || f.field_type === "integer" ? (
+                        <Space size={4}>
+                          <InputNumber
+                            size="small"
+                            placeholder="最小"
+                            style={{ width: 90 }}
+                            value={f.min_value}
+                            onChange={(v) =>
+                              updateActiveGame((g) => {
+                                g.input_fields[idx].min_value = v ?? null;
+                              })
+                            }
+                          />
+                          <span>~</span>
+                          <InputNumber
+                            size="small"
+                            placeholder="最大"
+                            style={{ width: 95 }}
+                            value={f.max_value}
+                            onChange={(v) =>
+                              updateActiveGame((g) => {
+                                g.input_fields[idx].max_value = v ?? null;
+                              })
+                            }
+                          />
+                        </Space>
+                      ) : (
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          是 / 否
+                        </Text>
+                      ),
+                  },
+                  {
+                    title: "必填",
+                    width: 60,
+                    render: (_, f, idx) => (
+                      <Checkbox
+                        checked={f.required !== false}
+                        onChange={(e) =>
+                          updateActiveGame((g) => {
+                            g.input_fields[idx].required = e.target.checked;
+                          })
+                        }
+                      />
+                    ),
+                  },
+                  {
+                    title: "删",
+                    width: 50,
+                    render: (_, __, idx) => (
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        disabled={inputFields.length <= 1}
+                        onClick={() =>
+                          updateActiveGame((g) => {
+                            g.input_fields.splice(idx, 1);
+                          })
+                        }
+                      />
+                    ),
+                  },
+                ]}
+              />
+              <Button
+                type="dashed"
+                icon={<PlusOutlined />}
+                onClick={() =>
+                  updateActiveGame((g) => {
+                    g.input_fields.push({
+                      key: `field_${g.input_fields.length + 1}`,
+                      label: `字段 ${g.input_fields.length + 1}`,
+                      field_type: "number",
+                      required: true,
+                      options: null,
+                      min_value: 0,
+                      max_value: null,
+                    });
+                  })
+                }
+              >
+                添加录入字段
+              </Button>
+
+              <Divider orientation="left" style={{ margin: "4px 0" }}>
+                ② 计分项（把上面的录入字段换算成分数）
+              </Divider>
+
+              {components.map((comp, cIdx) => {
+                const srcField = inputFields.find((f) => f.key === comp.source_field);
+                const availVars = [
+                  ...numericFieldKeys(activeGame),
+                  ...componentVarsBefore(activeGame, cIdx),
+                ];
+                return (
+                  <Card
+                    key={cIdx}
+                    size="small"
+                    type="inner"
+                    title={`计分项 #${cIdx + 1}：${comp.label || comp.key || "未命名"}`}
+                    extra={
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        disabled={components.length <= 1}
+                        onClick={() =>
+                          updateActiveGame((g) => {
+                            g.scoring.components.splice(cIdx, 1);
+                          })
+                        }
+                      >
+                        删除
+                      </Button>
+                    }
+                  >
+                    <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                      <Row gutter={[12, 12]}>
+                        <Col xs={12} sm={6}>
+                          <FieldLabel title="计分项键名" tip="可供后续公式或总分公式引用，如 diff_pt、score_pt" />
+                          <Input
+                            value={comp.key}
+                            onChange={(e) =>
+                              updateActiveGame((g) => {
+                                g.scoring.components[cIdx].key = e.target.value;
+                              })
+                            }
+                          />
+                        </Col>
+                        <Col xs={12} sm={6}>
+                          <FieldLabel title="中文名称" tip="展示在成绩明细中的名称，如 难度底分" />
+                          <Input
+                            value={comp.label}
+                            onChange={(e) =>
+                              updateActiveGame((g) => {
+                                g.scoring.components[cIdx].label = e.target.value;
+                              })
+                            }
+                          />
+                        </Col>
+                        <Col xs={24} sm={6}>
+                          <FieldLabel title="换算方式" tip="决定如何从录入字段算出该项得分" />
+                          <Select
+                            style={{ width: "100%" }}
+                            value={comp.kind}
+                            onChange={(v) =>
+                              updateActiveGame((g) => {
+                                const c = g.scoring.components[cIdx];
+                                c.kind = v;
+                                if (v === "lookup") {
+                                  const f = g.input_fields.find(
+                                    (x: any) => x.field_type === "enum",
+                                  );
+                                  if (!c.source_field && f) c.source_field = f.key;
+                                  if (!c.mapping || !Object.keys(c.mapping).length) {
+                                    const opts = f?.options || ["1", "2", "3", "4"];
+                                    c.mapping = Object.fromEntries(
+                                      opts.map((o: string, i: number) => [o, i + 1]),
+                                    );
+                                  }
+                                } else if (v === "range_table") {
+                                  const f = g.input_fields.find((x: any) =>
+                                    ["number", "integer"].includes(x.field_type),
+                                  );
+                                  if (!c.source_field && f) c.source_field = f.key;
+                                  if (!c.rules?.length) c.rules = clone(MAIMAI_RANGE_RULES);
+                                } else if (v === "linear") {
+                                  const f = g.input_fields.find((x: any) =>
+                                    ["number", "integer"].includes(x.field_type),
+                                  );
+                                  if (!c.source_field && f) c.source_field = f.key;
+                                } else if (v === "formula") {
+                                  c.source_field = null;
+                                  if (!c.expression) c.expression = "score";
+                                }
+                              })
+                            }
+                            options={COMPONENT_KIND_OPTIONS}
+                          />
+                        </Col>
+                        {comp.kind !== "formula" ? (
+                          <Col xs={24} sm={6}>
+                            <FieldLabel
+                              title="来源录入字段"
+                              tip="直接选择步骤①已定义的录入字段，无需手动输入键名"
+                            />
+                            <Select
+                              style={{ width: "100%" }}
+                              placeholder="选择来源字段"
+                              value={comp.source_field || undefined}
+                              onChange={(v) =>
+                                updateActiveGame((g) => {
+                                  const c = g.scoring.components[cIdx];
+                                  c.source_field = v;
+                                  if (c.kind === "lookup") {
+                                    const matched = g.input_fields.find((x: any) => x.key === v);
+                                    if (matched?.options?.length && !Object.keys(c.mapping || {}).length) {
+                                      c.mapping = Object.fromEntries(
+                                        matched.options.map((o: string, i: number) => [o, i + 1]),
+                                      );
+                                    }
+                                  }
+                                })
+                              }
+                              options={inputFields.map((f) => ({
+                                value: f.key,
+                                label: `${f.label || f.key} (${f.key})`,
+                              }))}
+                            />
+                          </Col>
+                        ) : null}
+                      </Row>
+
+                      {comp.kind === "lookup" ? (
+                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                          <Space wrap>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              按枚举值查表给分：
+                            </Text>
+                            {srcField?.options?.length ? (
+                              <Button
+                                size="small"
+                                icon={<ThunderboltOutlined />}
+                                onClick={() =>
+                                  updateActiveGame((g) => {
+                                    const current = g.scoring.components[cIdx].mapping || {};
+                                    g.scoring.components[cIdx].mapping = Object.fromEntries(
+                                      srcField.options.map((o: string, i: number) => [
+                                        o,
+                                        current[o] ?? i + 1,
+                                      ]),
+                                    );
+                                  })
+                                }
+                              >
+                                同步「{srcField.label}」全部枚举选项
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="small"
+                              type="dashed"
+                              icon={<PlusOutlined />}
+                              onClick={() =>
+                                updateActiveGame((g) => {
+                                  const m = { ...(g.scoring.components[cIdx].mapping || {}) };
+                                  m[`opt_${Object.keys(m).length + 1}`] = 1;
+                                  g.scoring.components[cIdx].mapping = m;
+                                })
+                              }
+                            >
+                              添加选项分值
+                            </Button>
+                          </Space>
+                          <Row gutter={[8, 8]}>
+                            {Object.entries<number>(comp.mapping || {}).map(([k, v], mIdx) => (
+                              <Col xs={12} sm={8} md={6} key={mIdx}>
+                                <Space.Compact style={{ width: "100%" }}>
+                                  <Input
+                                    size="small"
+                                    style={{ width: "50%" }}
+                                    value={k}
+                                    placeholder="选项"
+                                    onChange={(e) =>
+                                      updateActiveGame((g) => {
+                                        const entries = Object.entries(
+                                          g.scoring.components[cIdx].mapping || {},
+                                        );
+                                        entries[mIdx] = [e.target.value, v];
+                                        g.scoring.components[cIdx].mapping = Object.fromEntries(
+                                          entries.filter(([ek]) => ek),
+                                        );
+                                      })
+                                    }
+                                  />
+                                  <InputNumber
+                                    size="small"
+                                    style={{ width: "50%" }}
+                                    value={v}
+                                    placeholder="得分"
+                                    onChange={(nv) =>
+                                      updateActiveGame((g) => {
+                                        g.scoring.components[cIdx].mapping = {
+                                          ...(g.scoring.components[cIdx].mapping || {}),
+                                          [k]: Number(nv ?? 0),
+                                        };
+                                      })
+                                    }
+                                  />
+                                  <Button
+                                    size="small"
+                                    danger
+                                    icon={<DeleteOutlined />}
+                                    onClick={() =>
+                                      updateActiveGame((g) => {
+                                        const copy = { ...(g.scoring.components[cIdx].mapping || {}) };
+                                        delete copy[k];
+                                        g.scoring.components[cIdx].mapping = copy;
+                                      })
+                                    }
+                                  />
+                                </Space.Compact>
+                              </Col>
+                            ))}
+                          </Row>
+                        </Space>
+                      ) : null}
+
+                      {comp.kind === "range_table" ? (
+                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                          <Space wrap>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              按从上到下顺序命中首个满足条件的档位：
+                            </Text>
+                            <Button
+                              size="small"
+                              icon={<ThunderboltOutlined />}
+                              onClick={() =>
+                                updateActiveGame((g) => {
+                                  g.scoring.components[cIdx].rules = clone(MAIMAI_RANGE_RULES);
+                                })
+                              }
+                            >
+                              填入舞萌达成率档
+                            </Button>
+                            <Button
+                              size="small"
+                              icon={<ThunderboltOutlined />}
+                              onClick={() =>
+                                updateActiveGame((g) => {
+                                  g.scoring.components[cIdx].rules = clone(CHUNITHM_RANGE_RULES);
+                                })
+                              }
+                            >
+                              填入中二分数档
+                            </Button>
+                            <Button
+                              size="small"
+                              type="dashed"
+                              icon={<PlusOutlined />}
+                              onClick={() =>
+                                updateActiveGame((g) => {
+                                  const rules = g.scoring.components[cIdx].rules || [];
+                                  rules.push({
+                                    min: 0,
+                                    min_inclusive: true,
+                                    max: null,
+                                    max_inclusive: true,
+                                    value: 1,
+                                  });
+                                  g.scoring.components[cIdx].rules = rules;
+                                })
+                              }
+                            >
+                              添加档位
+                            </Button>
+                          </Space>
+                          <Table<any>
+                            size="small"
+                            pagination={false}
+                            rowKey={(_, i) => String(i)}
+                            dataSource={comp.rules || []}
+                            columns={[
+                              {
+                                title: "下界 (min)",
+                                render: (_, r, rIdx) => (
+                                  <Space size={4}>
+                                    <Select
+                                      size="small"
+                                      style={{ width: 64 }}
+                                      value={r.min_inclusive !== false}
+                                      onChange={(val) =>
+                                        updateActiveGame((g) => {
+                                          g.scoring.components[cIdx].rules[rIdx].min_inclusive = val;
+                                        })
+                                      }
+                                      options={[
+                                        { value: true, label: "≥" },
+                                        { value: false, label: ">" },
+                                      ]}
+                                    />
+                                    <InputNumber
+                                      size="small"
+                                      placeholder="不限"
+                                      style={{ width: 110 }}
+                                      value={r.min}
+                                      onChange={(val) =>
+                                        updateActiveGame((g) => {
+                                          g.scoring.components[cIdx].rules[rIdx].min = val ?? null;
+                                        })
+                                      }
+                                    />
+                                  </Space>
+                                ),
+                              },
+                              {
+                                title: "上界 (max，可选)",
+                                render: (_, r, rIdx) => (
+                                  <Space size={4}>
+                                    <Select
+                                      size="small"
+                                      style={{ width: 64 }}
+                                      value={r.max_inclusive !== false}
+                                      onChange={(val) =>
+                                        updateActiveGame((g) => {
+                                          g.scoring.components[cIdx].rules[rIdx].max_inclusive = val;
+                                        })
+                                      }
+                                      options={[
+                                        { value: true, label: "≤" },
+                                        { value: false, label: "<" },
+                                      ]}
+                                    />
+                                    <InputNumber
+                                      size="small"
+                                      placeholder="不限"
+                                      style={{ width: 110 }}
+                                      value={r.max}
+                                      onChange={(val) =>
+                                        updateActiveGame((g) => {
+                                          g.scoring.components[cIdx].rules[rIdx].max = val ?? null;
+                                        })
+                                      }
+                                    />
+                                  </Space>
+                                ),
+                              },
+                              {
+                                title: "对应得分",
+                                render: (_, r, rIdx) => (
+                                  <InputNumber
+                                    size="small"
+                                    style={{ width: 100 }}
+                                    value={r.value}
+                                    onChange={(val) =>
+                                      updateActiveGame((g) => {
+                                        g.scoring.components[cIdx].rules[rIdx].value = Number(
+                                          val ?? 0,
+                                        );
+                                      })
+                                    }
+                                  />
+                                ),
+                              },
+                              {
+                                title: "删",
+                                width: 50,
+                                render: (_, __, rIdx) => (
+                                  <Button
+                                    size="small"
+                                    type="text"
+                                    danger
+                                    icon={<DeleteOutlined />}
+                                    onClick={() =>
+                                      updateActiveGame((g) => {
+                                        g.scoring.components[cIdx].rules.splice(rIdx, 1);
+                                      })
+                                    }
+                                  />
+                                ),
+                              },
+                            ]}
+                          />
+                        </Space>
+                      ) : null}
+
+                      {comp.kind === "linear" ? (
+                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                          <Alert
+                            type="info"
+                            message={`当前换算算式：得分 = (${comp.source_field || "来源字段"} + ${comp.offset ?? 0}) × ${comp.factor ?? 1}`}
+                          />
+                          <Row gutter={[12, 12]}>
+                            <Col xs={12} sm={6}>
+                              <FieldLabel title="偏移量 (offset)" />
+                              <InputNumber
+                                style={{ width: "100%" }}
+                                value={comp.offset ?? 0}
+                                onChange={(v) =>
+                                  updateActiveGame((g) => {
+                                    g.scoring.components[cIdx].offset = Number(v ?? 0);
+                                  })
+                                }
+                              />
+                            </Col>
+                            <Col xs={12} sm={6}>
+                              <FieldLabel title="乘数系数 (factor)" />
+                              <InputNumber
+                                style={{ width: "100%" }}
+                                step={0.1}
+                                value={comp.factor ?? 1}
+                                onChange={(v) =>
+                                  updateActiveGame((g) => {
+                                    g.scoring.components[cIdx].factor = Number(v ?? 1);
+                                  })
+                                }
+                              />
+                            </Col>
+                            <Col xs={8} sm={4}>
+                              <FieldLabel title="下限截断" />
+                              <InputNumber
+                                style={{ width: "100%" }}
+                                placeholder="不限"
+                                value={comp.clamp_min}
+                                onChange={(v) =>
+                                  updateActiveGame((g) => {
+                                    g.scoring.components[cIdx].clamp_min = v ?? null;
+                                  })
+                                }
+                              />
+                            </Col>
+                            <Col xs={8} sm={4}>
+                              <FieldLabel title="上限截断" />
+                              <InputNumber
+                                style={{ width: "100%" }}
+                                placeholder="不限"
+                                value={comp.clamp_max}
+                                onChange={(v) =>
+                                  updateActiveGame((g) => {
+                                    g.scoring.components[cIdx].clamp_max = v ?? null;
+                                  })
+                                }
+                              />
+                            </Col>
+                            <Col xs={8} sm={4}>
+                              <FieldLabel title="保留小数位" />
+                              <InputNumber
+                                style={{ width: "100%" }}
+                                min={0}
+                                precision={0}
+                                placeholder="不限"
+                                value={comp.precision}
+                                onChange={(v) =>
+                                  updateActiveGame((g) => {
+                                    g.scoring.components[cIdx].precision = v ?? null;
+                                  })
+                                }
+                              />
+                            </Col>
+                          </Row>
+                        </Space>
+                      ) : null}
+
+                      {comp.kind === "formula" ? (
+                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                          <FieldLabel
+                            title="数学公式表达式"
+                            tip="支持 + - * / // % **、比较/三元表达式、min/max/abs/round/floor/ceil"
+                          />
+                          <Input
+                            className="dr-mono"
+                            placeholder="例如 round(score * 0.1, 2)"
+                            value={comp.expression || ""}
+                            onChange={(e) =>
+                              updateActiveGame((g) => {
+                                g.scoring.components[cIdx].expression = e.target.value;
+                              })
+                            }
+                          />
+                          <Space wrap size={[6, 6]}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              可用变量（点击插入）：
+                            </Text>
+                            {availVars.map((v) => (
+                              <Tag
+                                key={v.key}
+                                color="blue"
+                                style={{ cursor: "pointer" }}
+                                onClick={() =>
+                                  updateActiveGame((g) => {
+                                    const prev = g.scoring.components[cIdx].expression || "";
+                                    g.scoring.components[cIdx].expression = prev
+                                      ? `${prev} + ${v.key}`
+                                      : v.key;
+                                  })
+                                }
+                              >
+                                {v.key}（{v.label}）
+                              </Tag>
+                            ))}
+                          </Space>
+                        </Space>
+                      ) : null}
+                    </Space>
+                  </Card>
+                );
+              })}
+
+              <Button
+                type="dashed"
+                icon={<PlusOutlined />}
+                onClick={() =>
+                  updateActiveGame((g) => {
+                    const firstNum = g.input_fields.find((x: any) =>
+                      ["number", "integer"].includes(x.field_type),
+                    );
+                    g.scoring.components.push({
+                      key: `pt_${g.scoring.components.length + 1}`,
+                      label: `计分项 ${g.scoring.components.length + 1}`,
+                      kind: "linear",
+                      source_field: firstNum?.key || g.input_fields[0]?.key || null,
+                      mapping: null,
+                      rules: null,
+                      default: null,
+                      offset: 0,
+                      factor: 1,
+                      clamp_min: null,
+                      clamp_max: null,
+                      precision: null,
+                      expression: null,
+                    });
+                  })
+                }
+              >
+                添加计分项
+              </Button>
+
+              <Divider orientation="left" style={{ margin: "4px 0" }}>
+                ③ 单曲总分公式 & 破平指标
+              </Divider>
+
+              <Row gutter={[16, 16]}>
+                <Col xs={24} lg={14}>
+                  <FieldLabel
+                    title="单曲总分公式（留空 = 自动把上方所有计分项直接相加）"
+                    tip="需要加权、封顶或条件加分时再填写；支持 + - * /、三元条件及 min/max/abs/round/floor/ceil"
+                  />
+                  <Input
+                    className="dr-mono"
+                    placeholder="留空默认全部计分项求和，例如 diff_pt + score_pt"
+                    value={activeGame.scoring?.total_formula || ""}
+                    onChange={(e) =>
+                      updateActiveGame((g) => {
+                        g.scoring.total_formula = e.target.value.trim() || null;
+                      })
+                    }
+                  />
+                  <Space wrap size={[6, 6]} style={{ marginTop: 8 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      <CalculatorOutlined /> 可用变量：
+                    </Text>
+                    {totalVars.map((v) => (
+                      <Tag
+                        key={v.key}
+                        color="geekblue"
+                        style={{ cursor: "pointer" }}
+                        onClick={() =>
+                          updateActiveGame((g) => {
+                            const prev = g.scoring.total_formula || "";
+                            g.scoring.total_formula = prev ? `${prev} + ${v.key}` : v.key;
+                          })
+                        }
+                      >
+                        {v.key}（{v.label}）
+                      </Tag>
+                    ))}
+                  </Space>
+                  <Space wrap size={[6, 6]} style={{ marginTop: 6 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      常用公式示例（点击填入）：
+                    </Text>
+                    {FORMULA_EXAMPLES.map((ex) => (
+                      <Tooltip key={ex.expr} title={`${ex.desc}：${ex.expr}`}>
+                        <Tag
+                          style={{ cursor: "pointer" }}
+                          onClick={() =>
+                            updateActiveGame((g) => {
+                              g.scoring.total_formula = ex.expr;
+                            })
+                          }
+                        >
+                          {ex.label}: <code>{ex.expr}</code>
+                        </Tag>
+                      </Tooltip>
+                    ))}
+                  </Space>
+                </Col>
+
+                <Col xs={24} lg={10}>
+                  <FieldLabel
+                    title="破平指标（总分相同时用来比大小的指标）"
+                    tip="例如总底分都是 18 分时，再比较原始达成率总和（键名填 score，表达式填 score）"
+                  />
+                  <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                    {tieEntries.map(([k, expr], tIdx) => (
+                      <Space.Compact key={tIdx} style={{ width: "100%" }}>
+                        <Input
+                          size="small"
+                          style={{ width: "40%" }}
+                          value={k}
+                          placeholder="指标名如 score"
+                          onChange={(e) =>
+                            updateActiveGame((g) => {
+                              const entries = Object.entries(g.scoring.tie_metrics || {});
+                              entries[tIdx] = [e.target.value, expr];
+                              g.scoring.tie_metrics = Object.fromEntries(
+                                entries.filter(([ek]) => ek),
+                              );
+                            })
+                          }
+                        />
+                        <Input
+                          size="small"
+                          style={{ width: "60%" }}
+                          className="dr-mono"
+                          value={expr}
+                          placeholder="公式如 score"
+                          onChange={(e) =>
+                            updateActiveGame((g) => {
+                              g.scoring.tie_metrics = {
+                                ...(g.scoring.tie_metrics || {}),
+                                [k]: e.target.value,
+                              };
+                            })
+                          }
+                        />
+                        <Button
+                          size="small"
+                          danger
+                          icon={<DeleteOutlined />}
+                          onClick={() =>
+                            updateActiveGame((g) => {
+                              const next = { ...(g.scoring.tie_metrics || {}) };
+                              delete next[k];
+                              g.scoring.tie_metrics = next;
+                            })
+                          }
+                        />
+                      </Space.Compact>
+                    ))}
+                    <Button
+                      size="small"
+                      type="dashed"
+                      icon={<PlusOutlined />}
+                      onClick={() =>
+                        updateActiveGame((g) => {
+                          const defaultKey = numericFieldKeys(g)[0]?.key || "score";
+                          g.scoring.tie_metrics = {
+                            ...(g.scoring.tie_metrics || {}),
+                            [defaultKey]: defaultKey,
+                          };
+                        })
+                      }
+                    >
+                      添加破平指标
+                    </Button>
+                  </Space>
+                </Col>
+              </Row>
+            </Space>
+          </Card>
+        ) : null}
+      </Space>
+    );
+  };
+
+  const renderStepStages = () => {
+    const updateActiveStage = (fn: (stage: any) => void) => {
+      commit((d) => {
+        if (d.stages[safeStageIdx]) fn(d.stages[safeStageIdx]);
+      });
+    };
+
+    const activeTasks: any[] =
+      activeStage?.track_pools?.[poolTrackId]?.[poolGameId] || [];
+
+    const setPoolTasks = (nextTasks: any[]) => {
+      updateActiveStage((s) => {
+        if (!s.track_pools) s.track_pools = {};
+        if (!s.track_pools[poolTrackId]) s.track_pools[poolTrackId] = {};
+        s.track_pools[poolTrackId][poolGameId] = nextTasks;
+      });
+    };
+
+    return (
+      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        <Card
+          size="small"
+          title="赛道分组（例如 公开组 / 女子组 / 默认赛道）"
+          extra={
+            <Button
+              size="small"
+              type="dashed"
+              icon={<PlusOutlined />}
+              onClick={() =>
+                commit((d) => {
+                  d.tracks.push({
+                    track_id: `track_${d.tracks.length + 1}`,
+                    name: `赛道 ${d.tracks.length + 1}`,
+                    allowed_game_ids: null,
+                  });
+                })
+              }
+            >
+              新增赛道
+            </Button>
+          }
+        >
+          <Table<any>
+            size="small"
+            pagination={false}
+            rowKey={(_, i) => String(i)}
+            dataSource={tracks}
+            columns={[
+              {
+                title: "赛道 ID",
+                width: 150,
+                render: (_, t, idx) => (
+                  <Input
+                    size="small"
+                    value={t.track_id}
+                    onChange={(e) =>
+                      commit((d) => {
+                        d.tracks[idx].track_id = e.target.value;
+                      })
+                    }
+                  />
+                ),
+              },
+              {
+                title: "赛道名称",
+                width: 180,
+                render: (_, t, idx) => (
+                  <Input
+                    size="small"
+                    value={t.name}
+                    onChange={(e) =>
+                      commit((d) => {
+                        d.tracks[idx].name = e.target.value;
+                      })
+                    }
+                  />
+                ),
+              },
+              {
+                title: "限定游戏（留空表示全部游戏可用）",
+                render: (_, t, idx) => (
+                  <Select
+                    size="small"
+                    mode="multiple"
+                    allowClear
+                    style={{ width: "100%" }}
+                    placeholder="留空 = 全部游戏可用"
+                    value={t.allowed_game_ids || []}
+                    onChange={(vals: string[]) =>
+                      commit((d) => {
+                        d.tracks[idx].allowed_game_ids = vals.length ? vals : null;
+                      })
+                    }
+                    options={games.map((g) => ({
+                      value: g.game_id,
+                      label: `${g.name || g.game_id} (${g.game_id})`,
+                    }))}
+                  />
+                ),
+              },
+              {
+                title: "删",
+                width: 50,
+                render: (_, __, idx) => (
+                  <Button
+                    size="small"
+                    type="text"
+                    danger
+                    icon={<DeleteOutlined />}
+                    disabled={tracks.length <= 1}
+                    onClick={() =>
+                      commit((d) => {
+                        d.tracks.splice(idx, 1);
+                      })
+                    }
+                  />
+                ),
+              },
+            ]}
+          />
+        </Card>
+
+        <Card
+          size="small"
+          title={`赛程阶段（共 ${stages.length} 个）`}
+          extra={
+            <Button
+              type="primary"
+              size="small"
+              icon={<PlusOutlined />}
+              onClick={() =>
+                commit((d) => {
+                  const n = d.stages.length + 1;
+                  const defaultTrack = d.tracks[0]?.track_id || "default";
+                  const defaultGame = d.games[0]?.game_id;
+                  d.stages.push({
+                    stage_id: `stage_${n}`,
+                    name: `阶段 ${n}`,
+                    order: n,
+                    status: "pending",
+                    start_time: null,
+                    end_time: null,
+                    game_selection: {
+                      min_games: 1,
+                      max_games: Math.max(1, d.games.length),
+                      allow_change_after_submit: false,
+                      duplicate_games_allowed: false,
+                    },
+                    submission_policy: {
+                      quota_mode: "unlimited",
+                      quota_scope: "participant_total",
+                      max_count: null,
+                      require_higher_score: false,
+                    },
+                    track_pools: defaultGame
+                      ? {
+                          [defaultTrack]: {
+                            [defaultGame]: [
+                              { task_id: "t1", title: "课题曲 1", subtitle: null, jacket_url: null },
+                            ],
+                          },
+                        }
+                      : { [defaultTrack]: {} },
+                    task_aggregation: { mode: "sum", top_n: null },
+                    game_aggregation: { mode: "sum", top_n: null },
+                    sync_policies: {},
+                  });
+                  setSelectedStageIdx(d.stages.length - 1);
+                })
+              }
+            >
+              新增阶段
+            </Button>
+          }
+        >
+          <Space wrap>
+            {stages.map((s, idx) => (
+              <Tag
+                key={`${s.stage_id}-${idx}`}
+                color={idx === safeStageIdx ? "blue" : "default"}
+                style={{ cursor: "pointer", padding: "4px 10px", fontSize: 13 }}
+                closable={stages.length > 1}
+                onClick={() => setSelectedStageIdx(idx)}
+                onClose={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  commit((d) => {
+                    d.stages.splice(idx, 1);
+                  });
+                  setSelectedStageIdx(Math.max(0, idx - 1));
+                }}
+              >
+                {s.name || s.stage_id} ({s.stage_id})
+              </Tag>
+            ))}
+          </Space>
+        </Card>
+
+        {activeStage ? (
+          <Card size="small" title={`正在编辑阶段：${activeStage.name || activeStage.stage_id}`}>
+            <Space direction="vertical" size={16} style={{ width: "100%" }}>
+              <Row gutter={[12, 12]}>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="阶段 ID" />
+                  <Input
+                    value={activeStage.stage_id}
+                    onChange={(e) => updateActiveStage((s) => { s.stage_id = e.target.value; })}
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="阶段名称" />
+                  <Input
+                    value={activeStage.name}
+                    onChange={(e) => updateActiveStage((s) => { s.name = e.target.value; })}
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="阶段状态" />
+                  <Select
+                    style={{ width: "100%" }}
+                    value={activeStage.status}
+                    onChange={(v) => updateActiveStage((s) => { s.status = v; })}
+                    options={STAGE_STATUS_OPTIONS}
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="阶段排序序号" />
+                  <InputNumber
+                    style={{ width: "100%" }}
+                    min={1}
+                    precision={0}
+                    value={activeStage.order ?? 1}
+                    onChange={(v) => updateActiveStage((s) => { s.order = Number(v || 1); })}
+                  />
+                </Col>
+              </Row>
+
+              <Row gutter={[16, 16]}>
+                <Col xs={24} lg={12}>
+                  <Card size="small" type="inner" title="选游规则（例如 8 选 3）">
+                    <Row gutter={[12, 12]}>
+                      <Col span={12}>
+                        <FieldLabel title="最少选游数" tip="选手在本阶段至少要选择几款游戏" />
+                        <InputNumber
+                          style={{ width: "100%" }}
+                          min={1}
+                          precision={0}
+                          value={activeStage.game_selection?.min_games ?? 1}
+                          onChange={(v) =>
+                            updateActiveStage((s) => {
+                              s.game_selection.min_games = Math.max(1, Number(v || 1));
+                            })
+                          }
+                        />
+                      </Col>
+                      <Col span={12}>
+                        <FieldLabel title="最多选游数" tip="选手在本阶段最多可选几款游戏" />
+                        <InputNumber
+                          style={{ width: "100%" }}
+                          min={1}
+                          precision={0}
+                          value={activeStage.game_selection?.max_games ?? 1}
+                          onChange={(v) =>
+                            updateActiveStage((s) => {
+                              s.game_selection.max_games = Math.max(
+                                s.game_selection.min_games || 1,
+                                Number(v || 1),
+                              );
+                            })
+                          }
+                        />
+                      </Col>
+                      <Col span={24}>
+                        <Checkbox
+                          checked={Boolean(activeStage.game_selection?.allow_change_after_submit)}
+                          onChange={(e) =>
+                            updateActiveStage((s) => {
+                              s.game_selection.allow_change_after_submit = e.target.checked;
+                            })
+                          }
+                        >
+                          允许在首次录分后更换所选游戏（默认关闭，防刷榜）
+                        </Checkbox>
+                      </Col>
+                    </Row>
+                  </Card>
+                </Col>
+
+                <Col xs={24} lg={12}>
+                  <Card size="small" type="inner" title="提交与改分配额策略">
+                    <Row gutter={[12, 12]}>
+                      <Col span={12}>
+                        <FieldLabel title="配额模式" tip="决定是否限制选手重复刷分更新次数" />
+                        <Select
+                          style={{ width: "100%" }}
+                          value={activeStage.submission_policy?.quota_mode || "unlimited"}
+                          onChange={(v) =>
+                            updateActiveStage((s) => {
+                              s.submission_policy.quota_mode = v;
+                              if (v !== "unlimited" && s.submission_policy.max_count == null) {
+                                s.submission_policy.max_count = 3;
+                              }
+                            })
+                          }
+                          options={QUOTA_MODE_OPTIONS}
+                        />
+                      </Col>
+                      <Col span={12}>
+                        <FieldLabel title="计数范围" tip="次数是全阶段共享，还是按每个游戏/每首曲单独算" />
+                        <Select
+                          style={{ width: "100%" }}
+                          disabled={activeStage.submission_policy?.quota_mode === "unlimited"}
+                          value={activeStage.submission_policy?.quota_scope || "participant_total"}
+                          onChange={(v) =>
+                            updateActiveStage((s) => {
+                              s.submission_policy.quota_scope = v;
+                            })
+                          }
+                          options={QUOTA_SCOPE_OPTIONS}
+                        />
+                      </Col>
+                      {activeStage.submission_policy?.quota_mode !== "unlimited" ? (
+                        <Col span={12}>
+                          <FieldLabel title="最大允许次数" />
+                          <InputNumber
+                            style={{ width: "100%" }}
+                            min={0}
+                            precision={0}
+                            value={activeStage.submission_policy?.max_count ?? 3}
+                            onChange={(v) =>
+                              updateActiveStage((s) => {
+                                s.submission_policy.max_count = Number(v ?? 0);
+                              })
+                            }
+                          />
+                        </Col>
+                      ) : null}
+                      <Col span={24}>
+                        <Checkbox
+                          checked={Boolean(activeStage.submission_policy?.require_higher_score)}
+                          onChange={(e) =>
+                            updateActiveStage((s) => {
+                              s.submission_policy.require_higher_score = e.target.checked;
+                            })
+                          }
+                        >
+                          仅允许提交高于历史最高分的成绩（防止误录低分覆盖）
+                        </Checkbox>
+                      </Col>
+                    </Row>
+                  </Card>
+                </Col>
+              </Row>
+
+              <Row gutter={[12, 12]}>
+                <Col xs={24} sm={12}>
+                  <FieldLabel title="单游戏内课题曲汇总方式" tip="把同一游戏下多首课题曲的得分合成为该游戏总分" />
+                  <Space.Compact style={{ width: "100%" }}>
+                    <Select
+                      style={{ flex: 1 }}
+                      value={activeStage.task_aggregation?.mode || "sum"}
+                      onChange={(v) =>
+                        updateActiveStage((s) => {
+                          s.task_aggregation = {
+                            mode: v,
+                            top_n: v === "top_n" ? s.task_aggregation?.top_n || 3 : null,
+                          };
+                        })
+                      }
+                      options={AGGREGATION_MODE_OPTIONS}
+                    />
+                    {activeStage.task_aggregation?.mode === "top_n" ? (
+                      <InputNumber
+                        min={1}
+                        precision={0}
+                        placeholder="N"
+                        value={activeStage.task_aggregation?.top_n ?? 3}
+                        onChange={(v) =>
+                          updateActiveStage((s) => {
+                            s.task_aggregation.top_n = Number(v || 1);
+                          })
+                        }
+                      />
+                    ) : null}
+                  </Space.Compact>
+                </Col>
+                <Col xs={24} sm={12}>
+                  <FieldLabel title="跨游戏阶段总分汇总方式" tip="把所选多款游戏的得分合成为本阶段总分" />
+                  <Space.Compact style={{ width: "100%" }}>
+                    <Select
+                      style={{ flex: 1 }}
+                      value={activeStage.game_aggregation?.mode || "sum"}
+                      onChange={(v) =>
+                        updateActiveStage((s) => {
+                          s.game_aggregation = {
+                            mode: v,
+                            top_n: v === "top_n" ? s.game_aggregation?.top_n || 3 : null,
+                          };
+                        })
+                      }
+                      options={AGGREGATION_MODE_OPTIONS}
+                    />
+                    {activeStage.game_aggregation?.mode === "top_n" ? (
+                      <InputNumber
+                        min={1}
+                        precision={0}
+                        placeholder="N"
+                        value={activeStage.game_aggregation?.top_n ?? 3}
+                        onChange={(v) =>
+                          updateActiveStage((s) => {
+                            s.game_aggregation.top_n = Number(v || 1);
+                          })
+                        }
+                      />
+                    ) : null}
+                  </Space.Compact>
+                </Col>
+              </Row>
+
+              <Divider orientation="left" style={{ margin: "4px 0" }}>
+                课题曲库（直接选择「赛道 × 游戏」管理课题曲，无需手敲键名）
+              </Divider>
+
+              <Space wrap>
+                <Text strong>赛道：</Text>
+                <Select
+                  style={{ width: 180 }}
+                  value={poolTrackId || undefined}
+                  onChange={setPoolTrackId}
+                  options={tracks.map((t) => ({
+                    value: t.track_id,
+                    label: `${t.name || t.track_id} (${t.track_id})`,
+                  }))}
+                />
+                <Text strong>游戏：</Text>
+                <Select
+                  style={{ width: 200 }}
+                  value={poolGameId || undefined}
+                  onChange={setPoolGameId}
+                  options={games.map((g) => ({
+                    value: g.game_id,
+                    label: `${g.name || g.game_id} (${g.game_id})`,
+                  }))}
+                />
+                <Button
+                  type="dashed"
+                  icon={<PlusOutlined />}
+                  disabled={!poolTrackId || !poolGameId}
+                  onClick={() =>
+                    setPoolTasks([
+                      ...activeTasks,
+                      {
+                        task_id: `t${activeTasks.length + 1}`,
+                        title: `课题曲 ${activeTasks.length + 1}`,
+                        subtitle: null,
+                        jacket_url: null,
+                      },
+                    ])
+                  }
+                >
+                  添加课题曲
+                </Button>
+              </Space>
+
+              <Table<any>
+                size="small"
+                pagination={false}
+                scroll={{ x: "max-content" }}
+                rowKey={(_, i) => String(i)}
+                dataSource={activeTasks}
+                locale={{ emptyText: "当前赛道/游戏暂无课题曲，点击上方「添加课题曲」" }}
+                columns={[
+                  {
+                    title: "曲绘",
+                    width: 60,
+                    render: (_, t) => {
+                      const img = safeImageUrl(t.jacket_url);
+                      return img ? (
+                        <Image
+                          width={38}
+                          height={38}
+                          src={img}
+                          style={{ borderRadius: 6, objectFit: "cover" }}
+                        />
+                      ) : (
+                        <Text type="secondary">—</Text>
+                      );
+                    },
+                  },
+                  {
+                    title: "课题 ID",
+                    width: 110,
+                    render: (_, t, idx) => (
+                      <Input
+                        size="small"
+                        value={t.task_id}
+                        onChange={(e) => {
+                          const copy = clone(activeTasks);
+                          copy[idx].task_id = e.target.value;
+                          setPoolTasks(copy);
+                        }}
+                      />
+                    ),
+                  },
+                  {
+                    title: "课题曲名称",
+                    render: (_, t, idx) => (
+                      <Input
+                        size="small"
+                        value={t.title || ""}
+                        placeholder="曲名"
+                        onChange={(e) => {
+                          const copy = clone(activeTasks);
+                          copy[idx].title = e.target.value || null;
+                          setPoolTasks(copy);
+                        }}
+                      />
+                    ),
+                  },
+                  {
+                    title: "副标题 / 难度说明（可选）",
+                    width: 170,
+                    render: (_, t, idx) => (
+                      <Input
+                        size="small"
+                        value={t.subtitle || ""}
+                        placeholder="如 MASTER 14+"
+                        onChange={(e) => {
+                          const copy = clone(activeTasks);
+                          copy[idx].subtitle = e.target.value || null;
+                          setPoolTasks(copy);
+                        }}
+                      />
+                    ),
+                  },
+                  {
+                    title: "曲绘 URL（可选）",
+                    render: (_, t, idx) => (
+                      <Input
+                        size="small"
+                        value={t.jacket_url || ""}
+                        placeholder="https://..."
+                        onChange={(e) => {
+                          const copy = clone(activeTasks);
+                          copy[idx].jacket_url = e.target.value.trim() || null;
+                          setPoolTasks(copy);
+                        }}
+                      />
+                    ),
+                  },
+                  {
+                    title: "删",
+                    width: 50,
+                    render: (_, __, idx) => (
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        onClick={() => setPoolTasks(activeTasks.filter((_, i) => i !== idx))}
+                      />
+                    ),
+                  },
+                ]}
+              />
+
+              {providers.length > 0 ? (
+                <>
+                  <Divider orientation="left" style={{ margin: "4px 0" }}>
+                    外置自动拉分策略（可选）
+                  </Divider>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    当前已注册拉分源：{providers.map((p) => p.display_name || p.provider_id).join("、")}（如需配置定时拉分，可在 JSON 源码中的 sync_policies 字段微调）。
+                  </Text>
+                </>
+              ) : null}
+            </Space>
+          </Card>
+        ) : null}
+      </Space>
+    );
+  };
+
+  const renderStepLeaderboards = () => (
+    <Space direction="vertical" size={14} style={{ width: "100%" }}>
+      <Alert
+        type="info"
+        showIcon
+        message="榜单决定向选手展示哪些排名（可同时建个人榜与团队榜），统计阶段、限定赛道和破平排序键均自动联动前面步骤的配置。"
+      />
+
+      <Button
+        type="primary"
+        icon={<PlusOutlined />}
+        onClick={() =>
+          commit((d) => {
+            const n = d.leaderboards.length + 1;
+            d.leaderboards.push({
+              leaderboard_id: `board_${n}`,
+              title: `榜单 ${n}`,
+              subject: "participant",
+              stage_ids: d.stages.length ? [d.stages[0].stage_id] : [],
+              track_id: null,
+              team_aggregation: null,
+              sort_keys: [{ field: "total_points", order: "desc" }],
+              cutoff: null,
+            });
+          })
+        }
+      >
+        新增榜单
+      </Button>
+
+      {!leaderboards.length ? (
+        <Empty description="暂无榜单配置" />
+      ) : (
+        leaderboards.map((board, bIdx) => (
+          <Card
+            key={bIdx}
+            size="small"
+            title={`榜单 #${bIdx + 1}：${board.title || board.leaderboard_id}`}
+            extra={
+              <Button
+                size="small"
+                type="text"
+                danger
+                icon={<DeleteOutlined />}
+                onClick={() =>
+                  commit((d) => {
+                    d.leaderboards.splice(bIdx, 1);
+                  })
+                }
+              >
+                删除榜单
+              </Button>
+            }
+          >
+            <Space direction="vertical" size={12} style={{ width: "100%" }}>
+              <Row gutter={[12, 12]}>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="榜单 ID" />
+                  <Input
+                    value={board.leaderboard_id}
+                    onChange={(e) =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].leaderboard_id = e.target.value;
+                      })
+                    }
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="榜单标题" />
+                  <Input
+                    value={board.title}
+                    onChange={(e) =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].title = e.target.value;
+                      })
+                    }
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="榜单对象" />
+                  <Select
+                    style={{ width: "100%" }}
+                    value={board.subject || "participant"}
+                    onChange={(v) =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].subject = v;
+                        if (v === "team" && !d.leaderboards[bIdx].team_aggregation) {
+                          d.leaderboards[bIdx].team_aggregation = {
+                            mode: "sum_member_totals",
+                            top_k: null,
+                            formula: null,
+                          };
+                        }
+                        if (v === "participant") {
+                          d.leaderboards[bIdx].team_aggregation = null;
+                        }
+                      })
+                    }
+                    options={LEADERBOARD_SUBJECT_OPTIONS}
+                  />
+                </Col>
+                <Col xs={12} sm={6}>
+                  <FieldLabel title="限定赛道（可选）" tip="留空则统计全部赛道选手" />
+                  <Select
+                    allowClear
+                    style={{ width: "100%" }}
+                    placeholder="全部赛道"
+                    value={board.track_id || undefined}
+                    onChange={(v) =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].track_id = v || null;
+                      })
+                    }
+                    options={tracks.map((t) => ({
+                      value: t.track_id,
+                      label: `${t.name || t.track_id} (${t.track_id})`,
+                    }))}
+                  />
+                </Col>
+                <Col xs={24} sm={12}>
+                  <FieldLabel title="统计哪些阶段的成绩（至少选 1 个）" />
+                  <Select
+                    mode="multiple"
+                    style={{ width: "100%" }}
+                    value={board.stage_ids || []}
+                    onChange={(vals: string[]) =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].stage_ids = vals;
+                      })
+                    }
+                    options={stages.map((s) => ({
+                      value: s.stage_id,
+                      label: `${s.name || s.stage_id} (${s.stage_id})`,
+                    }))}
+                  />
+                </Col>
+                <Col xs={24} sm={12}>
+                  <FieldLabel title="晋级线标记（可选）" tip="在榜单第 N 名下方高亮画出晋级线" />
+                  <Space>
+                    <Switch
+                      checked={Boolean(board.cutoff)}
+                      onChange={(on) =>
+                        commit((d) => {
+                          d.leaderboards[bIdx].cutoff = on
+                            ? { rank: 16, label: "晋级线" }
+                            : null;
+                        })
+                      }
+                    />
+                    {board.cutoff ? (
+                      <>
+                        <span>前</span>
+                        <InputNumber
+                          size="small"
+                          min={1}
+                          precision={0}
+                          style={{ width: 80 }}
+                          value={board.cutoff.rank}
+                          onChange={(v) =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].cutoff.rank = Math.max(1, Number(v || 1));
+                            })
+                          }
+                        />
+                        <span>名，标签：</span>
+                        <Input
+                          size="small"
+                          style={{ width: 130 }}
+                          value={board.cutoff.label}
+                          onChange={(e) =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].cutoff.label = e.target.value;
+                            })
+                          }
+                        />
+                      </>
+                    ) : (
+                      <Text type="secondary">不设晋级线</Text>
+                    )}
+                  </Space>
+                </Col>
+              </Row>
+
+              {board.subject === "team" ? (
+                <Card size="small" type="inner" title="团队总分汇总方式">
+                  <Space direction="vertical" size={10} style={{ width: "100%" }}>
+                    <Row gutter={12}>
+                      <Col xs={24} sm={12}>
+                        <Select
+                          style={{ width: "100%" }}
+                          value={board.team_aggregation?.mode || "sum_member_totals"}
+                          onChange={(v) =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].team_aggregation = {
+                                mode: v,
+                                top_k: v === "top_k_members" ? 3 : null,
+                                formula: v === "formula" ? "member_sum" : null,
+                              };
+                            })
+                          }
+                          options={TEAM_AGGREGATION_OPTIONS}
+                        />
+                      </Col>
+                      {board.team_aggregation?.mode === "top_k_members" ? (
+                        <Col xs={24} sm={12}>
+                          <InputNumber
+                            style={{ width: "100%" }}
+                            min={1}
+                            precision={0}
+                            addonBefore="取前 K 名"
+                            value={board.team_aggregation?.top_k ?? 3}
+                            onChange={(v) =>
+                              commit((d) => {
+                                d.leaderboards[bIdx].team_aggregation.top_k = Math.max(
+                                  1,
+                                  Number(v || 1),
+                                );
+                              })
+                            }
+                          />
+                        </Col>
+                      ) : null}
+                    </Row>
+                    {board.team_aggregation?.mode === "formula" ? (
+                      <>
+                        <Input
+                          className="dr-mono"
+                          placeholder="例如 member_sum + member_max * 0.2"
+                          value={board.team_aggregation?.formula || ""}
+                          onChange={(e) =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].team_aggregation.formula = e.target.value;
+                            })
+                          }
+                        />
+                        <Space wrap size={[6, 6]}>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            可用团队变量：
+                          </Text>
+                          {TEAM_FORMULA_VARS.map((v) => (
+                            <Tooltip key={v.key} title={v.desc}>
+                              <Tag
+                                color="blue"
+                                style={{ cursor: "pointer" }}
+                                onClick={() =>
+                                  commit((d) => {
+                                    const prev = d.leaderboards[bIdx].team_aggregation.formula || "";
+                                    d.leaderboards[bIdx].team_aggregation.formula = prev
+                                      ? `${prev} + ${v.key}`
+                                      : v.key;
+                                  })
+                                }
+                              >
+                                {v.key}
+                              </Tag>
+                            </Tooltip>
+                          ))}
+                        </Space>
+                        <Space wrap size={[6, 6]}>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            示例：
+                          </Text>
+                          {TEAM_FORMULA_EXAMPLES.map((ex) => (
+                            <Tag
+                              key={ex.expr}
+                              style={{ cursor: "pointer" }}
+                              onClick={() =>
+                                commit((d) => {
+                                  d.leaderboards[bIdx].team_aggregation.formula = ex.expr;
+                                })
+                              }
+                            >
+                              {ex.label}: <code>{ex.expr}</code>
+                            </Tag>
+                          ))}
+                        </Space>
+                      </>
+                    ) : null}
+                  </Space>
+                </Card>
+              ) : null}
+
+              <div>
+                <Space style={{ marginBottom: 6 }}>
+                  <FieldLabel
+                    title="排名与多级破平顺序（自上而下依次比较）"
+                    tip="第 1 项通常为总分降序；总分相同时按第 2 项破平指标比较"
+                  />
+                  <Button
+                    size="small"
+                    type="dashed"
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].sort_keys = [
+                          ...(d.leaderboards[bIdx].sort_keys || []),
+                          { field: allTieMetricOptions[0]?.value || "total_points", order: "desc" },
+                        ];
+                      })
+                    }
+                  >
+                    添加破平键
+                  </Button>
+                </Space>
+                <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                  {(board.sort_keys || []).map((sk: any, sIdx: number) => (
+                    <Row key={sIdx} gutter={8} align="middle">
+                      <Col xs={14} sm={12}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={sk.field}
+                          onChange={(v) =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].sort_keys[sIdx].field = v;
+                            })
+                          }
+                          options={
+                            sortFieldOptions.some((o) => o.value === sk.field)
+                              ? sortFieldOptions
+                              : [...sortFieldOptions, { value: sk.field, label: sk.field }]
+                          }
+                        />
+                      </Col>
+                      <Col xs={7} sm={8}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={sk.order || "desc"}
+                          onChange={(v) =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].sort_keys[sIdx].order = v;
+                            })
+                          }
+                          options={SORT_ORDER_OPTIONS}
+                        />
+                      </Col>
+                      <Col xs={3}>
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          disabled={(board.sort_keys || []).length <= 1}
+                          onClick={() =>
+                            commit((d) => {
+                              d.leaderboards[bIdx].sort_keys.splice(sIdx, 1);
+                            })
+                          }
+                        />
+                      </Col>
+                    </Row>
+                  ))}
+                </Space>
+              </div>
+            </Space>
+          </Card>
+        ))
+      )}
+    </Space>
+  );
+
   return (
-    <Space direction="vertical" size={12} style={{ width: "100%" }}>
+    <Space direction="vertical" size={14} style={{ width: "100%" }}>
       <Space wrap style={{ justifyContent: "space-between", width: "100%" }}>
         <Segmented
           value={mode}
-          onChange={(v) => handleModeChange(v as "form" | "json")}
+          onChange={(v) => handleModeSwitch(v as "guided" | "json")}
           options={[
-            { label: "可视化表单", value: "form", icon: <FormOutlined /> },
-            { label: "JSON 源码", value: "json", icon: <CodeOutlined /> },
+            { label: "可视化引导配置", value: "guided", icon: <FormOutlined /> },
+            { label: "JSON 源码（专家模式）", value: "json", icon: <CodeOutlined /> },
           ]}
         />
         <Space wrap>
-          {template ? (
-            <Button
-              onClick={() => {
-                const cloned = cloneJson(template);
-                onChange(cloned);
-                setJsonText(JSON.stringify(cloned, null, 2));
-                setJsonError("");
-              }}
-            >
-              填入 8选3 预选赛模板
-            </Button>
-          ) : null}
+          <Dropdown
+            menu={{
+              items: [
+                ...RULE_TEMPLATES.map((tpl) => ({
+                  key: tpl.id,
+                  label: (
+                    <div>
+                      <Text strong>{tpl.label}</Text>
+                      <div>
+                        <Text type="secondary" style={{ fontSize: 11 }}>
+                          {tpl.description}
+                        </Text>
+                      </div>
+                    </div>
+                  ),
+                  onClick: () => applyTemplateSpec(tpl.spec),
+                })),
+                ...(template
+                  ? [
+                      {
+                        key: "custom_default",
+                        label: "恢复默认 8选3 模板",
+                        onClick: () => applyTemplateSpec(template),
+                      },
+                    ]
+                  : []),
+              ],
+            }}
+          >
+            <Button icon={<AppstoreAddOutlined />}>从模板快速载入</Button>
+          </Dropdown>
           {mode === "json" ? (
             <Button
               onClick={() => {
                 try {
-                  const formatted = JSON.stringify(JSON.parse(jsonText), null, 2);
-                  setJsonText(formatted);
+                  setJsonText(JSON.stringify(JSON.parse(jsonText), null, 2));
                   setJsonError("");
                 } catch {
                   setJsonError("JSON 格式不正确");
@@ -811,34 +2315,47 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
         </Space>
       </Space>
 
-      {schemaError ? (
-        <Alert
-          type="warning"
-          showIcon
-          message={`加载规则 Schema 失败，已使用 JSON 模式：${schemaError}`}
-        />
-      ) : null}
-
       {jsonError ? <Alert type="error" showIcon message={jsonError} /> : null}
 
-      {mode === "form" ? (
-        <Spin spinning={Boolean(schemaLoading)}>
-          {schema ? (
-            <SchemaFieldNode
-              rootSchema={schema}
-              rawSchema={schema}
-              value={value}
-              onChange={onChange}
-              depth={0}
-            />
-          ) : (
-            <Empty description="正在等待规则 Schema 加载…" />
-          )}
-        </Spin>
+      {mode === "guided" ? (
+        <Space direction="vertical" size={16} style={{ width: "100%" }}>
+          <Steps
+            current={step}
+            onChange={setStep}
+            size="small"
+            items={[
+              { title: "1. 参赛方式", description: "个人 / 团队" },
+              { title: "2. 游戏与计分", description: `${games.length} 款游戏` },
+              { title: "3. 赛道与曲库", description: `${stages.length} 个阶段` },
+              { title: "4. 榜单与晋级线", description: `${leaderboards.length} 个榜单` },
+            ]}
+          />
+
+          {step === 0
+            ? renderStepParticipation()
+            : step === 1
+              ? renderStepGames()
+              : step === 2
+                ? renderStepStages()
+                : renderStepLeaderboards()}
+
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <Button disabled={step === 0} onClick={() => setStep((s) => Math.max(0, s - 1))}>
+              上一步
+            </Button>
+            {step < 3 ? (
+              <Button type="primary" onClick={() => setStep((s) => Math.min(3, s + 1))}>
+                下一步
+              </Button>
+            ) : (
+              <Text type="secondary">全部 4 步已完成，可点击上方「保存规则」或「创建赛事」。</Text>
+            )}
+          </div>
+        </Space>
       ) : (
         <Input.TextArea
           className="dr-mono"
-          rows={18}
+          rows={20}
           value={jsonText}
           onChange={(e) => {
             const text = e.target.value;
@@ -847,7 +2364,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               onChange(JSON.parse(text));
               setJsonError("");
             } catch {
-              setJsonError("JSON 语法未完成或不正确");
+              setJsonError("JSON 语法尚未完整或有误");
             }
           }}
         />

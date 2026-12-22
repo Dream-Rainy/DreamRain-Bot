@@ -36,114 +36,19 @@ import {
 } from "@ant-design/icons";
 import { apiRequest, safeImageUrl, splitList } from "../api/client";
 import { RuleSchemaEditor } from "../components/RuleSchemaEditor";
+import {
+  EVENT_STATUS_META,
+  PARTICIPANT_STATUS_META,
+  ROLE_PRESET_LABELS,
+  RULE_TEMPLATES,
+  SCORE_LOG_ACTION_META,
+  TOURNAMENT_PERM_META,
+  VISIBILITY_OPTIONS,
+} from "../utils/tournamentI18n";
 
 const { Text } = Typography;
 
-const TEMPLATE_8_PICK_3 = {
-  schema_version: 1,
-  participation: {
-    mode: "individual",
-    team_min_size: 1,
-    team_max_size: 4,
-    self_register: true,
-    self_team_manage: true,
-  },
-  games: Array.from({ length: 8 }, (_, index) => ({
-    game_id: `g${index + 1}`,
-    name: `游戏 ${index + 1}`,
-    input_fields: [
-      {
-        key: "difficulty",
-        label: "难度",
-        field_type: "enum",
-        options: ["1", "2", "3", "4"],
-      },
-      {
-        key: "score",
-        label: "分数",
-        field_type: "number",
-        min_value: 0,
-        max_value: 101,
-      },
-    ],
-    scoring: {
-      components: [
-        {
-          key: "diff_pt",
-          label: "难度底分",
-          kind: "lookup",
-          source_field: "difficulty",
-          mapping: { "1": 1, "2": 2, "3": 3, "4": 4 },
-        },
-        {
-          key: "score_pt",
-          label: "分数底分",
-          kind: "range_table",
-          source_field: "score",
-          rules: [
-            { min: 100.5, value: 4 },
-            { min: 100, value: 3 },
-            { min: 99, value: 2 },
-            { min: 0, value: 1 },
-          ],
-        },
-      ],
-      tie_metrics: { score: "score" },
-    },
-  })),
-  tracks: [{ track_id: "default", name: "默认赛道" }],
-  stages: [
-    {
-      stage_id: "qual",
-      name: "预选赛",
-      order: 1,
-      status: "active",
-      game_selection: {
-        min_games: 3,
-        max_games: 3,
-        allow_change_after_submit: false,
-      },
-      submission_policy: {
-        quota_mode: "updates_only",
-        quota_scope: "participant_total",
-        max_count: 3,
-        require_higher_score: false,
-      },
-      track_pools: {
-        default: Object.fromEntries(
-          Array.from({ length: 8 }, (_, index) => [
-            `g${index + 1}`,
-            [
-              { task_id: "t1", title: `游戏 ${index + 1} 课题曲 1`, jacket_url: null },
-              { task_id: "t2", title: `游戏 ${index + 1} 课题曲 2`, jacket_url: null },
-              { task_id: "t3", title: `游戏 ${index + 1} 课题曲 3`, jacket_url: null },
-            ],
-          ]),
-        ),
-      },
-      task_aggregation: { mode: "sum" },
-      game_aggregation: { mode: "sum" },
-      sync_policies: {},
-    },
-  ],
-  leaderboards: [
-    {
-      leaderboard_id: "individual",
-      title: "个人榜",
-      subject: "participant",
-      stage_ids: ["qual"],
-      sort_keys: [{ field: "total_points", order: "desc" }],
-    },
-  ],
-};
-
-const STATUS_COLOR: Record<string, string> = {
-  draft: "purple",
-  registration: "cyan",
-  active: "success",
-  frozen: "warning",
-  archived: "default",
-};
+const TEMPLATE_8_PICK_3 = RULE_TEMPLATES[0].spec;
 
 const ALL_PERMS = [
   "manage_event",
@@ -554,11 +459,18 @@ export const TournamentPage: React.FC = () => {
               }))}
             />
             {detail ? (
-              <Tag color={STATUS_COLOR[detail.status] || "default"}>{detail.status}</Tag>
+              <Tag color={EVENT_STATUS_META[detail.status]?.color || "default"}>
+                {EVENT_STATUS_META[detail.status]?.label || detail.status}
+              </Tag>
             ) : null}
             {detail ? (
               <Text type="secondary" style={{ fontSize: 12 }}>
-                我的权限：{(detail.permissions || []).join(" / ") || "只读查看"}
+                我的权限：
+                {(detail.permissions || []).length
+                  ? (detail.permissions || [])
+                      .map((p: string) => TOURNAMENT_PERM_META[p]?.label || p)
+                      .join(" / ")
+                  : "只读查看"}
               </Text>
             ) : null}
           </Space>
@@ -634,12 +546,7 @@ export const TournamentPage: React.FC = () => {
                               </Col>
                               <Col xs={24} sm={12}>
                                 <Form.Item label="可见性" name="visibility_mode">
-                                  <Select
-                                    options={[
-                                      { value: "public", label: "公开" },
-                                      { value: "groups", label: "指定群" },
-                                    ]}
-                                  />
+                                  <Select options={VISIBILITY_OPTIONS} />
                                 </Form.Item>
                               </Col>
                               <Col xs={24} sm={12}>
@@ -807,6 +714,7 @@ export const TournamentPage: React.FC = () => {
                             schemaError={schemaError}
                             value={ruleDraft}
                             onChange={setRuleDraft}
+                            providers={listData?.providers || []}
                           />
                         </Card>
 
@@ -924,7 +832,11 @@ export const TournamentPage: React.FC = () => {
                       dataSource={membersData?.items || []}
                       columns={[
                         { title: "用户", dataIndex: "user_id" },
-                        { title: "角色预设", dataIndex: "role_preset", render: (v) => <Tag>{v}</Tag> },
+                        {
+                          title: "角色预设",
+                          dataIndex: "role_preset",
+                          render: (v: string) => <Tag>{ROLE_PRESET_LABELS[v] || v}</Tag>,
+                        },
                         {
                           title: "权限点",
                           dataIndex: "permissions",
@@ -932,7 +844,7 @@ export const TournamentPage: React.FC = () => {
                             <Space wrap>
                               {(perms || []).map((p) => (
                                 <Tag key={p} color="blue">
-                                  {p}
+                                  {TOURNAMENT_PERM_META[p]?.label || p}
                                 </Tag>
                               ))}
                             </Space>
@@ -1001,7 +913,7 @@ export const TournamentPage: React.FC = () => {
                             <Form.Item label="角色预设" name="role_preset">
                               <Select
                                 options={Object.keys(membersData?.role_presets || { scorer: [] }).map(
-                                  (k) => ({ value: k, label: k }),
+                                  (k) => ({ value: k, label: ROLE_PRESET_LABELS[k] || k }),
                                 )}
                                 onChange={(preset) => {
                                   const vals = membersData?.role_presets?.[preset] || [];
@@ -1012,7 +924,12 @@ export const TournamentPage: React.FC = () => {
                           </Col>
                         </Row>
                         <Form.Item label="细粒度权限点" name="permissions">
-                          <Checkbox.Group options={ALL_PERMS} />
+                          <Checkbox.Group
+                            options={ALL_PERMS.map((p) => ({
+                              value: p,
+                              label: `${TOURNAMENT_PERM_META[p]?.label || p}（${TOURNAMENT_PERM_META[p]?.description || p}）`,
+                            }))}
+                          />
                         </Form.Item>
                         <Button type="primary" htmlType="submit">
                           保存成员
@@ -1077,7 +994,14 @@ export const TournamentPage: React.FC = () => {
                         },
                         { title: "赛道", dataIndex: "track_id" },
                         { title: "队伍 ID", dataIndex: "team_id", render: (v) => v ?? "—" },
-                        { title: "状态", dataIndex: "status", render: (v) => <Tag>{v}</Tag> },
+                        {
+                          title: "状态",
+                          dataIndex: "status",
+                          render: (v: string) => {
+                            const meta = PARTICIPANT_STATUS_META[v];
+                            return <Tag color={meta?.color || "default"}>{meta?.label || v}</Tag>;
+                          },
+                        },
                         {
                           title: "阶段选游",
                           render: (_, p: any) =>
@@ -1167,9 +1091,9 @@ export const TournamentPage: React.FC = () => {
                                 <Form.Item label="状态" name="status">
                                   <Select
                                     options={[
-                                      { value: "active", label: "active" },
-                                      { value: "withdrawn", label: "withdrawn" },
-                                      { value: "disqualified", label: "disqualified" },
+                                      { value: "active", label: "正常参赛" },
+                                      { value: "withdrawn", label: "已退赛" },
+                                      { value: "disqualified", label: "取消资格" },
                                     ]}
                                   />
                                 </Form.Item>
@@ -1544,7 +1468,14 @@ export const TournamentPage: React.FC = () => {
                         dataSource={logsData?.items || []}
                         columns={[
                           { title: "流水 ID", dataIndex: "id", width: 75 },
-                          { title: "动作", dataIndex: "action", render: (v) => <Tag>{v}</Tag> },
+                          {
+                            title: "动作",
+                            dataIndex: "action",
+                            render: (v: string) => {
+                              const meta = SCORE_LOG_ACTION_META[v];
+                              return <Tag color={meta?.color || "default"}>{meta?.label || v}</Tag>;
+                            },
+                          },
                           { title: "选手", dataIndex: "participant_id" },
                           { title: "游戏 / 课题", render: (_, r: any) => `${r.game_id} / ${r.task_id}` },
                           { title: "新总分", dataIndex: "new_total_points" },
@@ -1731,12 +1662,7 @@ export const TournamentPage: React.FC = () => {
             </Col>
             <Col xs={24} sm={8}>
               <Form.Item label="可见性" name="visibility_mode">
-                <Select
-                  options={[
-                    { value: "public", label: "公开" },
-                    { value: "groups", label: "指定群" },
-                  ]}
-                />
+                <Select options={VISIBILITY_OPTIONS} />
               </Form.Item>
             </Col>
             <Col xs={24} sm={8}>
@@ -1761,6 +1687,7 @@ export const TournamentPage: React.FC = () => {
             value={createRuleSpec}
             onChange={setCreateRuleSpec}
             template={TEMPLATE_8_PICK_3}
+            providers={listData?.providers || []}
           />
         </Form>
       </Drawer>
