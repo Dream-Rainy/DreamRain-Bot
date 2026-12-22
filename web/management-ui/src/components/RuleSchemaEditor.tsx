@@ -156,6 +156,141 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
     onChange(draft);
   };
 
+  const renameGameId = (
+    draft: ReturnType<typeof normalizeSpec>,
+    idx: number,
+    nextId: string,
+  ) => {
+    const target = draft.games[idx];
+    if (!target) return;
+    const oldId = target.game_id;
+    target.game_id = nextId;
+    if (oldId === nextId) return;
+    if (draft.games.some((g: any, i: number) => i !== idx && g.game_id === nextId)) return;
+    for (const track of draft.tracks) {
+      if (Array.isArray(track.allowed_game_ids)) {
+        track.allowed_game_ids = track.allowed_game_ids.map((id: string) =>
+          id === oldId ? nextId : id,
+        );
+      }
+    }
+    for (const stage of draft.stages) {
+      if (stage.track_pools && typeof stage.track_pools === "object") {
+        for (const gamePools of Object.values(stage.track_pools) as any[]) {
+          if (gamePools && typeof gamePools === "object" && oldId in gamePools && !(nextId in gamePools)) {
+            gamePools[nextId] = gamePools[oldId];
+            delete gamePools[oldId];
+          }
+        }
+      }
+      if (stage.sync_policies && typeof stage.sync_policies === "object" && oldId in stage.sync_policies && !(nextId in stage.sync_policies)) {
+        stage.sync_policies[nextId] = stage.sync_policies[oldId];
+        delete stage.sync_policies[oldId];
+      }
+    }
+    if (poolGameId === oldId) setPoolGameId(nextId);
+  };
+
+  const removeGameAt = (draft: ReturnType<typeof normalizeSpec>, idx: number) => {
+    const removedId = draft.games[idx]?.game_id;
+    draft.games.splice(idx, 1);
+    if (removedId === undefined) return;
+    for (const track of draft.tracks) {
+      if (Array.isArray(track.allowed_game_ids)) {
+        const nextAllowed = track.allowed_game_ids.filter((id: string) => id !== removedId);
+        track.allowed_game_ids = nextAllowed.length ? nextAllowed : null;
+      }
+    }
+    for (const stage of draft.stages) {
+      if (stage.track_pools && typeof stage.track_pools === "object") {
+        for (const gamePools of Object.values(stage.track_pools) as any[]) {
+          if (gamePools && typeof gamePools === "object") {
+            delete gamePools[removedId];
+          }
+        }
+      }
+      if (stage.sync_policies && typeof stage.sync_policies === "object") {
+        delete stage.sync_policies[removedId];
+      }
+      if (stage.game_selection && draft.games.length > 0 && !stage.game_selection.duplicate_games_allowed) {
+        stage.game_selection.max_games = Math.min(
+          Math.max(1, Number(stage.game_selection.max_games || 1)),
+          draft.games.length,
+        );
+        stage.game_selection.min_games = Math.min(
+          Math.max(1, Number(stage.game_selection.min_games || 1)),
+          stage.game_selection.max_games,
+        );
+      }
+    }
+  };
+
+  const renameTrackId = (
+    draft: ReturnType<typeof normalizeSpec>,
+    idx: number,
+    nextId: string,
+  ) => {
+    const target = draft.tracks[idx];
+    if (!target) return;
+    const oldId = target.track_id;
+    target.track_id = nextId;
+    if (oldId === nextId) return;
+    if (draft.tracks.some((t: any, i: number) => i !== idx && t.track_id === nextId)) return;
+    for (const stage of draft.stages) {
+      if (stage.track_pools && typeof stage.track_pools === "object" && oldId in stage.track_pools && !(nextId in stage.track_pools)) {
+        stage.track_pools[nextId] = stage.track_pools[oldId];
+        delete stage.track_pools[oldId];
+      }
+    }
+    for (const lb of draft.leaderboards) {
+      if (lb.track_id === oldId) lb.track_id = nextId;
+    }
+    if (poolTrackId === oldId) setPoolTrackId(nextId);
+  };
+
+  const removeTrackAt = (draft: ReturnType<typeof normalizeSpec>, idx: number) => {
+    const removedId = draft.tracks[idx]?.track_id;
+    draft.tracks.splice(idx, 1);
+    if (removedId === undefined) return;
+    for (const stage of draft.stages) {
+      if (stage.track_pools && typeof stage.track_pools === "object") {
+        delete stage.track_pools[removedId];
+      }
+    }
+    for (const lb of draft.leaderboards) {
+      if (lb.track_id === removedId) lb.track_id = null;
+    }
+  };
+
+  const renameStageId = (
+    draft: ReturnType<typeof normalizeSpec>,
+    idx: number,
+    nextId: string,
+  ) => {
+    const target = draft.stages[idx];
+    if (!target) return;
+    const oldId = target.stage_id;
+    target.stage_id = nextId;
+    if (oldId === nextId) return;
+    if (draft.stages.some((s: any, i: number) => i !== idx && s.stage_id === nextId)) return;
+    for (const lb of draft.leaderboards) {
+      if (Array.isArray(lb.stage_ids)) {
+        lb.stage_ids = lb.stage_ids.map((id: string) => (id === oldId ? nextId : id));
+      }
+    }
+  };
+
+  const removeStageAt = (draft: ReturnType<typeof normalizeSpec>, idx: number) => {
+    const removedId = draft.stages[idx]?.stage_id;
+    draft.stages.splice(idx, 1);
+    if (removedId === undefined) return;
+    for (const lb of draft.leaderboards) {
+      if (Array.isArray(lb.stage_ids)) {
+        lb.stage_ids = lb.stage_ids.filter((id: string) => id !== removedId);
+      }
+    }
+  };
+
   const applyTemplateSpec = (nextSpec: any) => {
     const cloned = clone(nextSpec);
     onChange(cloned);
@@ -418,7 +553,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     e.preventDefault();
                     e.stopPropagation();
                     commit((d) => {
-                      d.games.splice(idx, 1);
+                      removeGameAt(d, idx);
                     });
                     setSelectedGameIdx(Math.max(0, idx - 1));
                   }}
@@ -438,7 +573,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   <FieldLabel title="游戏 ID（英文短码）" tip="用于关联曲库与拉分，例如 g1、maimai、chuni" />
                   <Input
                     value={activeGame.game_id}
-                    onChange={(e) => updateActiveGame((g) => { g.game_id = e.target.value; })}
+                    onChange={(e) =>
+                      commit((d) => {
+                        renameGameId(d, safeGameIdx, e.target.value);
+                      })
+                    }
                   />
                 </Col>
                 <Col xs={24} sm={6}>
@@ -1369,7 +1508,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     value={t.track_id}
                     onChange={(e) =>
                       commit((d) => {
-                        d.tracks[idx].track_id = e.target.value;
+                        renameTrackId(d, idx, e.target.value);
                       })
                     }
                   />
@@ -1402,7 +1541,19 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     value={t.allowed_game_ids || []}
                     onChange={(vals: string[]) =>
                       commit((d) => {
+                        const trackId = d.tracks[idx]?.track_id;
                         d.tracks[idx].allowed_game_ids = vals.length ? vals : null;
+                        if (vals.length && trackId !== undefined) {
+                          const allowed = new Set(vals);
+                          for (const stage of d.stages) {
+                            const pools = stage.track_pools?.[trackId];
+                            if (pools && typeof pools === "object") {
+                              for (const gid of Object.keys(pools)) {
+                                if (!allowed.has(gid)) delete pools[gid];
+                              }
+                            }
+                          }
+                        }
                       })
                     }
                     options={games.map((g) => ({
@@ -1424,7 +1575,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     disabled={tracks.length <= 1}
                     onClick={() =>
                       commit((d) => {
-                        d.tracks.splice(idx, 1);
+                        removeTrackAt(d, idx);
                       })
                     }
                   />
@@ -1499,7 +1650,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   e.preventDefault();
                   e.stopPropagation();
                   commit((d) => {
-                    d.stages.splice(idx, 1);
+                    removeStageAt(d, idx);
                   });
                   setSelectedStageIdx(Math.max(0, idx - 1));
                 }}
@@ -1518,7 +1669,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   <FieldLabel title="阶段 ID" />
                   <Input
                     value={activeStage.stage_id}
-                    onChange={(e) => updateActiveStage((s) => { s.stage_id = e.target.value; })}
+                    onChange={(e) =>
+                      commit((d) => {
+                        renameStageId(d, safeStageIdx, e.target.value);
+                      })
+                    }
                   />
                 </Col>
                 <Col xs={12} sm={6}>
