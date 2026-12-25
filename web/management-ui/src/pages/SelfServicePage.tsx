@@ -874,7 +874,10 @@ export const SelfServicePage: React.FC<SelfServicePageProps> = ({
                         <Card
                           key={ch.token}
                           size="small"
-                          style={{ background: "#f7f9ff", borderColor: "#adc6ff" }}
+                          style={{
+                            background: "var(--dr-surface-tint)",
+                            borderColor: "var(--dr-surface-tint-border)",
+                          }}
                         >
                           <Space direction="vertical" size={10} style={{ width: "100%" }}>
                             <Space wrap style={{ justifyContent: "space-between", width: "100%" }}>

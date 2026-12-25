@@ -38,6 +38,7 @@ import { AliasesPage } from "./pages/AliasesPage";
 import { TournamentPage } from "./pages/TournamentPage";
 import { PermissionsPage } from "./pages/PermissionsPage";
 import { OpsPage } from "./pages/OpsPage";
+import { ThemeModeControl } from "./theme";
 import { MODULE_META, type ModuleId, type Profile } from "./types";
 
 const { Header, Sider, Content } = Layout;
@@ -365,7 +366,7 @@ export default function App() {
           open={mobileMenuOpen}
           onClose={() => setMobileMenuOpen(false)}
           width={240}
-          styles={{ body: { padding: 0, background: "#0f1d38" } }}
+          styles={{ body: { padding: 0, background: "var(--dr-sider-bg)" } }}
           closable={false}
         >
           {siderContent}
@@ -382,7 +383,7 @@ export default function App() {
             alignItems: "center",
             justifyContent: "space-between",
             padding: isMobile ? "0 12px" : "0 24px",
-            borderBottom: "1px solid #eaedf4",
+            borderBottom: "1px solid var(--dr-header-border)",
             height: 60,
             gap: 12,
           }}
@@ -413,6 +414,7 @@ export default function App() {
                 text={profile.bot_online ? "Bot 在线" : "Bot 离线"}
               />
             </Tag>
+            <ThemeModeControl compact={isMobile} />
             <Button
               size="small"
               icon={<ReloadOutlined />}

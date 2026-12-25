@@ -34,6 +34,7 @@ import {
   TeamOutlined,
 } from "@ant-design/icons";
 import { apiRequest, formatDateTime, formatNumber } from "../api/client";
+import { useThemeMode } from "../theme";
 import type { GroupEntry, Profile } from "../types";
 
 const { Text } = Typography;
@@ -101,6 +102,7 @@ interface ClanbattlePageProps {
 
 export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const { message } = AntdApp.useApp();
+  const { isDark } = useThemeMode();
   const initialGroups = profile.clanbattle_groups || profile.groups || [];
   const [groups, setGroups] = useState<GroupEntry[]>(initialGroups);
   const [groupsLoading, setGroupsLoading] = useState(false);
@@ -385,6 +387,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
     if (value === null || value === undefined) return "—";
     if (typeof value !== "object") return <span style={{ whiteSpace: "pre-line" }}>{String(value)}</span>;
     if (value.type === "knife") {
+      const darkTinted = isDark && Boolean(value.background);
       return (
         <div style={{ textAlign: "center", minWidth: 64 }}>
           <div
@@ -393,8 +396,15 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
               fontSize: 16,
               borderRadius: 6,
               padding: "3px 6px",
-              color: value.color,
-              background: value.background || "transparent",
+              color: darkTinted
+                ? `color-mix(in srgb, ${value.color || "#8cb4ff"} 75%, #ffffff)`
+                : value.color,
+              background: darkTinted
+                ? `color-mix(in srgb, ${value.color || "#4c7df0"} 18%, transparent)`
+                : value.background || "transparent",
+              border: darkTinted
+                ? `1px solid color-mix(in srgb, ${value.color || "#4c7df0"} 42%, transparent)`
+                : undefined,
             }}
           >
             {value.text}
@@ -1344,7 +1354,11 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
                     </Space>
 
                     {corrPreview ? (
-                      <Card size="small" title="整日影响预览" style={{ background: "#fafcff" }}>
+                      <Card
+                        size="small"
+                        title="整日影响预览"
+                        style={{ background: "var(--dr-surface-soft)" }}
+                      >
                         <Space direction="vertical" size={8} style={{ width: "100%" }}>
                           <Text>
                             折算：{corrPreview.before?.knife_label} →{" "}

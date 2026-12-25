@@ -1,3 +1,53 @@
+:root {
+  --dr-bg-layout: #f5f7fb;
+  --dr-header-border: #eaedf4;
+  --dr-sider-bg: #0f1d38;
+  --dr-surface-tint: #f7f9ff;
+  --dr-surface-tint-border: #d6e2fb;
+  --dr-surface-soft: #fafcff;
+  --dr-selected-bg: #edf3ff;
+  --dr-code-color: #1d3c84;
+  --dr-pre-bg: #f6f8fc;
+  --dr-pre-border: #e6ecf5;
+  --dr-auth-bg: radial-gradient(circle at 18% 18%, #e8f0ff 0%, transparent 45%),
+    radial-gradient(circle at 82% 80%, #eef2ff 0%, transparent 48%), #f5f7fb;
+  --dr-auth-shadow: 0 12px 40px rgba(18, 38, 84, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --dr-bg-layout: #0b111e;
+    --dr-header-border: #222e46;
+    --dr-sider-bg: #0a1120;
+    --dr-surface-tint: #162238;
+    --dr-surface-tint-border: #2a3f66;
+    --dr-surface-soft: #141e33;
+    --dr-selected-bg: #1d3154;
+    --dr-code-color: #8cb4ff;
+    --dr-pre-bg: #0f1728;
+    --dr-pre-border: #25334d;
+    --dr-auth-bg: radial-gradient(circle at 18% 18%, rgba(76, 125, 240, 0.16) 0%, transparent 45%),
+      radial-gradient(circle at 82% 80%, rgba(56, 102, 214, 0.14) 0%, transparent 48%), #0b111e;
+    --dr-auth-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  }
+}
+
+:root[data-theme="dark"] {
+  --dr-bg-layout: #0b111e;
+  --dr-header-border: #222e46;
+  --dr-sider-bg: #0a1120;
+  --dr-surface-tint: #162238;
+  --dr-surface-tint-border: #2a3f66;
+  --dr-surface-soft: #141e33;
+  --dr-selected-bg: #1d3154;
+  --dr-code-color: #8cb4ff;
+  --dr-pre-bg: #0f1728;
+  --dr-pre-border: #25334d;
+  --dr-auth-bg: radial-gradient(circle at 18% 18%, rgba(76, 125, 240, 0.16) 0%, transparent 45%),
+    radial-gradient(circle at 82% 80%, rgba(56, 102, 214, 0.14) 0%, transparent 48%), #0b111e;
+  --dr-auth-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+}
+
 html,
 body,
 #root {
@@ -6,7 +56,7 @@ body,
   overflow-x: clip;
   margin: 0;
   padding: 0;
-  background: #f5f7fb;
+  background: var(--dr-bg-layout);
 }
 
 .ant-layout,
@@ -81,20 +131,27 @@ body {
 }
 
 .dr-auth-shell {
+  position: relative;
   min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px 16px;
-  background: radial-gradient(circle at 18% 18%, #e8f0ff 0%, transparent 45%),
-    radial-gradient(circle at 82% 80%, #eef2ff 0%, transparent 48%), #f5f7fb;
+  background: var(--dr-auth-bg);
+}
+
+.dr-auth-theme-toggle {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 20;
 }
 
 .dr-auth-card {
   width: 100%;
   max-width: 480px;
   border-radius: 16px !important;
-  box-shadow: 0 12px 40px rgba(18, 38, 84, 0.08);
+  box-shadow: var(--dr-auth-shadow);
 }
 
 .dr-brand {
@@ -127,7 +184,7 @@ body {
   font-size: 28px;
   font-weight: 700;
   letter-spacing: 4px;
-  color: #1d3c84;
+  color: var(--dr-code-color);
 }
 
 .dr-mono {
@@ -158,8 +215,8 @@ body {
   margin: 0;
   padding: 12px 14px;
   border-radius: 8px;
-  background: #f6f8fc;
-  border: 1px solid #e6ecf5;
+  background: var(--dr-pre-bg);
+  border: 1px solid var(--dr-pre-border);
   font-size: 12px;
   line-height: 1.65;
   white-space: pre-wrap;

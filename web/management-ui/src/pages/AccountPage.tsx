@@ -338,7 +338,11 @@ export const AccountPage: React.FC<AccountPageProps> = ({
           {bindState ? (
             <Card
               size="small"
-              style={{ marginTop: 16, background: "#f7f9ff", borderColor: "#d6e2fb" }}
+              style={{
+                marginTop: 16,
+                background: "var(--dr-surface-tint)",
+                borderColor: "var(--dr-surface-tint-border)",
+              }}
             >
               <Space direction="vertical" size={12} style={{ width: "100%" }}>
                 <Steps

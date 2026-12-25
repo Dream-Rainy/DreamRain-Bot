@@ -89,7 +89,10 @@ const SongCard: React.FC<{ song: any; compact?: boolean }> = ({ song, compact })
   return (
     <Card
       size="small"
-      style={{ background: "#f7faff", borderColor: "#e2ebf8" }}
+      style={{
+        background: "var(--dr-surface-tint)",
+        borderColor: "var(--dr-surface-tint-border)",
+      }}
       bodyStyle={compact ? { padding: 10 } : undefined}
     >
       <Space direction="vertical" size={4} style={{ width: "100%" }}>
@@ -677,7 +680,9 @@ export const AliasesPage: React.FC = () => {
                                   padding: "10px 12px",
                                   borderRadius: 8,
                                   background:
-                                    selectedSong?.song?.id === song.id ? "#edf3ff" : undefined,
+                                    selectedSong?.song?.id === song.id
+                                      ? "var(--dr-selected-bg)"
+                                      : undefined,
                                 }}
                                 onClick={() => handleSelectSong(song.id)}
                               >
@@ -1037,7 +1042,9 @@ export const AliasesPage: React.FC = () => {
                                       padding: "10px 12px",
                                       borderRadius: 8,
                                       background:
-                                        reviewDetail?.id === r.id ? "#edf3ff" : undefined,
+                                        reviewDetail?.id === r.id
+                                          ? "var(--dr-selected-bg)"
+                                          : undefined,
                                     }}
                                     onClick={() => openRequestDetail(r.id, "review")}
                                   >
@@ -1347,7 +1354,7 @@ export const AliasesPage: React.FC = () => {
                                                     cursor: "pointer",
                                                     background:
                                                       mappingTarget?.id === s.id
-                                                        ? "#edf3ff"
+                                                        ? "var(--dr-selected-bg)"
                                                         : undefined,
                                                   }}
                                                   onClick={() => setMappingTarget(s)}

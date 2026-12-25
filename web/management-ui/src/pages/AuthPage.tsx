@@ -19,6 +19,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { apiRequest, copyText } from "../api/client";
+import { ThemeModeControl } from "../theme";
 import type { Profile } from "../types";
 
 const { Title, Text, Paragraph } = Typography;
@@ -208,6 +209,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   return (
     <div className="dr-auth-shell">
+      <div className="dr-auth-theme-toggle">
+        <ThemeModeControl />
+      </div>
       <Card className="dr-auth-card" bordered={false}>
         <Space direction="vertical" size={4} style={{ width: "100%", marginBottom: 20 }}>
           <Space align="center" size={12}>
@@ -426,7 +430,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   {resetState ? (
                     <Card
                       size="small"
-                      style={{ background: "#f7f9ff", borderColor: "#d6e2fb" }}
+                      style={{
+                        background: "var(--dr-surface-tint)",
+                        borderColor: "var(--dr-surface-tint-border)",
+                      }}
                     >
                       <Space
                         direction="vertical"
