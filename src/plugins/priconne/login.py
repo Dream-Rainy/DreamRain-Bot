@@ -15,7 +15,10 @@ from .credentials import CredentialKeyError
 from .pcrclient import pcrclient, bsdkclient
 from .util.tools import check_client
 
-HELP = "请在本人好友私聊发送【绑定账号 账号 密码】，用【会战账号】查看账号及选择默认账号。"
+HELP = (
+    "请前往管理后台「个人工具 → 公主连结会战」绑定账号及提交极验验证码，"
+    "或在本人好友私聊发送【绑定账号 账号 密码】，用【会战账号】查看账号及选择默认账号。"
+)
 COMMANDS = {"绑定账号", "绑定账号帮助", "会战账号", "priconne.validate", "公主连结验证码", "自动报刀验证码"}
 
 client_cache = {}

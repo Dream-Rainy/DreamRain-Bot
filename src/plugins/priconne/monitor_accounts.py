@@ -160,7 +160,9 @@ async def configure(room, owner, period, sender, *, claim_worker=False):
         owner = await active(db, owner, "user")
         ref = await db.scalar(select(GameCredential.ref).filter_by(owner=owner, preferred=True))
         if ref is None:
-            raise ValueError("请本人私聊绑定账号，已有多个账号时请用【会战账号】选择默认账号。")
+            raise ValueError(
+                "请本人前往管理后台「个人工具 → 公主连结会战」或私聊发送【绑定账号 账号 密码】绑定账号，已有多个账号时请先选择默认账号。"
+            )
         row = await db.get(GameMonitor, room, with_for_update=True)
         if row is None:
             row = _new_monitor(room)
@@ -345,9 +347,23 @@ async def pending_challenges(owner, scope):
         return [(token, url, expires - now) for token, url, expires in rows]
 
 
+async def _resolve_active_owners(db, owner, *, lock: bool = True) -> list[str]:
+    raw_owners = [owner] if isinstance(owner, str) else list(owner)
+    resolved: list[str] = []
+    for item in raw_owners:
+        if not item:
+            continue
+        canonical = await active(db, item, "user", lock=lock)
+        if canonical not in resolved:
+            resolved.append(canonical)
+    return resolved
+
+
 async def pending_challenges_for_owner(owner):
     async with identity.get_session() as db, db.begin():
-        owner = await active(db, owner, "user", lock=False)
+        owners = await _resolve_active_owners(db, owner, lock=False)
+        if not owners:
+            return []
         now = int(time.time())
         rows = await db.execute(
             select(
@@ -356,8 +372,11 @@ async def pending_challenges_for_owner(owner):
                 LoginChallenge.expires,
                 LoginChallenge.scope,
             )
-            .filter_by(owner=owner)
-            .where(LoginChallenge.expires > now, LoginChallenge.answer.is_(None))
+            .where(
+                LoginChallenge.owner.in_(owners),
+                LoginChallenge.expires > now,
+                LoginChallenge.answer.is_(None),
+            )
             .order_by(LoginChallenge.expires.asc())
         )
         return [(token, url, max(0, expires - now), scope) for token, url, expires, scope in rows]
@@ -375,9 +394,11 @@ async def answer_challenge(owner, scope, token, answer):
     if not answer.strip():
         raise ValueError("验证码不能为空。")
     async with identity.get_session() as db, db.begin():
-        owner = await active(db, owner, "user")
+        owners = await _resolve_active_owners(db, owner, lock=True)
+        if not owners:
+            raise ValueError("本会话没有对应的待处理验证码。")
         conditions = [
-            LoginChallenge.owner == owner,
+            LoginChallenge.owner.in_(owners),
             LoginChallenge.token == token,
             LoginChallenge.expires > int(time.time()),
             LoginChallenge.answer.is_(None),

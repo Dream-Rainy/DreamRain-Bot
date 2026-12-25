@@ -527,7 +527,25 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           </Row>
         ) : null}
 
-        {report.note ? <Alert type="info" showIcon message={report.note} /> : null}
+        {report.note ? (
+          <Alert
+            type={/极验|验证码/.test(String(report.note)) ? "warning" : "info"}
+            showIcon
+            message={report.note}
+            action={
+              /极验|验证码/.test(String(report.note)) &&
+              (profile.modules || []).includes("selfservice") ? (
+                <Button
+                  size="small"
+                  type="primary"
+                  href="/manage/selfservice/?tab=priconne"
+                >
+                  前往个人工具提交验证码
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : null}
 
         {(report.sections || []).map(
           ([title, cols, rows]: [string, string[], any[][]], sIdx: number) => (

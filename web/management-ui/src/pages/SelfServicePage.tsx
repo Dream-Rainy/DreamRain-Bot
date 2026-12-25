@@ -145,7 +145,12 @@ export const SelfServicePage: React.FC<SelfServicePageProps> = ({
   onReloadProfile,
 }) => {
   const { message } = AntdApp.useApp();
-  const [activeTab, setActiveTab] = useState("lxns");
+  const [activeTab, setActiveTab] = useState(() => {
+    const param = new URLSearchParams(window.location.search).get("tab");
+    return param === "priconne" || param === "openid" || param === "lxns"
+      ? param
+      : "lxns";
+  });
 
   // ── LXNS state ────────────────────────────────────────────────
   const [lxnsData, setLxnsData] = useState<LxnsOverviewResponse | null>(null);

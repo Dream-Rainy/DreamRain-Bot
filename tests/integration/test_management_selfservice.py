@@ -576,3 +576,118 @@ async def test_selfservice_group_button_bind_timeout_auto_recall_and_reject(
     )
     assert st_2.json()["status"] == "rejected"
     assert await legacy_user(OfficialIdentity("app-1", "openid-alice", "group-beta")) is None
+
+
+@pytest.mark.asyncio
+async def test_clanbattle_monitor_captcha_notifies_group_and_completes_via_web(
+    selfservice_env, monkeypatch
+):
+    # Arrange: Alice binds Web on Official QQ C2C, while monitor runs under her same-app group subject.
+    env = selfservice_env
+    from src.game_account_models import GameMonitor
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins import management
+    from src.plugins.platform_adapter import identity
+    from src.plugins.priconne import captcha, clanbattle, monitor_accounts
+    from src.qq_identity import OfficialIdentity
+
+    adapter = QQAdapter(nonebot.get_driver())
+    bot = QQBot(adapter, "app-1", BotInfo(id="app-1", secret="sec-1", use_websocket=False))
+    bot.self_info = User(id="bot-1")
+
+    monkeypatch.setattr(management.config, "management_web_enabled", True)
+    monkeypatch.setattr(management.config, "management_web_relay_url", "https://manage.test")
+
+    async with identity.get_session() as db, db.begin():
+        group_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity("app-1", "openid-alice", "group-cb"), "user")
+        )
+        room = await identity.verified_group(db, number="789012")
+        db.add(
+            GameMonitor(
+                room=room,
+                wanted=True,
+                owner=group_subject,
+                credential="cred-1",
+                token="lease-tok-1",
+                period=42,
+                sender="app-1",
+                reason="",
+                deadline=9999999999,
+                snapshot={},
+            )
+        )
+
+    lease = monitor_accounts.Lease(
+        room=room,
+        owner=group_subject,
+        ref="cred-1",
+        token="lease-tok-1",
+        period=42,
+        sender="app-1",
+    )
+
+    group_messages: list[tuple] = []
+
+    async def fake_send_bound_group(target, message, **kwargs):
+        group_messages.append((target, message, kwargs))
+
+    async def fake_captch():
+        return {"gt": "gt-mon", "challenge": "ch-mon-secret", "gt_user_id": "uid-mon"}
+
+    monkeypatch.setattr(clanbattle, "send_bound_group", fake_send_bound_group)
+    monkeypatch.setattr(captcha, "captch", fake_captch)
+
+    # Act: start monitor captcha verifier using _monitor_login_context(lease, bot).
+    ctx = clanbattle._monitor_login_context(lease, bot)
+    verifier_task = asyncio.create_task(captcha.create_captcha_verifier(ctx)())
+
+    # Wait for group notice to be sent.
+    for _ in range(40):
+        if group_messages:
+            break
+        await asyncio.sleep(0.05)
+
+    try:
+        # Assert 1: explicit group notification with step-by-step Web instructions & zero secret leak.
+        assert len(group_messages) == 1
+        _, text, kwargs = group_messages[0]
+        assert kwargs.get("feature") == "clanbattle"
+        assert "极验验证" in text
+        assert "https://manage.test/manage/selfservice/?tab=priconne" in text
+        assert "个人工具" in text
+        assert "validate" in text
+        assert "ch-mon-secret" not in text
+        assert "geetest_" not in text
+
+        row = await monitor_accounts.monitor_for(room)
+        assert row is not None and "个人工具" in row.reason
+
+        # Assert 2: Alice logs into Web with her C2C subject and sees & solves the group-subject challenge.
+        await env.login_qq("app-1", "openid-alice")
+        ov = await env.client.get("/manage/api/selfservice/priconne/overview")
+        assert ov.status_code == 200, ov.text
+        challenges = ov.json()["challenges"]
+        assert len(challenges) == 1
+        token = challenges[0]["token"]
+        assert challenges[0]["source"] == "qq"
+
+        submit = await env.client.post(
+            "/manage/api/selfservice/priconne/captcha/submit",
+            json={"token": token, "validate": "monitor-web-solved"},
+        )
+        assert submit.status_code == 200, submit.text
+
+        result = await asyncio.wait_for(verifier_task, timeout=5.0)
+        assert result == {
+            "challenge": "ch-mon-secret",
+            "gt_user_id": "uid-mon",
+            "validate": "monitor-web-solved",
+        }
+    finally:
+        if not verifier_task.done():
+            verifier_task.cancel()
+            try:
+                await verifier_task
+            except asyncio.CancelledError:
+                pass

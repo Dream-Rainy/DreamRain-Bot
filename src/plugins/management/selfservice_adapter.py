@@ -141,6 +141,19 @@ async def _resolve_subject(member) -> str:
         return await member.current_subject(db)
 
 
+async def _resolve_user_subjects(member) -> tuple[str, list[str]]:
+    async with identity.get_session() as db, db.begin():
+        primary = await member.current_subject(db)
+        linked = await identity.same_user_subjects(
+            db,
+            primary,
+            app_id=member.bot_id if member.adapter == "qq" and member.bot_id else None,
+            openid=member.platform_id if member.adapter == "qq" and member.platform_id else None,
+        )
+    subjects = list(dict.fromkeys([primary, *(s for s in (member.subject, *linked) if s)]))
+    return primary, subjects
+
+
 async def _resolve_lxns_identity(member):
     from arcade_helper.users import PlatformIdentity
     from src.qq_identity import arcade_owner
@@ -448,11 +461,11 @@ async def _priconne_overview(member) -> dict[str, Any]:
     from src.plugins.priconne import monitor_accounts as accounts
 
     _cleanup_runtime()
-    owner = await _resolve_subject(member)
+    owner, owners = await _resolve_user_subjects(member)
     # Snapshot job status before reading DB rows so "succeeded" is never paired with pre-commit accounts.
     job_snapshot = _serialize_priconne_job(_priconne_jobs.get(owner))
     items = await accounts.choices(owner)
-    challenges = await accounts.pending_challenges_for_owner(owner)
+    challenges = await accounts.pending_challenges_for_owner(owners)
     return {
         "accounts": [
             {
@@ -555,9 +568,9 @@ async def _priconne_captcha_submit(member, body: dict[str, Any]) -> dict[str, An
     validate = str(body.get("validate") or "").strip()
     if not token or not validate:
         raise HTTPException(422, "请填写验证码编号和 validate 结果")
-    owner = await _resolve_subject(member)
+    _, owners = await _resolve_user_subjects(member)
     try:
-        await accounts.answer_challenge(owner, None, token, validate)
+        await accounts.answer_challenge(owners, None, token, validate)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True, "message": "验证码已提交，请稍候查看结果。"}

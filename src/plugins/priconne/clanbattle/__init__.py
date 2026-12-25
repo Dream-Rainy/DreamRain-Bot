@@ -1910,13 +1910,62 @@ async def _import_registry(period_id):
         _imported_registry = True
 
 
+def _management_selfservice_priconne_url() -> str | None:
+    try:
+        from src.plugins import management
+
+        if (
+            management.config.management_web_enabled
+            and management.config.management_web_relay_url
+        ):
+            base = management.config.management_web_relay_url.rstrip("/")
+            return f"{base}/manage/selfservice/?tab=priconne"
+    except Exception:
+        pass
+    return None
+
+
+def _monitor_captcha_notice(bot, ttl: int) -> str:
+    bot_name = "官方 QQ Bot" if isinstance(bot, QQBot) else "OneBot"
+    web_url = _management_selfservice_priconne_url()
+    step_1 = (
+        f"1. 打开管理后台：{web_url}（首次使用请先注册账号并在「账号中心」绑定本人身份）"
+        if web_url
+        else "1. 打开管理后台网页（首次使用请先注册账号并在「账号中心」绑定本人身份）"
+    )
+    return (
+        f"出刀监控登录需要人工极验验证，请监控账号持有人在 {ttl} 秒内完成验证：\n"
+        "【方式一：管理后台网页过码（推荐，无需私聊）】\n"
+        f"{step_1}\n"
+        "2. 进入左侧「个人工具」→「公主连结会战」→「待处理极验验证码中心」\n"
+        "3. 点击「打开极验验证链接」完成拼图，复制返回的 validate 结果并粘贴提交\n"
+        "【方式二：Bot 好友私聊过码】\n"
+        f"在 {bot_name} 的好友私聊发送 /priconne.validate 获取链接并按提示提交验证结果"
+    )
+
+
 def _monitor_login_context(lease, bot):
+    from ..config import config as priconne_config
+
     async def waiting(_private_prompt):
         bot_name = "官方 QQ Bot" if isinstance(bot, QQBot) else "OneBot"
+        ttl = max(priconne_config.priconne_captcha_timeout, 1)
         await accounts.mark(
             lease,
-            f"等待监控账号持有人在 {bot_name} 的好友私聊发送 /priconne.validate 完成验证。",
+            f"等待监控账号持有人完成极验验证：请前往管理后台「个人工具 → 公主连结会战」提交验证码，或在 {bot_name} 好友私聊发送 /priconne.validate。",
         )
+        try:
+            await send_bound_group(
+                await _monitor_address(lease.room),
+                _monitor_captcha_notice(bot, ttl),
+                preferred=bot,
+                feature="clanbattle",
+            )
+        except Exception as exc:
+            logger.warning(
+                f"priconne monitor captcha notice failed, group={lease.room}: {type(exc).__name__}"
+            )
+
     return CaptchaContext(owner=lease.owner, scope=private_scope(bot), prompt=waiting)
 
 

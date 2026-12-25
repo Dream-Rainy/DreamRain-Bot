@@ -382,12 +382,12 @@ async def test_should_control_existing_captcha_mode_from_official_friend_chat(ma
     # Assert both the action receipt and the new status.
     assert replies == [
         "旧登录入口已切换为手动。\n"
-        "会战账号如需验证，请持有人在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
+        "会战账号如需验证，请持有人前往管理后台「个人工具 → 公主连结会战」提交验证码，或在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
     ]
     assert status == [
         "旧登录入口过码模式为手动。\n"
         "当前 Bot 有 0 项会战账号待本人验证。\n"
-        "会战账号如需验证，请持有人在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
+        "会战账号如需验证，请持有人前往管理后台「个人工具 → 公主连结会战」提交验证码，或在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
     ]
 
 
