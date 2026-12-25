@@ -6,8 +6,10 @@ from nonebot.rule import Rule
 
 from src.command_syntax import strip_command_start
 from src.plugin_routing import register_feature
+from src.plugins.platform_adapter import send_rendered
 from src.plugins.platform_adapter.identity import subjects_for_event
 from src.plugins.platform_adapter.sender import send_to_event
+from src.qq_markdown import HelpItem, render_help_markdown
 
 from .captcha import CaptchaContext, create_captcha_verifier, personal_verification_prompt, private_scope
 from . import monitor_accounts as accounts
@@ -55,24 +57,62 @@ account_matcher = on_message(priority=5, block=False, rule=Rule(account_command)
 register_feature(account_matcher, "clanbattle", native=True, command_match=is_account_command)
 
 
+def _login_help_markdown(*, group: bool) -> str:
+    return render_help_markdown(
+        "公主连结会战账号绑定帮助",
+        [
+            HelpItem("/web", "前往管理后台「个人工具 → 公主连结会战」绑定与过码（推荐）", auto_send=True),
+            HelpItem("/会战账号", "查看已绑定会战账号与默认账号（私聊）", auto_send=True),
+            HelpItem("/会战账号 默认 ", "切换默认会战账号（私聊）", label="/会战账号 默认 <账号编号>"),
+            HelpItem("/绑定账号 ", "好友私聊直接绑定账号密码", label="/绑定账号 <账号> <密码>"),
+            HelpItem("/priconne.validate", "查看或提交当前会话待处理极验验证码（私聊）", auto_send=True),
+        ],
+        group=group,
+        footer="官方私域 Bot 限制私聊时，推荐使用 /web 管理后台完成账号绑定与极验提交。",
+    )
+
+
+def _account_list_markdown(items, *, group: bool) -> str:
+    help_items = [
+        HelpItem(
+            f"/会战账号 默认 {item.ref}",
+            "当前默认" if item.preferred else "点击设为默认账号",
+            label=f"{item.ref} · {item.name or ('登录账号 ' + item.uid)}",
+            auto_send=True,
+        )
+        for item in items
+    ]
+    return render_help_markdown(
+        "已绑定会战账号",
+        help_items,
+        group=group,
+        footer="也可发送 /web 在管理后台「个人工具 → 公主连结会战」中管理。",
+    )
+
+
 @account_matcher.handle()
 async def account_action(bot: Bot, event: Event):
+    group = isinstance(event, GroupMessageCreateEvent)
+
     async def reply(message):
         await send_to_event(bot, event, message)
 
+    async def reply_help():
+        await send_rendered(bot, event, plain_text=HELP, markdown=_login_help_markdown(group=group))
+
     if not (isinstance(event, C2CMessageCreateEvent) or
             isinstance(event, PrivateMessageEvent) and event.sub_type == "friend"):
-        await reply(HELP)
+        await reply_help()
         return
     command, *args = strip_command_start(event.get_plaintext().strip()).split()
     member = await subjects_for_event(bot, event)
     scope = private_scope(bot)
     try:
         if command == "绑定账号帮助":
-            await reply(HELP)
+            await reply_help()
         elif command == "绑定账号":
             if len(args) != 2:
-                await reply(HELP)
+                await reply_help()
                 return
             data = {"platform": 2, "channel": 1, "account": args[0], "password": args[1]}
             ctx = CaptchaContext(owner=member.user, scope=scope, prompt=reply)
@@ -82,8 +122,17 @@ async def account_action(bot: Bot, event: Event):
         elif command == "会战账号":
             items = await accounts.choices(member.user)
             if not args:
+                if not items:
+                    await reply_help()
+                    return
                 names = [f"{item.ref}  {item.name or ('登录账号 ' + item.uid)}{'（默认）' if item.preferred else ''}" for item in items]
-                await reply("\n".join([*names, "发送【会战账号 默认 账号编号】选择默认账号。"]) if names else HELP)
+                plain = "\n".join([*names, "发送【会战账号 默认 账号编号】选择默认账号。"])
+                await send_rendered(
+                    bot,
+                    event,
+                    plain_text=plain,
+                    markdown=_account_list_markdown(items, group=group),
+                )
             elif len(args) == 2 and args[0] == "默认":
                 await accounts.select_default(member.user, args[1])
                 await reply("会战默认账号已更新。")

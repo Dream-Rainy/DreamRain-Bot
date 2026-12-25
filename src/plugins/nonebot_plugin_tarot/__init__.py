@@ -3,13 +3,14 @@ from nonebot.adapters import Bot, Event
 from nonebot.adapters.onebot.v11.event import GroupMessageEvent
 from nonebot.matcher import Matcher
 from nonebot.params import RegexGroup
-from nonebot.adapters.qq import C2CMessageCreateEvent
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.plugin import PluginMetadata
 
 from src.command_syntax import command_pattern
 from src.plugin_adapters.context import BOT_ADMIN
 from src.plugin_routing import register_feature
-from src.plugins.platform_adapter.sender import send_to_event
+from src.plugins.platform_adapter.sender import send_rendered, send_to_event
+from src.qq_markdown import HelpItem, render_help_markdown
 
 from .data_source import tarot_manager
 
@@ -40,12 +41,30 @@ chain_reply_switch = on_regex(
 register_feature(chain_reply_switch, "tarot", stateless=True)
 
 
+def _tarot_help_markdown(*, group: bool) -> str:
+    return render_help_markdown(
+        f"塔罗牌帮助（{__tarot_version__}）",
+        [
+            HelpItem("/占卜", "随机选取牌阵进行占卜", auto_send=True),
+            HelpItem("/塔罗牌", "得到单张塔罗牌回应", auto_send=True),
+        ],
+        group=group,
+        footer="管理员可使用「开启/关闭群聊转发」控制 OneBot 群聊合并转发模式。",
+    )
+
+
 @divine.handle()
 async def general_divine(bot: Bot, matcher: Matcher, event: Event):
     arg: str = event.get_plaintext()
 
     if "帮助" in arg[-2:]:
-        await matcher.finish(__tarot_usages__)
+        await send_rendered(
+            bot,
+            event,
+            plain_text=__tarot_usages__,
+            markdown=_tarot_help_markdown(group=isinstance(event, GroupMessageCreateEvent)),
+        )
+        await matcher.finish()
 
     await tarot_manager.divine(bot, matcher, event)
 
@@ -55,7 +74,13 @@ async def _(bot: Bot, matcher: Matcher, event: Event):
     arg: str = event.get_plaintext()
 
     if "帮助" in arg[-2:]:
-        await matcher.finish(__tarot_usages__)
+        await send_rendered(
+            bot,
+            event,
+            plain_text=__tarot_usages__,
+            markdown=_tarot_help_markdown(group=isinstance(event, GroupMessageCreateEvent)),
+        )
+        await matcher.finish()
 
     msg = await tarot_manager.onetime_divine()
     await send_to_event(bot, event, msg)

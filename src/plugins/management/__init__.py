@@ -88,6 +88,9 @@ async def show_global_help(bot: Bot, event: Event):
         "公主连结会战：/自动报刀帮助\n"
         "公主连结竞技场：/竞技场帮助\n"
         "环奈笔记日历：/环奈笔记帮助\n"
+        "自动清日常：/#帮助\n"
+        "今日运势：/今日运势帮助\n"
+        "塔罗牌占卜：/塔罗牌 帮助\n"
         "OpenID 身份：/openid"
     )
     markdown = render_help_markdown(
@@ -102,6 +105,9 @@ async def show_global_help(bot: Bot, event: Event):
             HelpItem("/自动报刀帮助", "公主连结公会战报刀与监控", auto_send=True),
             HelpItem("/竞技场帮助", "公主连结竞技场查询与订阅", auto_send=True),
             HelpItem("/环奈笔记帮助", "公主连结角色资料与活动日历", auto_send=True),
+            HelpItem("/#帮助", "公主连结自动清日常", auto_send=True),
+            HelpItem("/今日运势帮助", "今日运势与抽签主题", auto_send=True),
+            HelpItem("/塔罗牌 帮助", "塔罗牌单抽与牌阵占卜", auto_send=True),
             HelpItem("/openid", "查看 OpenID 身份与绑定方式", auto_send=True),
         ],
         group=isinstance(event, GroupMessageCreateEvent),
@@ -119,17 +125,36 @@ async def notify_permissions_invalidated(subject_uuid: str | None = None) -> Non
 @command.handle()
 async def open_management(bot: Bot, event: Event, args: Message = CommandArg()):
     if not config.management_web_enabled:
-        message = "管理后台尚未启用。"
-    elif not config.management_web_relay_url:
-        message = "请配置 management_web_relay_url。"
-    else:
-        message = (
-            "管理后台已升级为独立账号登录：\n"
-            f"{_entry_url()}\n"
-            "首次使用请先在网页注册账号，在「账号中心」生成绑定码后，于群聊或私聊发送：\n"
-            "/web bind <验证码>"
+        await send_to_event(bot, event, "管理后台尚未启用。")
+        await command.finish()
+    if not config.management_web_relay_url:
+        await send_to_event(bot, event, "请配置 management_web_relay_url。")
+        await command.finish()
+
+    entry = _entry_url()
+    message = (
+        "管理后台已升级为独立账号登录：\n"
+        f"{entry}\n"
+        "首次使用请先在网页注册账号，在「账号中心」生成绑定码后，于群聊或私聊发送：\n"
+        "/web bind <验证码>"
+    )
+    if isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent)):
+        markdown = render_help_markdown(
+            "管理后台入口",
+            [
+                HelpItem("/web bind ", "绑定当前身份", label="/web bind <验证码>"),
+                HelpItem("/web status", "查看当前身份绑定状态", auto_send=True),
+                HelpItem("/web help", "查看全部 /web 指令", auto_send=True),
+            ],
+            group=isinstance(event, GroupMessageCreateEvent),
+            intro=(
+                f"管理后台已升级为独立账号登录：{entry}\n"
+                "首次使用请先在网页注册账号，在「账号中心」生成绑定码后发送绑定指令。"
+            ),
         )
-    await send_to_event(bot, event, message)
+        await send_rendered(bot, event, plain_text=message, markdown=markdown)
+    else:
+        await send_to_event(bot, event, message)
     await command.finish()
 
 

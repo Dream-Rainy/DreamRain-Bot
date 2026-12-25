@@ -49,6 +49,35 @@ def _search_help(*, official: bool = False) -> str:
     )
 
 
+def _search_help_markdown(*, official: bool = False, group: bool = False) -> str:
+    if official:
+        return render_help_markdown(
+            "搜索诊断命令（只读）",
+            [
+                HelpItem("/admin.search pending", "查看待审核搜索候选", auto_send=True),
+                HelpItem("/admin.search show ", "查看搜索记录详情", label="/admin.search show <编号>"),
+                HelpItem("/admin.search embedding status", "查看 Embedding 缓存状态", auto_send=True),
+            ],
+            group=group,
+            intro="官方私聊只开放只读搜索诊断。",
+        )
+    return render_help_markdown(
+        "搜索审核与诊断命令",
+        [
+            HelpItem("/admin.search pending", "查看待审核搜索候选", auto_send=True),
+            HelpItem("/admin.search show ", "查看搜索记录详情", label="/admin.search show <编号>"),
+            HelpItem("/admin.search submit ", "将旧搜索记录转为新版待审请求", label="/admin.search submit <编号>"),
+            HelpItem("/admin.alias pending", "查看新版别名待审队列", auto_send=True),
+            HelpItem("/admin.alias show ", "查看别名请求详情", label="/admin.alias show <请求ID>"),
+            HelpItem("/admin.search export accepted", "导出已通过搜索候选", auto_send=True),
+            HelpItem("/admin.search import ", "导入 JSONL 候选文件", label="/admin.search import <JSONL路径>"),
+            HelpItem("/admin.search embedding status", "查看 Embedding 缓存状态", auto_send=True),
+            HelpItem("/admin.search embedding rebuild ", "重建指定游戏 Embedding 缓存", label="/admin.search embedding rebuild <game>"),
+        ],
+        group=group,
+    )
+
+
 def _parse_limit(value: str | None, default: int = 10) -> int:
     if not value:
         return default
@@ -192,17 +221,32 @@ def register_admin_commands(admin_group) -> None:
     @search_cmd.handle()
     async def _search(bot: Bot, event: Event, args: Message = CommandArg()):
         official = isinstance(event, C2CMessageCreateEvent)
+        official_any = isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent))
+        group = isinstance(event, GroupMessageCreateEvent)
+
+        async def _finish_search_help(*, readonly: bool):
+            plain = _search_help(official=readonly)
+            if official_any:
+                await send_rendered(
+                    bot,
+                    event,
+                    plain_text=plain,
+                    markdown=_search_help_markdown(official=readonly, group=group),
+                )
+                await search_cmd.finish()
+            await search_cmd.finish(plain)
+
         text = args.extract_plain_text().strip()
         parts = text.split()
         if not parts:
-            await search_cmd.finish(_search_help(official=official))
+            await _finish_search_help(readonly=official)
 
         action = parts[0].lower()
         if official and not (
             action in {"pending", "show"}
             or (action == "embedding" and [part.lower() for part in parts[1:]] in ([], ["status"]))
         ):
-            await search_cmd.finish(_search_help(official=True))
+            await _finish_search_help(readonly=True)
         try:
             if action == "pending":
                 limit = _parse_limit(parts[1] if len(parts) > 1 else None)
@@ -292,4 +336,4 @@ def register_admin_commands(admin_group) -> None:
         except ValueError as exc:
             await search_cmd.finish(str(exc))
 
-        await search_cmd.finish(_search_help(official=official))
+        await _finish_search_help(readonly=official)

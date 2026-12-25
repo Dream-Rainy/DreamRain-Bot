@@ -22,6 +22,7 @@ from src.request_timing import timed_stage
 
 _IMAGE_TYPES = {"image", "file_image"}
 _TEXT_TYPES = {"text", "emoji", "mention_user", "mention_everyone", "mention_channel"}
+_MARKDOWN_TYPES = {"markdown"}
 _EXTRAS = {"reference", "keyboard"}
 _MAX_BYTES = 10 * 1024 * 1024
 _API_STAGES = {"post_group_files": "qq_upload", "post_group_messages": "qq_submit"}
@@ -181,9 +182,10 @@ async def _send(bot, send, target, message, *args, group=False, **kwargs):
     kinds = {part.type for part in message}
     group_mention = group and "mention_user" in kinds
     mixed_images = bool(kinds & _IMAGE_TYPES) and (
-        bool(kinds & _TEXT_TYPES) or sum(part.type in _IMAGE_TYPES for part in message) >= 2
+        bool(kinds & (_TEXT_TYPES | _MARKDOWN_TYPES))
+        or sum(part.type in _IMAGE_TYPES for part in message) >= 2
     )
-    if not (group_mention or mixed_images) or kinds - (_IMAGE_TYPES | _TEXT_TYPES | _EXTRAS):
+    if not (group_mention or mixed_images) or kinds - (_IMAGE_TYPES | _TEXT_TYPES | _MARKDOWN_TYPES | _EXTRAS):
         return await send(target, message, *args, **kwargs)
 
     async with AsyncExitStack() as cleanup:
@@ -205,6 +207,11 @@ async def _send(bot, send, target, message, *args, group=False, **kwargs):
                 lines.append(f"\n\n![图片]({url})\n\n")
             elif part.type == "text":
                 lines.append(markdown_text(part.data["text"]))
+            elif part.type == "markdown":
+                md = part.data.get("markdown")
+                content = md.content if hasattr(md, "content") else (md.get("content") if isinstance(md, dict) else "")
+                if content:
+                    lines.append(str(content))
             elif part.type == "mention_user":
                 member = escape(part.data["user_id"], quote=True)
                 lines.append(f'<qqbot-at-user id="{member}" />')

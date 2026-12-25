@@ -374,7 +374,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
 
     mgr = get_permission_manager()
     sub = parts[0].lower()
-    if official_c2c and sub not in {"list", "glob", "g", "matchers", "level", "user", "blacklist", "whitelist", "cap"}:
+    if official_c2c and sub in {"on", "off", "reload", "clear", "wl"}:
         await _cmd.finish("官方好友私聊支持用户权限与远程群权限（list/glob）。当前群内开关请在目标群操作。")
 
     if sub == "reload":
@@ -778,4 +778,13 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
             await _cmd.finish(f"已撤销 {target} 的全局能力 {cap_norm}")
         await _cmd.finish(usage)
 
-    await _cmd.finish(_help(official))
+    plain = _help(official_c2c)
+    if official_c2c or official_group:
+        await send_rendered(
+            bot,
+            event,
+            plain_text=plain,
+            markdown=_help_markdown(official=official_c2c, group=official_group),
+        )
+        await _cmd.finish()
+    await _cmd.finish(plain)

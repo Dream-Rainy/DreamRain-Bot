@@ -93,7 +93,8 @@ async def test_bare_event_and_admin_parent_commands_on_qq(
 
     # Assert
     assert len(requests) == 2, requests
-    assert "赛事已暂停" in requests[0][1]["content"]
+    assert requests[0][1]["msg_type"] == 2
+    assert "赛事已暂停" in requests[0][1]["markdown"]["content"]
     admin_body = requests[1][1]
     assert admin_body["msg_type"] == 2, admin_body
     tag_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(admin_body["markdown"]["content"])]
@@ -211,3 +212,233 @@ async def test_help_remains_plain_text_on_onebot(app, loaded_chiffon_bot, monkey
     assert "<qqbot-cmd-" not in sent_texts[0]
     assert "/arcade.help" in sent_texts[1]
     assert "<qqbot-cmd-" not in sent_texts[1]
+
+
+async def test_perm_unknown_subcommand_and_management_entry_clickable_on_qq(
+    app, seeded_song_db, qq_transport, monkeypatch
+):
+    # Arrange
+    bot, requests = qq_transport
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:000123"})
+    management = load_nonebot_plugin("src.plugins.management", "management")
+    monkeypatch.setattr(management.module.config, "management_web_enabled", True)
+    monkeypatch.setattr(management.module.config, "management_web_relay_url", "https://manage.example")
+    from src.plugins.permission_admin import _cmd as perm_cmd
+
+    # Act: unknown /perm subcommand (previously raised NameError) + /管理后台 + /help
+    async with app.test_matcher([perm_cmd, *list(management.matcher)]) as ctx:
+        ctx.receive_event(bot, qq_message(False, "/perm unknown_action"))
+        ctx.receive_event(bot, qq_message(True, "/管理后台"))
+        ctx.receive_event(bot, qq_message(True, "/help"))
+
+    # Assert
+    assert len(requests) == 3, requests
+    assert requests[0][1]["msg_type"] == 2
+    perm_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[0][1]["markdown"]["content"])]
+    assert any(cmd.startswith("/perm list") for cmd in perm_cmds)
+
+    assert requests[1][1]["msg_type"] == 2
+    mgmt_md = requests[1][1]["markdown"]["content"]
+    assert "https://manage.example/manage/" in mgmt_md
+    mgmt_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(mgmt_md)]
+    assert "/web bind " in mgmt_cmds
+    assert "/web status" in mgmt_cmds
+
+    help_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[2][1]["markdown"]["content"])]
+    assert "/#帮助" in help_cmds
+    assert "/今日运势帮助" in help_cmds
+    assert "/塔罗牌 帮助" in help_cmds
+
+
+async def test_openid_admin_search_alias_and_event_clickable_on_qq(
+    app, loaded_chiffon_bot, loaded_openid, uuid_storage, qq_transport, monkeypatch
+):
+    # Arrange
+    bot, requests = qq_transport
+    monkeypatch.setattr(bot.config, "superusers", {f"qq:{bot.self_id}:000123"})
+
+    # Act
+    async with app.test_matcher([*loaded_openid.matcher, *loaded_chiffon_bot.matcher]) as ctx:
+        ctx.receive_event(bot, qq_message(True, "/openid"))
+        ctx.receive_event(bot, qq_message(True, "/openid unknown_sub"))
+        ctx.receive_event(bot, qq_message(False, "/admin.search"))
+        ctx.receive_event(bot, qq_message(True, "/arcade.alias"))
+        ctx.receive_event(bot, qq_message(False, "/admin.alias"))
+        ctx.receive_event(bot, qq_message(True, "/event"))
+
+    # Assert
+    assert len(requests) == 6, requests
+    for idx, (_, body) in enumerate(requests):
+        assert body["msg_type"] == 2, (idx, body)
+
+    openid_md = requests[0][1]["markdown"]["content"]
+    assert '["test-app","group","group-007","member-A"]' in openid_md
+    openid_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(openid_md)]
+    assert "/openid uuid" in openid_cmds
+    assert "/openid status" in openid_cmds
+
+    openid_err_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[1][1]["markdown"]["content"])]
+    assert "/openid" in openid_err_cmds
+    assert "/openid link " in openid_err_cmds
+
+    search_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[2][1]["markdown"]["content"])]
+    assert "/admin.search pending" in search_cmds
+    assert "/admin.search embedding status" in search_cmds
+
+    arcade_alias_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[3][1]["markdown"]["content"])]
+    assert "/arcade.alias add " in arcade_alias_cmds
+
+    admin_alias_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[4][1]["markdown"]["content"])]
+    assert "/admin.alias pending" in admin_alias_cmds
+    assert "/admin.alias sync " in admin_alias_cmds
+
+    event_md = requests[5][1]["markdown"]["content"]
+    assert "赛事已暂停" in event_md
+    event_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(event_md)]
+    assert "/tour help" in event_cmds
+
+
+async def test_arcade_structured_lists_and_maipic_candidates_clickable_on_qq(
+    app, loaded_chiffon_bot, qq_transport, monkeypatch
+):
+    # Arrange
+    from types import SimpleNamespace
+    from arcade_helper.search import MatchType, SongQueryResult
+    from src.plugins.chiffon_bot.app.commands import arcade as arcade_cmd
+
+    bot, requests = qq_transport
+
+    # 1. /arcade.list
+    monkeypatch.setattr(
+        arcade_cmd.lxns_client.data.catalog.arcade_songs,
+        "sites",
+        lambda: _async_value([{"gameCode": "sdvx"}, {"gameCode": "ongeki"}]),
+    )
+    # 2. /arcade.artist
+    fake_songs = {
+        101: SimpleNamespace(title="Song Alpha", artist="t+pazolite"),
+        102: SimpleNamespace(title="Song Beta", artist="t+pazolite"),
+    }
+    monkeypatch.setattr(
+        arcade_cmd.lxns_client.catalog,
+        "load_search_songs",
+        lambda game_code: _async_value(fake_songs),
+    )
+
+    # Act: /arcade.list and /arcade.artist via real matchers
+    async with app.test_matcher(list(loaded_chiffon_bot.matcher)) as ctx:
+        ctx.receive_event(bot, qq_message(True, "/arcade.list"))
+        ctx.receive_event(bot, qq_message(True, "/arcade.artist sdvx t+pazolite"))
+
+    # Assert matcher responses
+    assert len(requests) == 2, requests
+    assert requests[0][1]["msg_type"] == 2
+    list_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[0][1]["markdown"]["content"])]
+    assert "/arcade.song sdvx " in list_cmds
+    assert "/arcade.song ongeki " in list_cmds
+
+    assert requests[1][1]["msg_type"] == 2
+    artist_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(requests[1][1]["markdown"]["content"])]
+    assert "/arcade.song sdvx 101" in artist_cmds
+    assert "/arcade.song sdvx 102" in artist_cmds
+
+    # 3. build_arcade_song_response multi-result Markdown
+    multi = await arcade_cmd.build_arcade_song_response(
+        "sdvx",
+        [
+            SongQueryResult(
+                song_id=101,
+                title="Song Alpha",
+                match_type=MatchType.FUZZY_TITLE,
+                match_score=88.0,
+                matched_text="Song Alpha",
+                song_data=SimpleNamespace(artist="t+pazolite", catalog_only=False),
+            ),
+            SongQueryResult(
+                song_id=102,
+                title="Song Beta",
+                match_type=MatchType.FUZZY_TITLE,
+                match_score=80.0,
+                matched_text="Song Beta",
+                song_data=SimpleNamespace(artist="t+pazolite", catalog_only=True),
+            ),
+        ],
+        message_id=1,
+    )
+    assert multi.markdown is not None
+    multi_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(multi.markdown)]
+    assert "/arcade.song sdvx 101" in multi_cmds
+    assert "/arcade.song sdvx catalog:102" in multi_cmds
+
+
+async def _async_value(value):
+    return value
+
+
+async def test_priconne_login_arena_autopcr_tarot_fortune_clickable_on_qq(
+    app, arena_storage, seeded_song_db, qq_transport, monkeypatch
+):
+    # Arrange
+    bot, requests = qq_transport
+    pcrjjc = load_nonebot_plugin("src.plugins.nonebot_plugin_pcrjjc", "nonebot_plugin_pcrjjc")
+    autopcr = load_nonebot_plugin("src.plugins.autopcr", "autopcr")
+    tarot = load_nonebot_plugin("src.plugins.nonebot_plugin_tarot", "nonebot_plugin_tarot")
+    fortune = load_nonebot_plugin("src.plugins.nonebot_plugin_fortune", "nonebot_plugin_fortune")
+    from pathlib import Path
+    import matplotlib
+    from src.plugins.nonebot_plugin_pcrjjc import text2img
+    from src.plugins.priconne import login as pcr_login
+
+    dejavu_font = str(Path(matplotlib.get_data_path()) / "fonts/ttf/DejaVuSans.ttf")
+    monkeypatch.setattr(text2img, "font_path", dejavu_font)
+    monkeypatch.delenv("IMAGE_SOURCE", raising=False)
+    monkeypatch.delenv("VCS_REF", raising=False)
+
+    # Act
+    matchers = [
+        pcr_login.account_matcher,
+        *list(pcrjjc.matcher),
+        *list(autopcr.matcher),
+        *list(tarot.matcher),
+        *list(fortune.matcher),
+    ]
+    async with app.test_matcher(matchers) as ctx:
+        ctx.receive_event(bot, qq_message(True, "/绑定账号帮助"))
+        ctx.receive_event(bot, qq_message(True, "/竞技场帮助"))
+        ctx.receive_event(bot, qq_message(True, "/#帮助"))
+        ctx.receive_event(bot, qq_message(True, "/塔罗牌 帮助"))
+        ctx.receive_event(bot, qq_message(True, "/今日运势帮助"))
+        ctx.receive_event(bot, qq_message(True, "/主题列表"))
+
+    # Assert
+    messages = [body for path, body in requests if path.endswith("/messages")]
+    assert len(messages) == 6, messages
+    for idx, body in enumerate(messages):
+        assert body["msg_type"] == 2, (idx, body)
+
+    login_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(messages[0]["markdown"]["content"])]
+    assert "/web" in login_cmds
+    assert "/会战账号" in login_cmds
+
+    arena_md = messages[1]["markdown"]["content"]
+    assert "qqbot-media://image/" in arena_md
+    arena_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(arena_md)]
+    assert "/竞技场查询" in arena_cmds
+    assert "/竞技场订阅状态" in arena_cmds
+    assert "/竞技场绑定 " in arena_cmds
+
+    autopcr_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(messages[2]["markdown"]["content"])]
+    assert "#配置日常" in autopcr_cmds
+    assert "#清日常" in autopcr_cmds
+    assert "#卡池" in autopcr_cmds
+
+    tarot_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(messages[3]["markdown"]["content"])]
+    assert "/占卜" in tarot_cmds
+    assert "/塔罗牌" in tarot_cmds
+
+    fortune_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(messages[4]["markdown"]["content"])]
+    assert "/今日运势" in fortune_cmds
+    assert "/主题列表" in fortune_cmds
+
+    theme_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(messages[5]["markdown"]["content"])]
+    assert any(cmd.endswith("抽签") for cmd in theme_cmds), theme_cmds

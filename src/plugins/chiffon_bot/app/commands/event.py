@@ -228,10 +228,23 @@ async def query_event_rank(event_name: str, event: BotEvent, send_func, finish_f
 
 
 def register_suspended_event_commands(event_group):
+    from nonebot.adapters import Event
+    from nonebot.adapters.qq import GroupMessageCreateEvent
     from src.command_syntax import bare_command_matcher
+    from src.qq_markdown import HelpItem, render_help_markdown
 
-    async def paused():
-        await finish_with(BotResponse(text="赛事已暂停，历届队伍和成绩已保留。"))
+    async def paused(event: Event):
+        text = "赛事已暂停，历届队伍和成绩已保留。"
+        markdown = render_help_markdown(
+            "旧版赛事系统已暂停",
+            [
+                HelpItem("/tour help", "查看新版通用赛事系统帮助", auto_send=True),
+                HelpItem("/tour list", "查看当前可见赛事", auto_send=True),
+            ],
+            group=isinstance(event, GroupMessageCreateEvent),
+            intro=text,
+        )
+        await finish_with(BotResponse(text=text, markdown=markdown))
 
     bare = bare_command_matcher("event")
     register_feature(bare, "events", native=True)

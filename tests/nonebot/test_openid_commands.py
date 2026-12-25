@@ -29,7 +29,9 @@ async def test_openid_returns_the_authenticated_scoped_identity(app, qq_transpor
     async with app.test_matcher(list(loaded_openid.matcher)) as ctx:
         ctx.receive_event(bot, qq_message(group, "/openid"))
     assert len(sent) == 1
-    assert expected <= set(sent[0][1]["content"].splitlines())
+    body = sent[0][1]
+    text = body["markdown"]["content"] if body.get("msg_type") == 2 else body["content"]
+    assert expected <= set(text.splitlines())
 
 
 async def test_account_list_uses_the_verified_binding_from_a_private_message(uuid_storage, app, qq_transport, loaded_chiffon_bot, loaded_openid, seeded_song_db):
@@ -240,7 +242,11 @@ async def test_openid_survives_a_group_disable_and_keeps_group_permissions(
             ctx.receive_event(bot, full_group(text, number))
 
     # Assert the identity reply and the scoped binding result both come from the official Bot.
-    replies = [(path, body["content"]) for path, body in sent if path.endswith("/messages")]
+    replies = [
+        (path, body["markdown"]["content"] if body.get("msg_type") == 2 else body["content"])
+        for path, body in sent
+        if path.endswith("/messages")
+    ]
     assert [path for path, _ in replies] == ["/v2/groups/group-007/messages"] * 2
     identity_reply, group_reply = [text for _, text in replies]
     assert {"group_openid group-007", "member_openid member-A"} <= set(identity_reply.splitlines())

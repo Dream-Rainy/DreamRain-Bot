@@ -112,9 +112,16 @@ def register_game_commands(
         if not query:
             await alias_cmd.finish(f"请输入要查询的歌曲名或 ID，例如：/{gc}.alias 1")
 
-        from .alias import alias_query_text
-        from ...shared.bot_response import BotResponse
-        await finish_with(BotResponse(text=await alias_query_text(gc, query), reply_to=get_message_id(event)))
+        from .alias import alias_query_response
+        await finish_with(
+            await alias_query_response(
+                gc,
+                query,
+                group=isinstance(event, GroupMessageCreateEvent),
+                alias_command=f"/{command_group}.alias",
+                reply_to=get_message_id(event),
+            )
+        )
 
     # ── random ────────────────────────────────────────────────────────────
     random_cmd = group.command("random", force_whitespace=True)
