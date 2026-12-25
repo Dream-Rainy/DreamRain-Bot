@@ -16,7 +16,6 @@ from nonebot.adapters.qq.models.qq import GroupMemberAuthor
 from nonebot.message import event_preprocessor
 
 from src.command_syntax import command_start, strip_command_start
-from src.qq_group_members import mark_group_members_absent, record_observed_member
 from src.qq_identity import record_group_presence, store_ready
 from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter, GroupMessageEvent, PrivateMessageEvent
 
@@ -91,6 +90,8 @@ async def observe_group_robot_membership(bot: Bot, event: GroupAddRobotEvent | G
             observed_at=int(event.timestamp.timestamp() * 1_000_000),
         )
     if not present:
+        from src.qq_group_members import mark_group_members_absent
+
         await mark_group_members_absent(bot.self_id, event.group_openid)
 
 
@@ -105,6 +106,8 @@ async def observe_group_member_activity(
         | InteractionCreateEvent
     ),
 ):
+    from src.qq_group_members import record_observed_member
+
     if isinstance(event, (GroupMessageCreateEvent, GroupAtMessageCreateEvent)):
         group_openid = getattr(event, "group_openid", None)
         author = getattr(event, "author", None)
