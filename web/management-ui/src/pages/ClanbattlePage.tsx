@@ -567,9 +567,21 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
                     </Tag>
                   ),
                 },
-                { title: "目标", render: (_, item) => `${item.boss}王${item.lap ? ` · ${item.lap}周目` : ""}` },
-                { title: "成员", dataIndex: "name", render: (v: string, item: any) => v || item.qq || "—" },
-                { title: "留言 / 状态", render: (_, item) => [item.text, item.status].filter(Boolean).join(" · ") || "—" },
+                {
+                  title: "目标",
+                  render: (_, item) =>
+                    `${item.boss}王${item.kind === "subscribe" && item.value ? ` · ${item.value}周目` : ""}`,
+                },
+                {
+                  title: "成员",
+                  dataIndex: "display_name",
+                  render: (v: string, item: any) => v || item.name || item.qq || "—",
+                },
+                {
+                  title: "留言 / 状态",
+                  render: (_, item) =>
+                    [item.description || item.text, item.status].filter(Boolean).join(" · ") || "—",
+                },
                 {
                   title: "操作",
                   key: "action",
@@ -969,8 +981,8 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           showIcon
           message="关闭普通播报仍会继续采集数据；监控群默认接收期末档线提醒。"
         />
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+          <div style={{ minWidth: 0 }}>
             <Text strong>普通监控播报</Text>
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
@@ -984,8 +996,8 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
             onChange={(checked) => setSettingsDraft((s) => ({ ...s, broadcast: checked }))}
           />
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+          <div style={{ minWidth: 0 }}>
             <Text strong>期末档线订阅</Text>
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
@@ -1215,7 +1227,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
         <Spin spinning={recordLoading}>
           {recordDetail?.record ? (
             <Space direction="vertical" size={16} style={{ width: "100%" }}>
-              <Descriptions size="small" column={2} bordered>
+              <Descriptions size="small" column={{ xs: 1, sm: 2 }} bordered>
                 <Descriptions.Item label="结算时间">
                   {recordDetail.record.time_text}
                 </Descriptions.Item>

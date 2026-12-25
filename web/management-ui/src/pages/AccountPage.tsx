@@ -385,7 +385,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                     message="机器人已核验候补身份，请确认是否为本人"
                     description={
                       <Space direction="vertical" size={10} style={{ width: "100%", marginTop: 8 }}>
-                        <Descriptions size="small" column={2} bordered>
+                        <Descriptions size="small" column={{ xs: 1, sm: 2 }} bordered>
                           <Descriptions.Item label="适配器">
                             {bindState.candidate.adapter || "—"}
                           </Descriptions.Item>
@@ -399,7 +399,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                             {bindState.candidate.legacy_qq || "—"}
                           </Descriptions.Item>
                         </Descriptions>
-                        <Space>
+                        <Space wrap>
                           <Button
                             type="primary"
                             loading={confirmLoading}

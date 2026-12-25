@@ -60,6 +60,21 @@ function clone<T>(value: T): T {
   return value === undefined ? value : JSON.parse(JSON.stringify(value));
 }
 
+function parseRuleJson(
+  text: string,
+): { ok: true; value: Record<string, any> } | { ok: false; error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "JSON 语法尚未完整或有误" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "规则 JSON 顶层必须是对象（{ ... }）" };
+  }
+  return { ok: true, value: parsed as Record<string, any> };
+}
+
 function normalizeSpec(raw: any) {
   const base = raw && typeof raw === "object" ? clone(raw) : {};
   return {
@@ -101,6 +116,7 @@ export interface RuleSchemaEditorProps {
   schemaError?: string;
   value: any;
   onChange: (next: any) => void;
+  onJsonErrorChange?: (error: string) => void;
   template?: any;
   providers?: { provider_id: string; display_name?: string }[];
 }
@@ -108,6 +124,7 @@ export interface RuleSchemaEditorProps {
 export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   value,
   onChange,
+  onJsonErrorChange,
   template,
   providers = [],
 }) => {
@@ -137,6 +154,10 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
       setJsonError("");
     }
   }, [value, mode]);
+
+  useEffect(() => {
+    onJsonErrorChange?.(jsonError);
+  }, [jsonError, onJsonErrorChange]);
 
   useEffect(() => {
     if (tracks.length && !tracks.some((t) => t.track_id === poolTrackId)) {
@@ -307,14 +328,14 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
       setMode("json");
       return;
     }
-    try {
-      const parsed = JSON.parse(jsonText);
-      setJsonError("");
-      onChange(parsed);
-      setMode("guided");
-    } catch {
-      setJsonError("JSON 格式有误，请修正后再切换到可视化向导。");
+    const parsed = parseRuleJson(jsonText);
+    if (!parsed.ok) {
+      setJsonError(`${parsed.error}，请修正后再切换到可视化向导。`);
+      return;
     }
+    setJsonError("");
+    onChange(parsed.value);
+    setMode("guided");
   };
 
   // Helper: variables available in formula for a given game & optional component index
@@ -951,11 +972,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                           </Space>
                           <Row gutter={[8, 8]}>
                             {Object.entries<number>(comp.mapping || {}).map(([k, v], mIdx) => (
-                              <Col xs={12} sm={8} md={6} key={mIdx}>
+                              <Col xs={24} sm={12} md={8} key={mIdx}>
                                 <Space.Compact style={{ width: "100%" }}>
                                   <Input
                                     size="small"
-                                    style={{ width: "50%" }}
+                                    style={{ flex: 1, minWidth: 0 }}
                                     value={k}
                                     placeholder="选项"
                                     onChange={(e) =>
@@ -972,7 +993,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                   />
                                   <InputNumber
                                     size="small"
-                                    style={{ width: "50%" }}
+                                    style={{ flex: 1, minWidth: 0 }}
                                     value={v}
                                     placeholder="得分"
                                     onChange={(nv) =>
@@ -987,6 +1008,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                   <Button
                                     size="small"
                                     danger
+                                    style={{ flex: "none" }}
                                     icon={<DeleteOutlined />}
                                     onClick={() =>
                                       updateActiveGame((g) => {
@@ -1384,7 +1406,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       <Space.Compact key={tIdx} style={{ width: "100%" }}>
                         <Input
                           size="small"
-                          style={{ width: "40%" }}
+                          style={{ flex: "0 1 40%", minWidth: 0 }}
                           value={k}
                           placeholder="指标名如 score"
                           onChange={(e) =>
@@ -1399,7 +1421,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                         />
                         <Input
                           size="small"
-                          style={{ width: "60%" }}
+                          style={{ flex: 1, minWidth: 0 }}
                           className="dr-mono"
                           value={expr}
                           placeholder="公式如 score"
@@ -1415,6 +1437,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                         <Button
                           size="small"
                           danger
+                          style={{ flex: "none" }}
                           icon={<DeleteOutlined />}
                           onClick={() =>
                             updateActiveGame((g) => {
@@ -2460,12 +2483,14 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
           {mode === "json" ? (
             <Button
               onClick={() => {
-                try {
-                  setJsonText(JSON.stringify(JSON.parse(jsonText), null, 2));
-                  setJsonError("");
-                } catch {
-                  setJsonError("JSON 格式不正确");
+                const parsed = parseRuleJson(jsonText);
+                if (!parsed.ok) {
+                  setJsonError(parsed.error);
+                  return;
                 }
+                setJsonText(JSON.stringify(parsed.value, null, 2));
+                setJsonError("");
+                onChange(parsed.value);
               }}
             >
               格式化 JSON
@@ -2498,7 +2523,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 ? renderStepStages()
                 : renderStepLeaderboards()}
 
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <Button disabled={step === 0} onClick={() => setStep((s) => Math.max(0, s - 1))}>
               上一步
             </Button>
@@ -2519,11 +2544,12 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
           onChange={(e) => {
             const text = e.target.value;
             setJsonText(text);
-            try {
-              onChange(JSON.parse(text));
+            const parsed = parseRuleJson(text);
+            if (parsed.ok) {
+              onChange(parsed.value);
               setJsonError("");
-            } catch {
-              setJsonError("JSON 语法尚未完整或有误");
+            } else {
+              setJsonError(parsed.error);
             }
           }}
         />

@@ -606,3 +606,174 @@ async def test_should_return_rule_spec_json_schema_for_authorized_user_and_rejec
     assert detail_response.status_code == 200
     assert detail_response.json()["id"] == console.seeded.id
 
+
+async def test_should_allow_readonly_viewer_and_group_allowlist_on_web_and_provide_groups_to_event_manager(
+    console, monkeypatch
+):
+    import nonebot
+    from nonebot.adapters.qq import Bot as QQBot
+    from nonebot.adapters.qq.exception import ActionFailed
+    from src import platform_identity
+    from src.plugins.permission_admin import store
+    from src.plugins.platform_adapter import identity
+    from src.plugins.tournament.service import ActorContext
+    from src.qq_group_members import (
+        ObservedGroupMember,
+        clear_cache as clear_observed_cache,
+        record_observed_member,
+    )
+    from src.qq_identity import OfficialIdentity
+
+    clear_observed_cache()
+    # Arrange: identity & observed-member tables on the test SQLite engine
+    async with console.engine.begin() as connection:
+        for table in (
+            *platform_identity.TABLES,
+            *store.TABLES,
+            ObservedGroupMember.__table__,
+        ):
+            await connection.run_sync(table.create, checkfirst=True)
+    monkeypatch.setattr(identity, "get_session", console.sessions)
+
+    app_id = "app-tour"
+    group_allowed = "GROUP_OPENID_ALLOW_0001"
+    group_other = "GROUP_OPENID_OTHER_0002"
+    viewer_openid = "VIEWER_OPENID_000000000000000001"
+
+    class _RestrictedQQBot(QQBot):
+        def __init__(self, self_id: str):
+            self.self_id = self_id
+            self.adapter = SimpleNamespace(
+                get_name=lambda: "QQ",
+                config=SimpleNamespace(qq_is_sandbox=False),
+            )
+
+        async def get_group_member(self, *, group_openid: str, member_openid: str):
+            raise ActionFailed(SimpleNamespace(status_code=403, content=b'{"code":11253}'))
+
+        async def get_group_info(self, *, group_id: str):
+            raise ActionFailed(SimpleNamespace(status_code=403, content=b'{"code":11253}'))
+
+    fake_qq_bot = _RestrictedQQBot(app_id)
+    monkeypatch.setattr(nonebot, "get_bots", lambda: {app_id: fake_qq_bot})
+
+    async with identity.get_session() as db, db.begin():
+        viewer_subject = await identity.verified_user(
+            db, who=OfficialIdentity(app_id, viewer_openid, group_allowed)
+        )
+        await store.set_capability(db, "tournament.view", viewer_subject, enabled=True)
+
+    await record_observed_member(
+        app_id, group_allowed, viewer_openid, nickname="观测观众"
+    )
+
+    # Create three events: active public, active group-restricted (allowed), active group-restricted (other)
+    public_event = await console.runtime.tournaments.create_tournament(
+        ActorContext(user_id="1001"),
+        slug="public-cup",
+        name="公开赛",
+        visibility_mode="public",
+        rule_spec=_rule_payload(),
+    )
+    public_event = await console.runtime.tournaments.update_meta(
+        ActorContext(user_id="1001"),
+        public_event.id,
+        expected_version=public_event.rule_version,
+        status="active",
+    )
+
+    allowed_group_event = await console.runtime.tournaments.create_tournament(
+        ActorContext(user_id="1001"),
+        slug="group-allowed-cup",
+        name="群内赛",
+        visibility_mode="groups",
+        allowed_group_ids=[group_allowed],
+        rule_spec=_rule_payload(),
+    )
+    allowed_group_event = await console.runtime.tournaments.update_meta(
+        ActorContext(user_id="1001"),
+        allowed_group_event.id,
+        expected_version=allowed_group_event.rule_version,
+        status="active",
+    )
+
+    other_group_event = await console.runtime.tournaments.create_tournament(
+        ActorContext(user_id="1001"),
+        slug="group-other-cup",
+        name="他群赛",
+        visibility_mode="groups",
+        allowed_group_ids=[group_other],
+        rule_spec=_rule_payload(),
+    )
+    other_group_event = await console.runtime.tournaments.update_meta(
+        ActorContext(user_id="1001"),
+        other_group_event.id,
+        expected_version=other_group_event.rule_version,
+        status="active",
+    )
+
+    # Give user 4004 only per-event manage_event (no superuser, no global tournament.admin)
+    await console.runtime.tournaments.upsert_member(
+        ActorContext(user_id="1001"),
+        public_event.id,
+        target_user_id="4004",
+        role_preset="owner",
+    )
+
+    # Act 1: Web viewer with group_id=None (no tournament member role)
+    viewer_member = console.portal.sessions.issue(
+        platform_id=viewer_openid,
+        adapter="qq",
+        label="观测观众",
+        bot_id=app_id,
+        group_id=None,
+        subject=viewer_subject,
+        legacy_qq=None,
+    )
+    console.client.headers["Authorization"] = f"Bearer {viewer_member.key}"
+
+    viewer_list = await console.client.get("/manage/api/tournament/list")
+    public_detail = await console.client.get(
+        "/manage/api/tournament/detail", params={"id": public_event.id}
+    )
+    allowed_detail = await console.client.get(
+        "/manage/api/tournament/detail", params={"id": allowed_group_event.id}
+    )
+    allowed_board = await console.client.get(
+        "/manage/api/tournament/leaderboard",
+        params={"id": allowed_group_event.id, "leaderboard": "individual"},
+    )
+    other_detail = await console.client.get(
+        "/manage/api/tournament/detail", params={"id": other_group_event.id}
+    )
+    draft_detail = await console.client.get(
+        "/manage/api/tournament/detail", params={"id": console.seeded.id}
+    )
+
+    # Act 2: Per-event manager (4004) without global tournament.admin fetches list
+    console.login(4004, group=None)
+    manager_list = await console.client.get("/manage/api/tournament/list")
+
+    # Assert
+    assert viewer_list.status_code == 200, viewer_list.text
+    visible_slugs = {item["slug"] for item in viewer_list.json()["items"]}
+    assert visible_slugs == {"public-cup", "group-allowed-cup"}
+
+    assert public_detail.status_code == 200, public_detail.text
+    assert public_detail.json()["permissions"] == []
+    assert public_detail.json()["slug"] == "public-cup"
+
+    assert allowed_detail.status_code == 200, allowed_detail.text
+    assert allowed_detail.json()["permissions"] == []
+    assert allowed_detail.json()["slug"] == "group-allowed-cup"
+
+    assert allowed_board.status_code == 200, allowed_board.text
+    assert allowed_board.json()["leaderboard"]["leaderboard_id"] == "individual"
+
+    assert other_detail.status_code == 403
+    assert draft_detail.status_code == 403
+
+    assert manager_list.status_code == 200, manager_list.text
+    manager_groups = manager_list.json()["groups"]
+    assert any(g.get("group_openid") == group_allowed for g in manager_groups)
+

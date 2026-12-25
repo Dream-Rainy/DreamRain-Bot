@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -217,9 +217,111 @@ async def _require(
     return permissions
 
 
-async def _detail_payload(runtime, actor: ActorContext, event: TournamentEvent):
+async def _resolve_member_group_ids(
+    member, candidate_group_ids: set[str]
+) -> tuple[str, ...]:
+    if member is None or not candidate_group_ids:
+        return ()
+    from src.plugins.management.portal import _is_member_in_group
+
+    candidates = sorted({str(gid).strip() for gid in candidate_group_ids if str(gid).strip()})
+    if not candidates:
+        return ()
+
+    alias_by_subject: dict[str, list[tuple[str, str, str]]] = {}
+    subjects_by_token: dict[str, set[str]] = {}
+    try:
+        from src.platform_identity import ProviderAlias
+        from src.plugins.platform_adapter import identity
+
+        async with identity.get_session() as db:
+            matched_subjects = (
+                await db.scalars(
+                    select(ProviderAlias.subject).where(
+                        ProviderAlias.kind == "group",
+                        (ProviderAlias.subject.in_(candidates))
+                        | (ProviderAlias.external.in_(candidates)),
+                    )
+                )
+            ).all()
+            unique_subjects = sorted(set(matched_subjects))
+            if unique_subjects:
+                rows = (
+                    await db.execute(
+                        select(
+                            ProviderAlias.subject,
+                            ProviderAlias.provider,
+                            ProviderAlias.scope,
+                            ProviderAlias.external,
+                        ).where(
+                            ProviderAlias.kind == "group",
+                            ProviderAlias.subject.in_(unique_subjects),
+                        )
+                    )
+                ).all()
+                for subject, provider, scope_json, external in rows:
+                    alias_by_subject.setdefault(subject, []).append(
+                        (provider, scope_json, str(external))
+                    )
+                    subjects_by_token.setdefault(subject, set()).add(subject)
+                    subjects_by_token.setdefault(str(external), set()).add(subject)
+    except (SQLAlchemyError, RuntimeError, ValueError):
+        pass
+
+    qq_app_ids: list[str] = []
+    if getattr(member, "adapter", None) == "qq" and getattr(member, "bot_id", None):
+        qq_app_ids.append(str(member.bot_id))
+    else:
+        try:
+            import nonebot
+            from nonebot.adapters.qq import Bot as QQBot
+
+            qq_app_ids = sorted(
+                {
+                    str(bot.self_id)
+                    for bot in nonebot.get_bots().values()
+                    if isinstance(bot, QQBot)
+                }
+            )
+        except Exception:
+            qq_app_ids = []
+
+    from src.plugins.platform_adapter import identity as platform_identity
+
+    matched: list[str] = []
+    for raw_gid in candidates:
+        onebot_gid: int | None = int(raw_gid) if raw_gid.isascii() and raw_gid.isdecimal() else None
+        qq_rooms_set: set[tuple[str, str]] = set()
+        for subject in subjects_by_token.get(raw_gid, ()):
+            for provider, scope_json, external in alias_by_subject.get(subject, ()):
+                if provider == "onebot" and external.isascii() and external.isdecimal():
+                    if onebot_gid is None:
+                        onebot_gid = int(external)
+                elif provider == "qq":
+                    parsed_app = platform_identity._scope_app(scope_json)
+                    if parsed_app:
+                        qq_rooms_set.add((parsed_app, external))
+        if onebot_gid is None and not qq_rooms_set and qq_app_ids:
+            for app_id in qq_app_ids:
+                qq_rooms_set.add((app_id, raw_gid))
+        if await _is_member_in_group(
+            member,
+            onebot_gid=onebot_gid,
+            qq_rooms=sorted(qq_rooms_set),
+        ):
+            matched.append(raw_gid)
+    return tuple(matched)
+
+
+async def _detail_payload(
+    runtime,
+    actor: ActorContext,
+    event: TournamentEvent,
+    *,
+    allow_read_only: bool = False,
+):
     permissions = await _member_permissions(runtime, actor, event.id)
-    if not permissions:
+    if not permissions and not allow_read_only:
         raise HTTPException(403, "没有该赛事的访问权限")
     return {
         **_event_payload(event, permissions),
@@ -315,17 +417,47 @@ async def _has_any_member_permission(runtime, actor: ActorContext) -> bool:
     return False
 
 
-async def _list(actor: ActorContext, query, body, *, can_view: bool = False) -> dict[str, Any]:
+async def _list(
+    actor: ActorContext,
+    query,
+    body,
+    *,
+    can_view: bool = False,
+    member=None,
+) -> dict[str, Any]:
     _query(query, set())
     runtime = get_runtime()
     can_create = await runtime.permission_service.can_create_tournament(actor)
     items: list[dict[str, Any]] = []
     async with runtime.session_factory() as session:
         repo = TournamentRepository(session)
-        for event in await repo.list_events():
+        events = await repo.list_events()
+        perms_by_event: dict[int, frozenset[TournamentPerm]] = {}
+        candidate_groups: set[str] = set()
+        for event in events:
             permissions = await runtime.permission_service.get_member_permissions(
                 session, actor, event.id
             )
+            perms_by_event[event.id] = permissions
+            if (
+                can_view
+                and not actor.is_superuser
+                and not permissions
+                and not actor.matches_user(event.created_by)
+                and event.status != "draft"
+                and event.visibility_mode == "groups"
+                and event.allowed_group_ids
+            ):
+                candidate_groups.update(str(g) for g in event.allowed_group_ids if g)
+
+        check_actor = actor
+        if candidate_groups and member is not None:
+            matched_groups = await _resolve_member_group_ids(member, candidate_groups)
+            if matched_groups:
+                check_actor = replace(actor, member_group_ids=matched_groups)
+
+        for event in events:
+            permissions = perms_by_event[event.id]
             if (
                 not actor.is_superuser
                 and not permissions
@@ -333,7 +465,7 @@ async def _list(actor: ActorContext, query, body, *, can_view: bool = False) -> 
                 and not (
                     can_view
                     and runtime.permission_service.can_view_tournament(
-                        event, actor, permissions
+                        event, check_actor, permissions
                     )
                 )
             ):
@@ -343,7 +475,7 @@ async def _list(actor: ActorContext, query, body, *, can_view: bool = False) -> 
     if (
         actor.is_superuser
         or can_create
-        or any("manage_event" in (item.get("my_permissions") or ()) for item in items)
+        or any("manage_event" in (item.get("permissions") or ()) for item in items)
     ):
         try:
             from src.plugins.management.permissions_adapter import _list_bot_groups
@@ -359,13 +491,43 @@ async def _list(actor: ActorContext, query, body, *, can_view: bool = False) -> 
     }
 
 
-async def _detail(actor: ActorContext, query, body) -> dict[str, Any]:
+async def _detail(
+    actor: ActorContext,
+    query,
+    body,
+    *,
+    can_view: bool = False,
+    member=None,
+) -> dict[str, Any]:
     _query(query, {"id"})
     runtime = get_runtime()
+    tournament_id = _query_int(query, "id", required=True)
+    permissions = await _member_permissions(runtime, actor, tournament_id)
+    check_actor = actor
+    if not permissions and not actor.is_superuser:
+        if not can_view:
+            raise HTTPException(403, "没有该赛事的访问权限")
+        event_preview = await _load_event(runtime, tournament_id)
+        if (
+            event_preview.status != "draft"
+            and event_preview.visibility_mode == "groups"
+            and event_preview.allowed_group_ids
+            and member is not None
+        ):
+            matched_groups = await _resolve_member_group_ids(
+                member, {str(g) for g in event_preview.allowed_group_ids if g}
+            )
+            if matched_groups:
+                check_actor = replace(actor, member_group_ids=matched_groups)
     event = await runtime.tournaments.get_tournament(
-        actor, tournament_id=_query_int(query, "id", required=True)
+        check_actor, tournament_id=tournament_id
     )
-    return await _detail_payload(runtime, actor, event)
+    return await _detail_payload(
+        runtime,
+        check_actor,
+        event,
+        allow_read_only=can_view,
+    )
 
 
 async def _rules_schema(actor: ActorContext, query, body) -> dict[str, Any]:
@@ -951,7 +1113,14 @@ async def _score_void(actor: ActorContext, query, body) -> dict[str, Any]:
     return {"ok": True}
 
 
-async def _leaderboard(actor: ActorContext, query, body) -> dict[str, Any]:
+async def _leaderboard(
+    actor: ActorContext,
+    query,
+    body,
+    *,
+    can_view: bool = False,
+    member=None,
+) -> dict[str, Any]:
     _query(query, {"id", "leaderboard"})
     runtime = get_runtime()
     tournament_id = _query_int(query, "id", required=True)
@@ -959,6 +1128,22 @@ async def _leaderboard(actor: ActorContext, query, body) -> dict[str, Any]:
     if not leaderboard_id:
         raise HTTPException(422, "缺少参数: leaderboard")
     event = await _load_event(runtime, tournament_id)
+    permissions = await _member_permissions(runtime, actor, tournament_id)
+    check_actor = actor
+    if not permissions and not actor.is_superuser:
+        if not can_view:
+            raise HTTPException(403, "没有该赛事的访问权限")
+        if (
+            event.status != "draft"
+            and event.visibility_mode == "groups"
+            and event.allowed_group_ids
+            and member is not None
+        ):
+            matched_groups = await _resolve_member_group_ids(
+                member, {str(g) for g in event.allowed_group_ids if g}
+            )
+            if matched_groups:
+                check_actor = replace(actor, member_group_ids=matched_groups)
     try:
         board = RuleSpec.model_validate(event.rule_spec).get_leaderboard(
             leaderboard_id
@@ -966,7 +1151,7 @@ async def _leaderboard(actor: ActorContext, query, body) -> dict[str, Any]:
     except (ValidationError, KeyError) as exc:
         raise HTTPException(422, f"榜单不存在: {leaderboard_id}") from exc
     rows = await runtime.tournaments.get_leaderboard(
-        actor, tournament_id, leaderboard_id
+        check_actor, tournament_id, leaderboard_id
     )
     return {
         "leaderboard": board.model_dump(mode="json"),
@@ -1057,11 +1242,13 @@ _POST_ROUTES = {
 async def dispatch(member, method: str, path: str, query, body):
     actor = await _actor(member)
     try:
-        if method == "GET" and path == "list":
+        if method == "GET" and path in {"list", "detail", "leaderboard"}:
             can_view = await member_has_capability(
                 member, "tournament.view", "tournament.admin"
             )
-            return await _list(actor, query, body, can_view=can_view)
+            return await _GET_ROUTES[path](
+                actor, query, body, can_view=can_view, member=member
+            )
         if method == "GET" and path in _GET_ROUTES:
             return await _GET_ROUTES[path](actor, query, body)
         if method == "POST" and path in _POST_ROUTES:

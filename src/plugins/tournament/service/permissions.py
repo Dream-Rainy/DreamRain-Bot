@@ -61,6 +61,7 @@ class ActorContext:
     subjects: tuple[str, ...] = ()
     group_subject: str | None = None
     aliases: tuple[str, ...] = ()
+    member_group_ids: tuple[str, ...] = ()
 
     @property
     def identity_ids(self) -> tuple[str, ...]:
@@ -191,6 +192,8 @@ class PermissionService:
         if event.visibility_mode == "public":
             return True
         group_ids = {
-            gid for gid in (actor.group_id, actor.group_subject) if gid is not None
+            gid
+            for gid in (actor.group_id, actor.group_subject, *actor.member_group_ids)
+            if gid is not None
         }
         return bool(group_ids.intersection(event.allowed_group_ids or ()))

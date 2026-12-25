@@ -82,6 +82,8 @@ export const TournamentPage: React.FC = () => {
   const [createRuleSpec, setCreateRuleSpec] = useState<any>(() =>
     JSON.parse(JSON.stringify(TEMPLATE_8_PICK_3)),
   );
+  const [createRuleJsonError, setCreateRuleJsonError] = useState("");
+  const [createEditorKey, setCreateEditorKey] = useState(0);
   const [creating, setCreating] = useState(false);
 
   // Overview
@@ -92,6 +94,7 @@ export const TournamentPage: React.FC = () => {
 
   // Rules & Sandbox
   const [ruleDraft, setRuleDraft] = useState<any>({});
+  const [ruleJsonError, setRuleJsonError] = useState("");
   const [savingRule, setSavingRule] = useState(false);
   const [sbStage, setSbStage] = useState("");
   const [sbTrack, setSbTrack] = useState("");
@@ -182,6 +185,7 @@ export const TournamentPage: React.FC = () => {
         const d = await tourApi<any>(`detail?${new URLSearchParams({ id: String(id) })}`);
         setDetail(d);
         setRuleDraft(JSON.parse(JSON.stringify(d.rule_spec || {})));
+        setRuleJsonError("");
         metaForm.setFieldsValue({
           name: d.name,
           description: d.description || "",
@@ -201,7 +205,10 @@ export const TournamentPage: React.FC = () => {
         setSbTrack(firstTrack);
         setSbGame(firstGame);
         setPartStage(firstStage);
+        setPartPage(1);
         setScoreStage(firstStage);
+        setScorePage(1);
+        setLogPage(1);
         setScoreGame(firstGame);
         setSyncStage(firstStage);
         setRankingId(firstBoard);
@@ -326,7 +333,19 @@ export const TournamentPage: React.FC = () => {
   const canManageEvent = perms.has("manage_event");
   const canManageParticipants = perms.has("manage_participants") || canManageEvent;
   const canScore = perms.has("submit_score") || perms.has("override_score") || canManageEvent;
+  const canOverride = perms.has("override_score") || canManageEvent;
   const canSync = perms.has("sync_score") || canManageEvent;
+
+  useEffect(() => {
+    if (!detail) return;
+    if (
+      (activeTab === "members" && !canManageEvent) ||
+      (activeTab === "participants" && !canManageParticipants) ||
+      (activeTab === "scoring" && !canScore)
+    ) {
+      setActiveTab("overview");
+    }
+  }, [detail, activeTab, canManageEvent, canManageParticipants, canScore]);
 
   const stages: any[] = detail?.rule_spec?.stages || [];
   const tracks: any[] = detail?.rule_spec?.tracks || [];
@@ -396,6 +415,10 @@ export const TournamentPage: React.FC = () => {
   );
 
   const handleCreateSubmit = async (values: any) => {
+    if (createRuleJsonError) {
+      message.error(`规则 JSON 存在错误，无法创建赛事：${createRuleJsonError}`);
+      return;
+    }
     setCreating(true);
     try {
       const created = await tourApi<any>("create", {
@@ -410,6 +433,9 @@ export const TournamentPage: React.FC = () => {
       message.success("赛事已创建");
       setCreateOpen(false);
       createForm.resetFields();
+      setCreateRuleSpec(JSON.parse(JSON.stringify(TEMPLATE_8_PICK_3)));
+      setCreateRuleJsonError("");
+      setCreateEditorKey((k) => k + 1);
       await loadList(created.id);
     } catch (err: any) {
       message.error(err.message);
@@ -444,6 +470,10 @@ export const TournamentPage: React.FC = () => {
 
   const handleSaveRule = async () => {
     if (!detail) return;
+    if (ruleJsonError) {
+      message.error(`规则 JSON 存在错误，已阻止保存：${ruleJsonError}`);
+      return;
+    }
     setSavingRule(true);
     try {
       const updated = await tourApi<any>("update-rule", {
@@ -762,11 +792,13 @@ export const TournamentPage: React.FC = () => {
                           }
                         >
                           <RuleSchemaEditor
+                            key={detail.id}
                             schema={rulesSchema}
                             schemaLoading={schemaLoading}
                             schemaError={schemaError}
                             value={ruleDraft}
                             onChange={setRuleDraft}
+                            onJsonErrorChange={setRuleJsonError}
                             providers={listData?.providers || []}
                           />
                         </Card>
@@ -828,6 +860,10 @@ export const TournamentPage: React.FC = () => {
                         />
                         <Button
                           onClick={async () => {
+                            if (ruleJsonError) {
+                              message.error(`规则 JSON 存在错误，无法试算：${ruleJsonError}`);
+                              return;
+                            }
                             try {
                               const res = await tourApi("test-rule", {
                                 id: detail.id,
@@ -1062,7 +1098,11 @@ export const TournamentPage: React.FC = () => {
                           dataIndex: "user_id",
                           render: (v) => v || "未绑定",
                         },
-                        { title: "赛道", dataIndex: "track_id" },
+                        {
+                          title: "赛道",
+                          render: (_, p: any) =>
+                            p.stage_entry?.track_id || p.default_track_id || "—",
+                        },
                         { title: "队伍 ID", dataIndex: "team_id", render: (v) => v ?? "—" },
                         {
                           title: "状态",
@@ -1079,7 +1119,12 @@ export const TournamentPage: React.FC = () => {
                         },
                         {
                           title: "锁定",
-                          render: (_, p: any) => (p.stage_entry?.locked ? "已锁定" : "未锁"),
+                          render: (_, p: any) =>
+                            p.stage_entry?.selection_locked ? (
+                              <Tag color="orange">已锁定</Tag>
+                            ) : (
+                              "未锁"
+                            ),
                         },
                       ]}
                     />
@@ -1123,12 +1168,12 @@ export const TournamentPage: React.FC = () => {
                             }}
                           >
                             <Row gutter={8}>
-                              <Col span={12}>
+                              <Col xs={24} sm={12}>
                                 <Form.Item label="选手 ID（留空新建）" name="participant_id">
                                   <Input placeholder="留空表示新建" />
                                 </Form.Item>
                               </Col>
-                              <Col span={12}>
+                              <Col xs={24} sm={12}>
                                 <Form.Item
                                   label="显示名"
                                   name="display_name"
@@ -1137,12 +1182,12 @@ export const TournamentPage: React.FC = () => {
                                   <Input />
                                 </Form.Item>
                               </Col>
-                              <Col span={12}>
+                              <Col xs={24} sm={12}>
                                 <Form.Item label="绑定用户 ID（可选）" name="user_id">
                                   <Input />
                                 </Form.Item>
                               </Col>
-                              <Col span={12}>
+                              <Col xs={24} sm={12}>
                                 <Form.Item label="赛道" name="track_id">
                                   <Select
                                     options={tracks.map((t) => ({
@@ -1152,12 +1197,12 @@ export const TournamentPage: React.FC = () => {
                                   />
                                 </Form.Item>
                               </Col>
-                              <Col span={12}>
+                              <Col xs={24} sm={12}>
                                 <Form.Item label="队伍 ID（可选）" name="team_id">
                                   <Input />
                                 </Form.Item>
                               </Col>
-                              <Col span={12}>
+                              <Col xs={24} sm={12}>
                                 <Form.Item label="状态" name="status">
                                   <Select
                                     options={[
@@ -1188,7 +1233,7 @@ export const TournamentPage: React.FC = () => {
                                   await tourApi("team-upsert", {
                                     id: detail.id,
                                     name: v.name.trim(),
-                                    code: v.code?.trim() || undefined,
+                                    code: v.code.trim(),
                                   });
                                   message.success("队伍已保存");
                                   teamForm.resetFields();
@@ -1200,12 +1245,15 @@ export const TournamentPage: React.FC = () => {
                             >
                               <Form.Item
                                 name="name"
-                                rules={[{ required: true, message: "队名" }]}
+                                rules={[{ required: true, message: "请输入队名" }]}
                               >
                                 <Input placeholder="队伍名称" />
                               </Form.Item>
-                              <Form.Item name="code">
-                                <Input placeholder="队伍代码（可选）" />
+                              <Form.Item
+                                name="code"
+                                rules={[{ required: true, message: "请输入队伍代码" }]}
+                              >
+                                <Input placeholder="队伍代码（必填，如 TEAM-A）" />
                               </Form.Item>
                               <Button type="primary" htmlType="submit">
                                 保存队伍
@@ -1268,7 +1316,7 @@ export const TournamentPage: React.FC = () => {
                               }}
                             >
                               <Row gutter={8}>
-                                <Col span={8}>
+                                <Col xs={24} sm={8}>
                                   <Form.Item
                                     label="选手 ID"
                                     name="participant_id"
@@ -1277,7 +1325,7 @@ export const TournamentPage: React.FC = () => {
                                     <Input />
                                   </Form.Item>
                                 </Col>
-                                <Col span={16}>
+                                <Col xs={24} sm={16}>
                                   <Form.Item label="所选游戏（逗号分隔）" name="selected_games">
                                     <Input placeholder="例如 g1, g2, g3" />
                                   </Form.Item>
@@ -1395,23 +1443,25 @@ export const TournamentPage: React.FC = () => {
                           ))}
                         </Row>
 
-                        <Row gutter={12} align="middle">
-                          <Col xs={24} sm={14}>
-                            <Input
-                              placeholder="强改原因（仅强改时必填）"
-                              value={overrideReason}
-                              onChange={(e) => setOverrideReason(e.target.value)}
-                            />
-                          </Col>
-                          <Col xs={24} sm={10}>
-                            <Checkbox
-                              checked={overrideLock}
-                              onChange={(e) => setOverrideLock(e.target.checked)}
-                            >
-                              强改后锁定记录（防止自动同步覆盖）
-                            </Checkbox>
-                          </Col>
-                        </Row>
+                        {canOverride ? (
+                          <Row gutter={[12, 8]} align="middle">
+                            <Col xs={24} sm={14}>
+                              <Input
+                                placeholder="强改原因（仅强改时必填）"
+                                value={overrideReason}
+                                onChange={(e) => setOverrideReason(e.target.value)}
+                              />
+                            </Col>
+                            <Col xs={24} sm={10}>
+                              <Checkbox
+                                checked={overrideLock}
+                                onChange={(e) => setOverrideLock(e.target.checked)}
+                              >
+                                强改后锁定记录（防止自动同步覆盖）
+                              </Checkbox>
+                            </Col>
+                          </Row>
+                        ) : null}
 
                         <Space wrap>
                           <Button
@@ -1443,29 +1493,31 @@ export const TournamentPage: React.FC = () => {
                           >
                             提交成绩
                           </Button>
-                          <Button
-                            danger
-                            onClick={async () => {
-                              if (!overrideReason.trim()) {
-                                message.warning("请填写强改原因");
-                                return;
-                              }
-                              try {
-                                const res = await tourApi<any>("score-override", {
-                                  ...scoreRequestBody(),
-                                  reason: overrideReason.trim(),
-                                  lock_record: overrideLock,
-                                });
-                                message.success(`强改完成：总分 ${res.total_points}`);
-                                setScorePreview(res);
-                                loadScoresAndLogs();
-                              } catch (err: any) {
-                                message.error(err.message);
-                              }
-                            }}
-                          >
-                            管理员强改
-                          </Button>
+                          {canOverride ? (
+                            <Button
+                              danger
+                              onClick={async () => {
+                                if (!overrideReason.trim()) {
+                                  message.warning("请填写强改原因");
+                                  return;
+                                }
+                                try {
+                                  const res = await tourApi<any>("score-override", {
+                                    ...scoreRequestBody(),
+                                    reason: overrideReason.trim(),
+                                    lock_record: overrideLock,
+                                  });
+                                  message.success(`强改完成：总分 ${res.total_points}`);
+                                  setScorePreview(res);
+                                  loadScoresAndLogs();
+                                } catch (err: any) {
+                                  message.error(err.message);
+                                }
+                              }}
+                            >
+                              管理员强改
+                            </Button>
+                          ) : null}
                         </Space>
 
                         {scorePreview ? (
@@ -1482,7 +1534,7 @@ export const TournamentPage: React.FC = () => {
                       </Space>
                     </Card>
 
-                    <Card size="small" title="有效成绩记录">
+                    <Card size="small" title="成绩记录">
                       <Table
                         size="small"
                         rowKey="id"
@@ -1495,25 +1547,40 @@ export const TournamentPage: React.FC = () => {
                           { title: "游戏 / 课题", render: (_, r: any) => `${r.game_id} / ${r.task_id}` },
                           { title: "总分", dataIndex: "total_points" },
                           {
+                            title: "状态",
+                            dataIndex: "status",
+                            render: (v: string) =>
+                              v === "voided" ? (
+                                <Tag color="default">已作废</Tag>
+                              ) : (
+                                <Tag color="success">有效</Tag>
+                              ),
+                          },
+                          {
                             title: "锁定",
                             dataIndex: "locked_by_override",
                             render: (v) => (v ? <Tag color="orange">已锁</Tag> : "—"),
                           },
-                          {
-                            title: "操作",
-                            render: (_, r: any) => (
-                              <Button
-                                size="small"
-                                danger
-                                onClick={() => {
-                                  setVoidModal(r);
-                                  setVoidReason("");
-                                }}
-                              >
-                                作废
-                              </Button>
-                            ),
-                          },
+                          ...(canOverride
+                            ? [
+                                {
+                                  title: "操作",
+                                  render: (_: any, r: any) => (
+                                    <Button
+                                      size="small"
+                                      danger
+                                      disabled={r.status === "voided"}
+                                      onClick={() => {
+                                        setVoidModal(r);
+                                        setVoidReason("");
+                                      }}
+                                    >
+                                      {r.status === "voided" ? "已作废" : "作废"}
+                                    </Button>
+                                  ),
+                                },
+                              ]
+                            : []),
                         ]}
                       />
                       {(scoresData?.total || 0) > 20 ? (
@@ -1548,20 +1615,52 @@ export const TournamentPage: React.FC = () => {
                           },
                           { title: "选手", dataIndex: "participant_id" },
                           { title: "游戏 / 课题", render: (_, r: any) => `${r.game_id} / ${r.task_id}` },
-                          { title: "新总分", dataIndex: "new_total_points" },
-                          { title: "操作人", dataIndex: "actor_user_id" },
+                          {
+                            title: "新总分",
+                            render: (_, r: any) =>
+                              r.computed_snapshot?.total_points ??
+                              r.after_payload?.total_points ??
+                              "—",
+                          },
+                          {
+                            title: "操作人",
+                            dataIndex: "operator_id",
+                            render: (v: string) => (
+                              <Text className="dr-mono" style={{ wordBreak: "break-all" }}>
+                                {v || "—"}
+                              </Text>
+                            ),
+                          },
                           { title: "原因", dataIndex: "reason", render: (v) => v || "—" },
                         ]}
                       />
-                      {(logsData?.total || 0) > 20 ? (
-                        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
-                          <Pagination
-                            current={logPage}
-                            pageSize={20}
-                            total={logsData.total}
-                            showSizeChanger={false}
-                            onChange={setLogPage}
-                          />
+                      {logPage > 1 || logsData?.has_more ? (
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "flex-end",
+                            alignItems: "center",
+                            gap: 8,
+                            marginTop: 12,
+                          }}
+                        >
+                          <Button
+                            size="small"
+                            disabled={logPage <= 1}
+                            onClick={() => setLogPage((p) => Math.max(1, p - 1))}
+                          >
+                            上一页
+                          </Button>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            第 {logPage} 页
+                          </Text>
+                          <Button
+                            size="small"
+                            disabled={!logsData?.has_more}
+                            onClick={() => setLogPage((p) => p + 1)}
+                          >
+                            下一页
+                          </Button>
                         </div>
                       ) : null}
                     </Card>
@@ -1764,11 +1863,13 @@ export const TournamentPage: React.FC = () => {
           </Form.Item>
           <Divider orientation="left">赛事规则配置</Divider>
           <RuleSchemaEditor
+            key={createEditorKey}
             schema={rulesSchema}
             schemaLoading={schemaLoading}
             schemaError={schemaError}
             value={createRuleSpec}
             onChange={setCreateRuleSpec}
+            onJsonErrorChange={setCreateRuleJsonError}
             template={TEMPLATE_8_PICK_3}
             providers={listData?.providers || []}
           />

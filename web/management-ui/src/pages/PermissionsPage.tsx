@@ -310,7 +310,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                           );
                         }}
                       >
-                        <Row gutter={[12, 0]} align="bottom">
+                        <Row gutter={[12, 0]} align="top">
                           <Col xs={24} lg={10}>
                             <Form.Item
                               name="capability"
@@ -333,7 +333,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                               name="target"
                               label={
                                 capScope === "group"
-                                  ? `目标群聊（已发现 ${(overview?.groups || []).length} 个群，支持搜索或手动输入）`
+                                  ? `目标群聊（已发现 ${(overview?.groups || []).length} 个群）`
                                   : "目标用户标识"
                               }
                               rules={[{ required: true, message: capScope === "group" ? "请选择或输入群标识" : "请输入用户标识" }]}
@@ -354,7 +354,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                             </Form.Item>
                           </Col>
                           <Col xs={24} lg={4}>
-                            <Form.Item>
+                            <Form.Item label=" " className="dr-submit-item">
                               <Button
                                 type="primary"
                                 htmlType="submit"
