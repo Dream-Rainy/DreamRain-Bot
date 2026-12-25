@@ -132,27 +132,127 @@ def _read_clan_name(group_ids: list[int | str]) -> str:
     return ""
 
 
-async def _fetch_group_name(bot, group_id: int | str) -> str:
+async def _read_clan_name_db(group_ids: list[int | str]) -> str:
+    tokens = [str(gid).strip() for gid in group_ids if str(gid or "").strip()]
+    if not tokens:
+        return ""
+    try:
+        from .ownership import BattleProfile
+
+        async with identity.get_session() as db:
+            subjects: set[str] = set()
+            for token in tokens:
+                if not token.isdecimal():
+                    subjects.add(token)
+            alias_subjects = (
+                await db.scalars(
+                    select(ProviderAlias.subject).where(
+                        ProviderAlias.kind == "group",
+                        ProviderAlias.external.in_(tokens),
+                    )
+                )
+            ).all()
+            subjects.update(str(s) for s in alias_subjects if s)
+            if not subjects:
+                return ""
+            configs = (
+                await db.scalars(
+                    select(BattleProfile.config).where(
+                        BattleProfile.owner.in_(sorted(subjects))
+                    )
+                )
+            ).all()
+            for payload in configs:
+                if isinstance(payload, dict):
+                    name = str(payload.get("clan_name") or "").strip()
+                    if name:
+                        return name
+    except Exception:
+        return ""
+    return ""
+
+
+async def _onebot_group_names(member) -> dict[str, str]:
+    """Batch-fetch OneBot group names via get_group_list() once per groups request."""
+    names: dict[str, str] = {}
+    bots = [b for b in _all_bots() if _is_onebot_bot(b)]
+    if member.adapter == "onebot" and member.bot_id:
+        try:
+            primary = get_bot(member.bot_id)
+            if primary not in bots:
+                bots.insert(0, primary)
+        except Exception:
+            pass
+    for bot in bots:
+        if not hasattr(bot, "get_group_list"):
+            continue
+        try:
+            raw_groups = await bot.get_group_list()
+        except Exception:
+            continue
+        for item in raw_groups or ():
+            if not isinstance(item, dict) or item.get("group_id") is None:
+                continue
+            name = str(item.get("group_name") or "").strip()
+            if name:
+                names.setdefault(str(item["group_id"]), name)
+    return names
+
+
+async def _fetch_group_name(
+    bot,
+    group_id: int | str,
+    *,
+    onebot_names: dict[str, str] | None = None,
+    legacy_group: str | None = None,
+) -> str:
+    if onebot_names:
+        for key in (legacy_group, str(group_id)):
+            if key and onebot_names.get(str(key)):
+                return onebot_names[str(key)]
+
     if isinstance(bot, OfficialGroupMembers):
         real_bot = getattr(bot, "bot", None)
         room = getattr(bot, "group_openid", None)
-        if real_bot is None or not room or not hasattr(real_bot, "get_group_info"):
-            return ""
-        try:
-            info = await real_bot.get_group_info(group_id=room)
-        except Exception:
-            return ""
-        if isinstance(info, dict):
-            return str(info.get("group_name") or info.get("name") or "").strip()
-        return str(
-            getattr(info, "group_name", None) or getattr(info, "name", None) or ""
-        ).strip()
+        if real_bot is not None and room and hasattr(real_bot, "get_group_info"):
+            try:
+                info = await real_bot.get_group_info(group_id=room)
+                name = (
+                    str(info.get("group_name") or info.get("name") or "").strip()
+                    if isinstance(info, dict)
+                    else str(
+                        getattr(info, "group_name", None)
+                        or getattr(info, "name", None)
+                        or ""
+                    ).strip()
+                )
+                if name:
+                    return name
+            except Exception:
+                pass
+        # Cross-adapter fallback: if bound to a OneBot numeric group, query online OneBot info.
+        if legacy_group and str(legacy_group).isdecimal():
+            int_legacy = int(legacy_group)
+            for onebot in _all_bots():
+                if not _is_onebot_bot(onebot) or not hasattr(onebot, "get_group_info"):
+                    continue
+                try:
+                    info = await onebot.get_group_info(group_id=int_legacy)
+                    if isinstance(info, dict):
+                        name = str(info.get("group_name") or "").strip()
+                        if name:
+                            return name
+                except Exception:
+                    continue
+        return ""
 
     if not hasattr(bot, "get_group_info"):
         return ""
     int_gid = group_id if isinstance(group_id, int) else None
     if int_gid is None and isinstance(group_id, str) and group_id.isdecimal():
         int_gid = int(group_id)
+    if int_gid is None and legacy_group and str(legacy_group).isdecimal():
+        int_gid = int(legacy_group)
     if int_gid is None:
         return ""
     try:
@@ -172,6 +272,7 @@ async def _build_group_entry(
     *,
     group_openid: str | None = None,
     legacy_group: str | None = None,
+    onebot_names: dict[str, str] | None = None,
 ) -> dict:
     room = group_openid or (
         getattr(bot, "group_openid", None)
@@ -181,15 +282,21 @@ async def _build_group_entry(
     extra_keys: list[int | str] = [group_id]
     if legacy_group:
         extra_keys.append(legacy_group)
-    clan_name = _read_clan_name(extra_keys)
-    group_name = await _fetch_group_name(bot, legacy_group or group_id)
+    clan_name = _read_clan_name(extra_keys) or await _read_clan_name_db(extra_keys)
+    group_name = await _fetch_group_name(
+        bot,
+        legacy_group or group_id,
+        onebot_names=onebot_names,
+        legacy_group=legacy_group,
+    )
 
-    if clan_name and group_name and clan_name != group_name:
-        label = f"{clan_name} · {group_name}"
-    elif clan_name:
-        label = clan_name
+    # Prefer actual group name first (matching Permissions & Tournament selectors).
+    if group_name and clan_name and clan_name != group_name:
+        label = f"{group_name} · {clan_name}"
     elif group_name:
         label = group_name
+    elif clan_name:
+        label = clan_name
     elif room:
         label = f"QQ 群 {legacy_group}" if legacy_group else f"官方群 {room[:8]}…"
     else:
@@ -241,6 +348,61 @@ def discover_clanbattle_groups() -> list[int | str]:
             if normalized is not None:
                 groups.add(normalized)
     return sorted(groups, key=lambda value: (0, value) if isinstance(value, int) else (1, value))
+
+
+async def _discover_db_clanbattle_groups() -> list[tuple[int | str, str | None, str | None]]:
+    """Discover groups with persisted GameMonitor or BattleProfile rows in the DB."""
+    rooms: set[str] = set()
+    try:
+        from src.game_account_models import GameMonitor
+        from .ownership import BattleProfile
+
+        async with identity.get_session() as db:
+            for model, col in ((GameMonitor, GameMonitor.room), (BattleProfile, BattleProfile.owner)):
+                try:
+                    found = (await db.scalars(select(col))).all()
+                    rooms.update(str(item) for item in found if item)
+                except Exception:
+                    continue
+            if not rooms:
+                return []
+            canonical: set[str] = set()
+            for room in sorted(rooms):
+                try:
+                    canonical.add(await active(db, room, "group", lock=False))
+                except Exception:
+                    canonical.add(room)
+            rows = (
+                await db.execute(
+                    select(
+                        ProviderAlias.subject,
+                        ProviderAlias.provider,
+                        ProviderAlias.external,
+                    ).where(
+                        ProviderAlias.kind == "group",
+                        ProviderAlias.subject.in_(sorted(canonical)),
+                    )
+                )
+            ).all()
+    except Exception:
+        return []
+
+    aliases: dict[str, list[tuple[str, str]]] = {}
+    for subject, provider, external in rows:
+        aliases.setdefault(str(subject), []).append((provider, str(external)))
+
+    results: list[tuple[int | str, str | None, str | None]] = []
+    for room in sorted(canonical):
+        onebot_gid: int | None = None
+        qq_openid: str | None = None
+        for provider, external in aliases.get(room, ()):
+            if provider == "onebot" and external.isdecimal():
+                onebot_gid = int(external)
+            elif provider == "qq" and qq_openid is None:
+                qq_openid = external
+        target: int | str = room if qq_openid else (onebot_gid if onebot_gid is not None else room)
+        results.append((target, qq_openid, str(onebot_gid) if onebot_gid is not None else None))
+    return results
 
 
 class _OfflineBot:
@@ -412,6 +574,14 @@ async def _resolve_group_transports(
                             qq_room = str(external)
     except Exception:
         pass
+
+    if onebot_gid is None and qq_app and qq_room and store_ready():
+        try:
+            route = await group_for(OfficialIdentity(qq_app, "", qq_room))
+            if route and route.legacy_group and str(route.legacy_group).isdecimal():
+                onebot_gid = int(route.legacy_group)
+        except Exception:
+            pass
     return onebot_gid, qq_app, qq_room
 
 
@@ -458,6 +628,12 @@ async def _is_known_clanbattle_group(
     group_id: int | str, *, onebot_gid: int | None = None
 ) -> bool:
     discovered = {str(gid) for gid in discover_clanbattle_groups()}
+    for gid, openid, legacy in await _discover_db_clanbattle_groups():
+        discovered.add(str(gid))
+        if openid:
+            discovered.add(openid)
+        if legacy:
+            discovered.add(legacy)
     if str(group_id) in discovered or (onebot_gid is not None and str(onebot_gid) in discovered):
         return True
     caps_by_group, _ = await _clanbattle_capability_groups()
@@ -523,10 +699,25 @@ async def _verify_qq_access(
     group_has_manage: bool,
     write: bool,
 ) -> tuple[object, bool]:
+    from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
+    from src.qq_group_members import (
+        is_observed_group_member,
+        is_qq_group_api_unavailable,
+    )
+
     route = await group_for(OfficialIdentity(app_id, "", room)) if store_ready() else None
     if route and route.effective_delivery != "qq":
         raise HTTPException(403, "当前群尚未向此官方 Bot 开放")
-    await qq_bot.get_group_bot_state(group_id=room)
+    try:
+        await qq_bot.get_group_bot_state(group_id=room)
+    except Exception as exc:
+        bot_state_unavailable = is_qq_group_api_unavailable(exc) or (
+            isinstance(exc, QQActionFailed) and exc.status_code == 404
+        )
+        if not bot_state_unavailable or (
+            route is not None and route.official_present is False
+        ):
+            raise
     lookup = OfficialGroupMembers(qq_bot, group_openid=room)
     async with identity.get_session() as db, db.begin():
         user = await member.current_subject(db) if member.subject else member.legacy_qq
@@ -542,7 +733,9 @@ async def _verify_qq_access(
     if user:
         try:
             current = await lookup.get_group_member_info(group_id=group_id, user_id=user)
-        except ValueError:
+        except Exception as exc:
+            if not isinstance(exc, ValueError) and not is_qq_group_api_unavailable(exc):
+                raise
             current = None
     if current is None and openid:
         # Same official app shares one personal openid across C2C and groups.
@@ -559,8 +752,14 @@ async def _verify_qq_access(
                     "user_id": user or openid,
                     "role": getattr(profile, "member_role", None),
                 }
-        except Exception:
-            current = None
+        except Exception as exc:
+            if is_qq_group_api_unavailable(exc) and await is_observed_group_member(
+                app_id, room, openid
+            ):
+                # Passive observation grants read-only member identity, never admin write access.
+                current = {"user_id": user or openid, "role": "member"}
+            else:
+                current = None
     if current is None:
         if not can_view_any:
             raise HTTPException(403, "没有该群的会战访问权限")
@@ -622,84 +821,91 @@ async def group_access(member, group_id, *, write=False):
 
         # 1. Native Official QQ path when member is on QQ and group is bound to this QQ app.
         if member.adapter == "qq" and qq_room and qq_app == member.bot_id:
-            qq_bot = get_bot(member.bot_id)
-            result = await _verify_qq_access(
-                qq_bot,
-                member,
-                group_id,
-                qq_app,
-                qq_room,
-                is_super_or_manage=is_super_or_manage,
-                can_view_any=can_view_any,
-                group_has_manage=group_has_manage,
-                write=write,
+            qq_route = (
+                await group_for(OfficialIdentity(qq_app, "", qq_room))
+                if store_ready()
+                else None
             )
+            if not (qq_route and qq_route.effective_delivery != "qq" and onebot_gid is not None):
+                qq_bot = get_bot(member.bot_id)
+                result = await _verify_qq_access(
+                    qq_bot,
+                    member,
+                    group_id,
+                    qq_app,
+                    qq_room,
+                    is_super_or_manage=is_super_or_manage,
+                    can_view_any=can_view_any,
+                    group_has_manage=group_has_manage,
+                    write=write,
+                )
         # 2. Native OneBot path when member is on OneBot and group has a OneBot number.
-        elif member.adapter == "onebot" and onebot_gid is not None:
-            try:
-                onebot = get_bot(member.bot_id)
-            except Exception:
-                onebot = None
-            if onebot is not None:
-                result = await _verify_onebot_access(
-                    onebot,
+        if result is None:
+            if member.adapter == "onebot" and onebot_gid is not None:
+                try:
+                    onebot = get_bot(member.bot_id)
+                except Exception:
+                    onebot = None
+                if onebot is not None:
+                    result = await _verify_onebot_access(
+                        onebot,
+                        member,
+                        onebot_gid,
+                        is_super_or_manage=is_super_or_manage,
+                        can_view_any=can_view_any,
+                        group_has_manage=group_has_manage,
+                        write=write,
+                        scope=scope,
+                    )
+                elif can_view_any and await _is_known_clanbattle_group(group_id, onebot_gid=onebot_gid):
+                    admin = is_super_or_manage
+                    if write and not admin:
+                        raise HTTPException(403, "仅群管理员可修改设置")
+                    result = (_OfflineBot(member.bot_id), admin)
+                else:
+                    raise HTTPException(403, "当前无在线 OneBot，无法核验群成员身份")
+            # 3. Cross-adapter: OneBot group accessed by an Official QQ user.
+            elif onebot_gid is not None:
+                onebot = next((b for b in _all_bots() if _is_onebot_bot(b)), None)
+                if onebot is not None:
+                    result = await _verify_onebot_access(
+                        onebot,
+                        member,
+                        onebot_gid,
+                        is_super_or_manage=is_super_or_manage,
+                        can_view_any=can_view_any,
+                        group_has_manage=group_has_manage,
+                        write=write,
+                        scope=scope,
+                    )
+                elif can_view_any and await _is_known_clanbattle_group(group_id, onebot_gid=onebot_gid):
+                    admin = is_super_or_manage
+                    if write and not admin:
+                        raise HTTPException(403, "仅群管理员可修改设置")
+                    result = (_OfflineBot(member.bot_id), admin)
+                else:
+                    raise HTTPException(403, "当前无在线 OneBot，无法核验群成员身份")
+            # 4. Cross-adapter: Official QQ-only group accessed by a OneBot user (or another QQ app).
+            elif qq_room and qq_app:
+                qq_bot = next(
+                    (b for b in _all_bots() if _is_qq_bot(b) and str(b.self_id) == str(qq_app)),
+                    None,
+                )
+                if qq_bot is None:
+                    raise HTTPException(403, "该群尚未关联在线官方 Bot")
+                result = await _verify_qq_access(
+                    qq_bot,
                     member,
-                    onebot_gid,
+                    group_id,
+                    qq_app,
+                    qq_room,
                     is_super_or_manage=is_super_or_manage,
                     can_view_any=can_view_any,
                     group_has_manage=group_has_manage,
                     write=write,
-                    scope=scope,
                 )
-            elif can_view_any and await _is_known_clanbattle_group(group_id, onebot_gid=onebot_gid):
-                admin = is_super_or_manage
-                if write and not admin:
-                    raise HTTPException(403, "仅群管理员可修改设置")
-                result = (_OfflineBot(member.bot_id), admin)
             else:
-                raise HTTPException(403, "当前无在线 OneBot，无法核验群成员身份")
-        # 3. Cross-adapter: OneBot group accessed by an Official QQ user.
-        elif onebot_gid is not None:
-            onebot = next((b for b in _all_bots() if _is_onebot_bot(b)), None)
-            if onebot is not None:
-                result = await _verify_onebot_access(
-                    onebot,
-                    member,
-                    onebot_gid,
-                    is_super_or_manage=is_super_or_manage,
-                    can_view_any=can_view_any,
-                    group_has_manage=group_has_manage,
-                    write=write,
-                    scope=scope,
-                )
-            elif can_view_any and await _is_known_clanbattle_group(group_id, onebot_gid=onebot_gid):
-                admin = is_super_or_manage
-                if write and not admin:
-                    raise HTTPException(403, "仅群管理员可修改设置")
-                result = (_OfflineBot(member.bot_id), admin)
-            else:
-                raise HTTPException(403, "当前无在线 OneBot，无法核验群成员身份")
-        # 4. Cross-adapter: Official QQ-only group accessed by a OneBot user (or another QQ app).
-        elif qq_room and qq_app:
-            qq_bot = next(
-                (b for b in _all_bots() if _is_qq_bot(b) and str(b.self_id) == str(qq_app)),
-                None,
-            )
-            if qq_bot is None:
-                raise HTTPException(403, "该群尚未关联在线官方 Bot")
-            result = await _verify_qq_access(
-                qq_bot,
-                member,
-                group_id,
-                qq_app,
-                qq_room,
-                is_super_or_manage=is_super_or_manage,
-                can_view_any=can_view_any,
-                group_has_manage=group_has_manage,
-                write=write,
-            )
-        else:
-            raise HTTPException(403, "该群尚未关联此 Bot")
+                raise HTTPException(403, "该群尚未关联此 Bot")
 
         if scope is not None and result is not None:
             scope["groups"][key] = result
@@ -716,29 +922,48 @@ async def group_access(member, group_id, *, write=False):
 async def accessible_groups(member) -> list[dict]:
     if member.adapter not in {"onebot", "qq"}:
         return []
+    onebot_names = await _onebot_group_names(member)
     if member.group_id is not None:
         try:
             bot, admin = await group_access(member, member.group_id)
         except HTTPException:
             return []
         legacy = str(member.group_id) if isinstance(member.group_id, int) else None
+        if legacy is None and isinstance(member.group_id, str):
+            onebot_gid, _, _ = await _resolve_group_transports(member.group_id)
+            if onebot_gid is not None:
+                legacy = str(onebot_gid)
         return [
             await _build_group_entry(
-                member, bot, member.group_id, admin, legacy_group=legacy
+                member,
+                bot,
+                member.group_id,
+                admin,
+                legacy_group=legacy,
+                onebot_names=onebot_names,
             )
         ]
 
-    # Only include actual clanbattle groups (existing clanbattle data/config or explicit clanbattle.* group grants).
+    # Only include actual clanbattle groups (existing clanbattle data/config/DB or explicit clanbattle.* grants).
     candidates: list[tuple[int | str, str | None, str | None]] = [
         (gid, None, str(gid) if isinstance(gid, int) else None)
         for gid in discover_clanbattle_groups()
     ]
     existing_ids = {str(gid) for gid, _, _ in candidates}
+    for gid, openid, legacy in await _discover_db_clanbattle_groups():
+        if str(gid) in existing_ids or (legacy and legacy in existing_ids):
+            continue
+        existing_ids.add(str(gid))
+        if legacy:
+            existing_ids.add(legacy)
+        candidates.append((gid, openid, legacy))
     _, cap_candidates = await _clanbattle_capability_groups()
     for gid, openid, legacy in cap_candidates:
         if str(gid) in existing_ids or (legacy and legacy in existing_ids):
             continue
         existing_ids.add(str(gid))
+        if legacy:
+            existing_ids.add(legacy)
         candidates.append((gid, openid, legacy))
 
     groups: list[dict] = []
@@ -748,15 +973,24 @@ async def accessible_groups(member) -> list[dict]:
             bot, admin = await group_access(member, group_id)
         except HTTPException:
             continue
-        room = group_openid or (
+        onebot_gid, _, resolved_room = await _resolve_group_transports(
+            group_id,
+            preferred_app=member.bot_id if member.adapter == "qq" else None,
+        )
+        room = group_openid or resolved_room or (
             getattr(bot, "group_openid", None)
             if isinstance(bot, OfficialGroupMembers)
             else None
         )
-        dedup_key = f"qq:{room}" if room else f"id:{legacy_group or group_id}"
-        if dedup_key in seen_keys:
+        resolved_legacy = legacy_group or (str(onebot_gid) if onebot_gid is not None else None)
+        dedup_tokens = {f"id:{group_id}"}
+        if room:
+            dedup_tokens.add(f"qq:{room}")
+        if resolved_legacy:
+            dedup_tokens.add(f"legacy:{resolved_legacy}")
+        if dedup_tokens & seen_keys:
             continue
-        seen_keys.add(dedup_key)
+        seen_keys.update(dedup_tokens)
         groups.append(
             await _build_group_entry(
                 member,
@@ -764,7 +998,8 @@ async def accessible_groups(member) -> list[dict]:
                 group_id,
                 admin,
                 group_openid=room,
-                legacy_group=legacy_group,
+                legacy_group=resolved_legacy,
+                onebot_names=onebot_names,
             )
         )
     return groups

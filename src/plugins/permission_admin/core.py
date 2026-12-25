@@ -636,8 +636,15 @@ async def matcher_event_allowed(matcher: Matcher | type[Matcher], bot: Bot, even
     required = max((levels.get(handler.call.__name__, 0) for handler in matcher.handlers), default=0)
     if (isinstance(event, InteractionCreateEvent) and event.chat_type == 1
             and level == PrivilegeLevel.NORMAL and level < required <= PrivilegeLevel.OWNER):
-        member = await bot.get_group_member(group_openid=event.group_openid, member_openid=event.group_member_openid)
-        if member.member_openid == event.group_member_openid and not member.bot:
+        from src.qq_group_members import is_qq_group_api_unavailable
+
+        try:
+            member = await bot.get_group_member(group_openid=event.group_openid, member_openid=event.group_member_openid)
+        except Exception as exc:
+            if not is_qq_group_api_unavailable(exc):
+                raise
+            member = None
+        if member is not None and member.member_openid == event.group_member_openid and not member.bot:
             level = {"admin": PrivilegeLevel.ADMIN, "owner": PrivilegeLevel.OWNER}.get(member.member_role, level)
     return level >= required
 

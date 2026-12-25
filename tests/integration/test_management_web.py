@@ -1447,3 +1447,474 @@ async def test_permissions_deduplicates_multi_scope_openid_subjects_and_revokes_
         assert "aliases.review" not in stored_after
 
 
+async def test_official_qq_passive_observation_fallback_respects_api_errors_leave_and_ttl(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    import json
+    import time
+    from unittest.mock import AsyncMock
+    from nonebot.adapters.qq import Bot as QQBot
+    from nonebot.adapters.qq.exception import ActionFailed
+    from nonebot.drivers import Response
+    from src import qq_group_members
+    from src.plugins.management.portal import member_capabilities
+    from src.plugins.permission_admin import store
+    from src.plugins.platform_adapter import identity
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange: official QQ group with tournament.view + clanbattle.json,
+    # and a bot whose /v2/groups/.../members and /bot_state return HTTP 403 (no group-admin API permission).
+    c = console
+    qq_group_members.clear_cache()
+    app_id = "102000099"
+    user_openid = "AA11BB22CC33DD44EE55FF6677889900"
+    group_openid = "99887766554433221100AABBCCDDEEFF"
+
+    async with uuid_storage.begin() as db:
+        user_subject = await identity.verified_user(
+            db, who=OfficialIdentity(app_id, user_openid)
+        )
+        group_subject = await identity.verified_group(
+            db, who=OfficialIdentity(app_id, "", group_openid)
+        )
+        await store.set_group_capability(db, "tournament.view", group_subject, enabled=True)
+
+    group_dir = c.path / group_subject
+    group_dir.mkdir(parents=True, exist_ok=True)
+    (group_dir / "clanbattle.json").write_text(
+        json.dumps({"clan_battle_id": 42, "clan_name": "被动观测测试公会"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(c.clan, "run_group", {})
+    monkeypatch.setattr(c.clan, "clanbattle_info", {})
+
+    api_response = {"status": 403, "body": b'{"code":11253,"message":"no permission"}'}
+
+    class RestrictedQQBot(QQBot):
+        def __init__(self):
+            self.self_id = app_id
+
+        async def get_group_bot_state(self, *, group_id):
+            raise ActionFailed(Response(api_response["status"], content=api_response["body"]))
+
+        async def get_group_member(self, *, group_openid: str, member_openid: str):
+            raise ActionFailed(Response(api_response["status"], content=api_response["body"]))
+
+    qq_bot = RestrictedQQBot()
+    monkeypatch.setattr(nonebot, "get_bots", lambda: {app_id: qq_bot})
+    monkeypatch.setattr(c.web, "get_bot", lambda bot_id: qq_bot)
+    monkeypatch.setattr(c.web, "battle_group", lambda gid: _async_return(gid))
+
+    async def fake_query_report(bot, gid, path, *, group_number=None):
+        return {"title": "会战状态", "metadata": "", "cards": [], "sections": []}
+
+    monkeypatch.setattr(c.web, "query_report", fake_query_report)
+
+    member = c.portal.sessions.issue(
+        platform_id=user_openid,
+        adapter="qq",
+        label="观测成员",
+        bot_id=app_id,
+        group_id=None,
+        subject=user_subject,
+    )
+    c.client.headers["Authorization"] = f"Bearer {member.key}"
+
+    # Assert 1: before any passive observation, both group capability and clanbattle access are denied.
+    assert "tournament.view" not in await member_capabilities(member)
+    assert (await c.client.get("/manage/api/clanbattle/status", params={"group": group_openid})).status_code == 403
+
+    # Act 2: passively observe the member chatting in the group.
+    now = int(time.time())
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, user_openid, present=True, nickname="群昵称小雨", now=now
+    )
+
+    # Assert 2: 403 API permission denial cleanly falls back to passive observation (read-only).
+    assert "tournament.view" in await member_capabilities(member)
+    status_resp = await c.client.get("/manage/api/clanbattle/status", params={"group": group_openid})
+    assert status_resp.status_code == 200, status_resp.text
+    assert status_resp.json()["editable"] is False
+    # Write actions MUST remain denied under passive observation.
+    write_resp = await c.client.post(
+        "/manage/api/clanbattle/settings",
+        params={"group": group_openid},
+        json={"expected": {"broadcast": True, "rankline": False}, "changes": {"broadcast": False}},
+    )
+    assert write_resp.status_code == 403
+    assert await qq_group_members.observed_member_nicknames(app_id, group_openid, [user_openid]) == {
+        user_openid: "群昵称小雨"
+    }
+
+    # Assert 3: when QQ API returns 404 (API works, member not found), passive fallback is NOT used.
+    api_response.update(status=404, body=b'{"code":11200,"message":"member not found"}')
+    assert "tournament.view" not in await member_capabilities(member)
+    assert (await c.client.get("/manage/api/clanbattle/status", params={"group": group_openid})).status_code == 403
+    api_response.update(status=403, body=b'{"code":11253,"message":"no permission"}')
+
+    # Assert 4: member leave event immediately invalidates passive observation.
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, user_openid, present=False, now=now + 10, force=True
+    )
+    assert "tournament.view" not in await member_capabilities(member)
+    assert (await c.client.get("/manage/api/clanbattle/status", params={"group": group_openid})).status_code == 403
+
+    # Assert 5: bot removed from group invalidates all observed members of that group.
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, user_openid, present=True, now=now + 20, force=True
+    )
+    assert "tournament.view" in await member_capabilities(member)
+    await qq_group_members.mark_group_members_absent(app_id, group_openid, now=now + 30)
+    assert "tournament.view" not in await member_capabilities(member)
+
+    # Assert 6: expired observation (> 30 days) is rejected.
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, user_openid, present=True, now=now + 40, force=True
+    )
+    future = now + 40 + qq_group_members.OBSERVED_MEMBER_TTL_SECONDS + 60
+    assert await qq_group_members.is_observed_group_member(app_id, group_openid, user_openid, now=future) is False
+
+
+async def test_remaining_qq_api_fallbacks_and_clanbattle_group_name_resolution(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    import json
+    import time
+    from unittest.mock import AsyncMock
+    from nonebot.adapters.qq import Bot as QQBot
+    from nonebot.adapters.qq.event import InteractionCreateEvent
+    from nonebot.adapters.qq.exception import ActionFailed
+    from nonebot.drivers import Response
+    from src import qq_group_members
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.permission_admin import core as perm_core
+    from src.plugins.permission_admin.privilege import PrivilegeLevel
+    from src.plugins.platform_adapter.legacy import OfficialGroupMembers
+    from src.qq_identity import OfficialIdentity
+
+    # Arrange
+    c = console
+    qq_group_members.clear_cache()
+    app_id = "102000101"
+    group_openid = "AA112222333344445555666677778888"
+    member_a = "AAAA1111BBBB2222CCCC3333DDDD4444"
+    member_b = "EEEE5555FFFF6666AAAA7777BBBB8888"
+    now = int(time.time())
+
+    async with uuid_storage.begin() as db:
+        user_a_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity(app_id, member_a, group_openid), "user")
+        )
+
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, member_a, present=True, nickname="成员甲", now=now, force=True
+    )
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, member_b, present=False, nickname="已退群", now=now, force=True
+    )
+
+    # 1. list_observed_group_members returns only active members within TTL.
+    assert await qq_group_members.list_observed_group_members(app_id, group_openid, now=now) == [member_a]
+    assert await qq_group_members.list_observed_group_members(
+        app_id, group_openid, now=now + qq_group_members.OBSERVED_MEMBER_TTL_SECONDS + 10
+    ) == []
+
+    # 2. OfficialGroupMembers.get_group_member_info falls back to passive observation on 403,
+    #    returns role="member" + nickname, and still raises on 404.
+    status_box = {"code": 403, "body": b'{"code":11253,"message":"no permission"}'}
+
+    class FakeRestrictedQQ(QQBot):
+        def __init__(self):
+            self.self_id = app_id
+            self.adapter = SimpleNamespace(config=nonebot.get_driver().config)
+
+        async def get_group_member(self, *, group_openid: str, member_openid: str):
+            raise ActionFailed(Response(status_box["code"], content=status_box["body"]))
+
+    restricted_bot = FakeRestrictedQQ()
+    lookup = OfficialGroupMembers(restricted_bot, group_openid=group_openid)
+    info = await lookup.get_group_member_info(group_id=group_openid, user_id=user_a_subject)
+    assert info == {
+        "user_id": user_a_subject,
+        "nickname": "成员甲",
+        "card": "",
+        "role": "member",
+    }
+
+    status_box.update(code=404, body=b'{"code":11200,"message":"not found"}')
+    with pytest.raises(ActionFailed):
+        await lookup.get_group_member_info(group_id=group_openid, user_id=user_a_subject)
+    status_box.update(code=403, body=b'{"code":11253,"message":"no permission"}')
+
+    # 3. permission_admin matcher_event_allowed on InteractionCreateEvent safely returns False on 403.
+    interaction = InteractionCreateEvent.model_construct(
+        chat_type=1,
+        group_openid=group_openid,
+        group_member_openid=member_a,
+    )
+
+    def admin_handler():
+        pass
+
+    fake_matcher = SimpleNamespace(
+        plugin_id="test_plugin",
+        plugin_name="test_plugin",
+        handlers=[SimpleNamespace(call=admin_handler)],
+    )
+    monkeypatch.setattr(c.permission, "_by_plugin", {})
+    c.permission.set_matcher_level("test_plugin", "admin_handler", int(PrivilegeLevel.ADMIN))
+    allowed = await perm_core.matcher_event_allowed(fake_matcher, restricted_bot, interaction)
+    assert allowed is False
+
+    # 4. Clanbattle accessible_groups resolves real group_name via OneBot get_group_list()
+    #    even when get_group_info() is unavailable, preferring group name first in label.
+    gid = 789686405
+    group_dir = c.path / str(gid)
+    group_dir.mkdir(parents=True, exist_ok=True)
+    (group_dir / "clanbattle.json").write_text(
+        json.dumps({"clan_battle_id": 42, "clan_name": "美食殿堂"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(c.clan, "run_group", {})
+    monkeypatch.setattr(c.clan, "clanbattle_info", {})
+
+    class ListOnlyOneBot:
+        self_id = "10000"
+
+        async def get_group_list(self):
+            return [{"group_id": gid, "group_name": "诶嘿-公会战通知群"}]
+
+        async def get_group_member_info(self, *, group_id, user_id, **kwargs):
+            if group_id == gid and user_id in {10000, 123}:
+                return {"user_id": user_id, "role": "member"}
+            raise ValueError("not a member")
+
+    list_only_bot = ListOnlyOneBot()
+    monkeypatch.setattr(c.web, "get_bot", lambda bot_id: list_only_bot)
+    monkeypatch.setattr(c.web, "_all_bots", lambda: [list_only_bot])
+    monkeypatch.setattr(c.web, "_is_onebot_bot", lambda b: isinstance(b, ListOnlyOneBot))
+
+    c.login(123, None)
+    groups_resp = await c.client.get("/manage/api/clanbattle/groups")
+    assert groups_resp.status_code == 200, groups_resp.text
+    entry = next(g for g in groups_resp.json()["groups"] if g["id"] == str(gid))
+    assert entry["name"] == "诶嘿-公会战通知群"
+    assert entry["label"] == "诶嘿-公会战通知群 · 美食殿堂"
+
+
+async def test_clanbattle_db_discovery_bot_state_404_and_unmerged_uuid_group_binding(
+    console,
+    uuid_storage,
+    monkeypatch,
+):
+    import time
+    from unittest.mock import AsyncMock
+    from nonebot.adapters.qq import Bot as QQBot
+    from nonebot.adapters.qq.exception import ActionFailed
+    from nonebot.drivers import Response
+    from src import game_account_models, qq_group_members
+    from src.platform_identity import ProviderKey, resolve
+    from src.plugins.permission_admin import store as perm_store
+    from src.plugins.platform_adapter import identity
+    from src.plugins.priconne.clanbattle import ownership
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+    from src.qq_identity import OfficialIdentity
+
+    from src.plugins.priconne.orm.models import Apply, BattleReminder, Record, SL, Subscribe, Tree
+
+    # Arrange: create battle + game monitor tables on uuid_storage
+    c = console
+    qq_group_members.clear_cache()
+    async with uuid_storage().bind.begin() as conn:
+        for table in (
+            *ownership.TABLES,
+            *game_account_models.TABLES,
+            *perm_store.TABLES,
+            Record.__table__,
+            Apply.__table__,
+            Tree.__table__,
+            Subscribe.__table__,
+            SL.__table__,
+            BattleReminder.__table__,
+        ):
+            await conn.run_sync(table.create, checkfirst=True)
+
+    app_id = "102000202"
+    legacy_gid = 789686405
+    group_openid = "BB112222333344445555666677778888"
+    member_openid = "MEMB1111222233334444555566667777"
+    now = int(time.time())
+    period = BattlePeriod(42, now - 3600, now + 86400)
+    monkeypatch.setattr(c.clan, "get_period", AsyncMock(return_value=period))
+    monkeypatch.setattr(c.clan, "run_group", {})
+    monkeypatch.setattr(c.clan, "clanbattle_info", {})
+    monkeypatch.setattr(c.clan, "clan_path", str(ownership.__file__ and (c.path / "empty_disk")))
+    # Use CLANBATTLE_DATA_DIR so ownership.file_target() redirects clanbattle.json to BattleProfile
+    from src.plugins.priconne import storage as priconne_storage
+
+    monkeypatch.setattr(c.clan, "clan_path", str(priconne_storage.CLANBATTLE_DATA_DIR))
+
+    # Create TWO unmerged subjects: onebot_room (holds DB GameMonitor + BattleProfile) and qq_room (granted capability)
+    async with uuid_storage.begin() as db:
+        onebot_room = await resolve(db, ProviderKey.onebot("group", str(legacy_gid)))
+        qq_room = await resolve(
+            db, ProviderKey.official(OfficialIdentity(app_id, "", group_openid), "group")
+        )
+        member_subject = await resolve(
+            db, ProviderKey.official(OfficialIdentity(app_id, member_openid, group_openid), "user")
+        )
+        assert onebot_room != qq_room
+        db.add(
+            ownership.BattleProfile(
+                owner=onebot_room,
+                config={
+                    "clan_battle_id": 42,
+                    "clan_name": "破晓之星",
+                    "member_by_id": {"10001": "佩可"},
+                    "member_updated_at": now,
+                },
+                imported_number=str(legacy_gid),
+            )
+        )
+        db.add(
+            game_account_models.GameMonitor(
+                room=onebot_room,
+                wanted=True,
+                period=42,
+                token="tok-live",
+                deadline=now + 90,
+                reason="",
+                snapshot={
+                    "time": now,
+                    "clan_battle_id": 42,
+                    "rank": 88,
+                    "bosses": [
+                        {
+                            "order": i,
+                            "lap_num": 12,
+                            "stage": "C",
+                            "current_hp": 5000000,
+                            "max_hp": 10000000,
+                            "available": True,
+                            "fighter_num": 1 if i == 1 else 0,
+                        }
+                        for i in range(1, 6)
+                    ],
+                    "records_synced_at": now,
+                    "record_sync_ok": True,
+                    "monitor_name": "佩可监控",
+                },
+            )
+        )
+        await perm_store.set_group_capability(db, "clanbattle.view", qq_room, enabled=True)
+
+    await qq_group_members.record_observed_member(
+        app_id, group_openid, member_openid, present=True, nickname="群友", now=now, force=True
+    )
+
+    route = SimpleNamespace(
+        app_id=app_id,
+        group_openid=group_openid,
+        legacy_group=str(legacy_gid),
+        delivery="qq",
+        effective_delivery="qq",
+        official_present=True,
+    )
+    monkeypatch.setattr("src.qq_identity.store_ready", lambda: True)
+    monkeypatch.setattr("src.qq_identity.group_for", AsyncMock(return_value=route))
+    monkeypatch.setattr("src.qq_identity.group_by_number", AsyncMock(return_value=route))
+    monkeypatch.setattr("src.plugins.platform_adapter.legacy.group_by_number", AsyncMock(return_value=route))
+    monkeypatch.setattr(c.web, "store_ready", lambda: True)
+    monkeypatch.setattr(c.web, "group_for", AsyncMock(return_value=route))
+    monkeypatch.setattr(c.web, "group_by_number", AsyncMock(return_value=route))
+
+    async def _fake_verified_user(session, *, who=None, number=None):
+        if who is not None:
+            return await resolve(session, ProviderKey.official(who, "user"))
+        return await resolve(session, ProviderKey.onebot("user", number))
+
+    monkeypatch.setattr(identity, "verified_user", _fake_verified_user)
+
+    class BotState404QQ(QQBot):
+        def __init__(self):
+            self.self_id = app_id
+            self.adapter = SimpleNamespace(config=nonebot.get_driver().config)
+
+        async def get_group_bot_state(self, *, group_id: str):
+            raise ActionFailed(Response(404, content=b'{"code":11200,"message":"api not found"}'))
+
+        async def get_group_member(self, *, group_openid: str, member_openid: str):
+            raise ActionFailed(Response(403, content=b'{"code":11253,"message":"no permission"}'))
+
+        async def get_group_info(self, *, group_id: str):
+            raise ActionFailed(Response(403, content=b'{"code":11253,"message":"no permission"}'))
+
+    qq_bot = BotState404QQ()
+    monkeypatch.setattr(nonebot, "get_bots", lambda: {app_id: qq_bot})
+    monkeypatch.setattr(c.web, "get_bot", lambda bot_id: qq_bot)
+    monkeypatch.setattr(c.web, "_all_bots", lambda: [qq_bot])
+    monkeypatch.setattr(c.web, "_is_qq_bot", lambda b: isinstance(b, BotState404QQ))
+    monkeypatch.setattr(c.web, "_is_onebot_bot", lambda b: False)
+
+    member = c.portal.sessions.issue(
+        platform_id=member_openid,
+        adapter="qq",
+        label="群友",
+        bot_id=app_id,
+        group_id=None,
+        subject=member_subject,
+        legacy_qq=None,
+    )
+    c.client.headers["Authorization"] = f"Bearer {member.key}"
+
+    # Act 1: discover groups from DB GameMonitor/BattleProfile, deduplicated across GroupBinding
+    groups_resp = await c.client.get("/manage/api/clanbattle/groups")
+    # Act 2: fetch status using the previously unmerged qq_room UUID
+    status_resp = await c.client.get(
+        "/manage/api/clanbattle/status", params={"group": qq_room}
+    )
+
+    # Assert
+    assert groups_resp.status_code == 200, groups_resp.text
+    groups = groups_resp.json()["groups"]
+    assert len(groups) == 1
+    assert groups[0]["clan_name"] == "破晓之星"
+    assert "破晓之星" in groups[0]["label"]
+
+    assert status_resp.status_code == 200, status_resp.text
+    report = status_resp.json()["report"]
+    cards = dict((label, val) for val, label in report["cards"])
+    assert cards["保存排名"] == "88名"
+    assert any(title == "五王进度" for title, *_ in report["sections"])
+
+    # Act 2b: once the merged group holds a live lease token (normal ongoing Official QQ monitor),
+    # selecting the numeric QQ group id returns online live status even when bot_state returns 404.
+    async with uuid_storage.begin() as db:
+        monitor_row = await db.get(game_account_models.GameMonitor, qq_room)
+        assert monitor_row is not None
+        monitor_row.token = "tok-live-merged"
+        monitor_row.deadline = now + 90
+    live_resp = await c.client.get(
+        "/manage/api/clanbattle/status", params={"group": str(legacy_gid)}
+    )
+    assert live_resp.status_code == 200, live_resp.text
+    live_cards = dict((label, val) for val, label in live_resp.json()["report"]["cards"])
+    assert live_cards["保存排名"] == "88名"
+    assert live_cards["监控状态"] == "在线"
+
+    # Act 3: when bot has left the group (official_present=False), bot_state 404 must be denied
+    route.official_present = False
+    route.effective_delivery = "qq"
+    denied_resp = await c.client.get(
+        "/manage/api/clanbattle/status", params={"group": qq_room}
+    )
+    assert denied_resp.status_code == 403
+
+
+
+
+

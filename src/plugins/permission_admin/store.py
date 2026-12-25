@@ -5,6 +5,7 @@ import json
 from uuid import UUID
 
 from src.platform_identity import ProviderAlias, ProviderKey, active, register_merge_handler, resolve, serialize_sqlite
+from src.qq_group_members import ObservedGroupMember
 from nonebot_plugin_orm import Model
 from sqlalchemy import BigInteger, ForeignKey, String, delete, literal, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
@@ -35,7 +36,12 @@ class PermissionState(Model):
     source_digest: Mapped[str | None] = mapped_column(String(64))
 
 
-TABLES = (PermissionRule.__table__, MatcherLevel.__table__, PermissionState.__table__)
+TABLES = (
+    PermissionRule.__table__,
+    MatcherLevel.__table__,
+    PermissionState.__table__,
+    ObservedGroupMember.__table__,
+)
 GLOBAL = ("blacklist", "whitelist")
 PLUGIN = ("blocked_users", "blocked_groups")
 CAPABILITY = "capability"

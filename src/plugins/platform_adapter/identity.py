@@ -193,6 +193,7 @@ async def official_group_member_names(bot, event, users, *, fallbacks=None):
         members = (await session.execute(select(ProviderAlias.subject, ProviderAlias.external).where(
             ProviderAlias.subject.in_(names), ProviderAlias.kind == "user", ProviderAlias.provider == "qq",
             ProviderAlias.scope == scope))).all()
+    unresolved: list[tuple[str, str]] = []
     for user, openid in members:
         if openid == sender and sender_name:
             names[user] = sender_name
@@ -200,9 +201,21 @@ async def official_group_member_names(bot, event, users, *, fallbacks=None):
         try:
             profile = await bot.get_group_member(group_openid=group_openid, member_openid=openid)
         except (ActionFailed, NetworkError, ValidationError):
+            unresolved.append((user, openid))
             continue
         if profile.member_openid == openid and not profile.bot and profile.username:
             names[user] = profile.username
+        else:
+            unresolved.append((user, openid))
+    if unresolved:
+        from src.qq_group_members import observed_member_nicknames
+
+        observed = await observed_member_nicknames(
+            bot.self_id, group_openid, [openid for _, openid in unresolved]
+        )
+        for user, openid in unresolved:
+            if openid in observed:
+                names[user] = observed[openid]
     return names
 
 

@@ -256,17 +256,20 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
                 "legacy_group": gid,
             }
 
-    # 2. Known Official QQ groups from GroupBinding & identity ProviderAlias.
+    # 2. Known Official QQ groups from GroupBinding, identity ProviderAlias & passive sightings.
     qq_bots = {str(b.self_id): b for b in bots if isinstance(b, QQBot)}
     known_qq: dict[tuple[str, str], dict[str, Any]] = {}
+    removed_qq: set[tuple[str, str]] = set()
     try:
         from src.qq_identity import GroupBinding, store_ready as qq_store_ready
 
         if qq_store_ready():
             for row in await GroupBinding.all():
+                key = (str(row.app_id), str(row.group_openid))
                 if row.official_present is False:
+                    removed_qq.add(key)
                     continue
-                known_qq[(str(row.app_id), str(row.group_openid))] = {
+                known_qq[key] = {
                     "app_id": str(row.app_id),
                     "group_openid": str(row.group_openid),
                     "legacy_group": str(row.legacy_group) if row.legacy_group else None,
@@ -274,6 +277,25 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
                 }
     except Exception as exc:
         logger.debug(f"GroupBinding list failed: {type(exc).__name__}")
+
+    try:
+        from src.qq_group_members import list_observed_groups
+
+        for app_id, group_openid in await list_observed_groups():
+            key = (app_id, group_openid)
+            if key in removed_qq:
+                continue
+            known_qq.setdefault(
+                key,
+                {
+                    "app_id": app_id,
+                    "group_openid": group_openid,
+                    "legacy_group": None,
+                    "subject_uuid": None,
+                },
+            )
+    except Exception as exc:
+        logger.debug(f"ObservedGroupMember group list failed: {type(exc).__name__}")
 
     if store_ready():
         try:

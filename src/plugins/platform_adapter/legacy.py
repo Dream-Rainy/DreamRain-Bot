@@ -44,7 +44,7 @@ class OfficialGroupMembers:
         from src.platform_identity import ProviderKey
 
         room = self.group_openid
-        if str(group_id).isdecimal():
+        if str(group_id).isdecimal() and str(group_id) != room:
             group = await group_by_number(group_id)
             if not group or group.app_id != self.self_id or (room and room != group.group_openid):
                 raise BindingError("无法核验该群。")
@@ -58,7 +58,26 @@ class OfficialGroupMembers:
             member = await identity.provider_address(db, user, "user", "qq", scope)
         if not member:
             raise BindingError("成员尚未在该群绑定。")
-        profile = await self.bot.get_group_member(group_openid=room, member_openid=member)
+        try:
+            profile = await self.bot.get_group_member(group_openid=room, member_openid=member)
+        except Exception as exc:
+            from src.qq_group_members import (
+                is_observed_group_member,
+                is_qq_group_api_unavailable,
+                observed_member_nicknames,
+            )
+
+            if is_qq_group_api_unavailable(exc) and await is_observed_group_member(
+                self.self_id, room, member
+            ):
+                nicks = await observed_member_nicknames(self.self_id, room, [member])
+                return {
+                    "user_id": user_id,
+                    "nickname": nicks.get(member) or str(user_id),
+                    "card": "",
+                    "role": "member",
+                }
+            raise
         if profile.member_openid != member or profile.bot:
             raise BindingError("群成员身份不匹配。")
         return {"user_id": user_id, "nickname": profile.username or str(user_id),

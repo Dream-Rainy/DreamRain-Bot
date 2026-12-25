@@ -968,17 +968,34 @@ async def query_clan_battle_forbidden(botev: BotEvent) -> None:
         context = await _context(botev)
         members = set()
         if isinstance(botev.event, GroupMessageCreateEvent):
+            from src.qq_group_members import (
+                is_qq_group_api_unavailable,
+                list_observed_group_members,
+            )
+
             cursor = None
-            while True:
-                page = await botev.bot.get_group_members(group_openid=botev.event.group_openid, cursor=cursor)
-                for member in page.members:
-                    if not member.bot:
-                        number = await legacy_user(OfficialIdentity(botev.bot.self_id, member.member_openid, botev.event.group_openid))
-                        if number:
-                            members.add(number)
-                cursor = page.next_cursor
-                if not cursor:
-                    break
+            try:
+                while True:
+                    page = await botev.bot.get_group_members(group_openid=botev.event.group_openid, cursor=cursor)
+                    for member in page.members:
+                        if not member.bot:
+                            number = await legacy_user(OfficialIdentity(botev.bot.self_id, member.member_openid, botev.event.group_openid))
+                            if number:
+                                members.add(number)
+                    cursor = page.next_cursor
+                    if not cursor:
+                        break
+            except Exception as exc:
+                if not is_qq_group_api_unavailable(exc):
+                    raise
+                for member_openid in await list_observed_group_members(
+                    botev.bot.self_id, botev.event.group_openid
+                ):
+                    number = await legacy_user(
+                        OfficialIdentity(botev.bot.self_id, member_openid, botev.event.group_openid)
+                    )
+                    if number:
+                        members.add(number)
         else:
             roster = await botev.bot.get_group_member_list(group_id=int(room))
             members.update(str(member["user_id"]) for member in roster if str(member.get("group_id", room)) == room)

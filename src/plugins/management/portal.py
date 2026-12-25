@@ -84,6 +84,11 @@ async def _is_member_in_group(
             else None
         )
         if openid:
+            from src.qq_group_members import (
+                is_observed_group_member,
+                is_qq_group_api_unavailable,
+            )
+
             qq_bots = {str(b.self_id): b for b in bots if isinstance(b, QQBot)}
             for app_id, group_openid in qq_rooms:
                 bot = qq_bots.get(str(app_id))
@@ -100,7 +105,12 @@ async def _is_member_in_group(
                     ):
                         matched = True
                         break
-                except Exception:
+                except Exception as exc:
+                    if is_qq_group_api_unavailable(exc) and await is_observed_group_member(
+                        str(app_id), group_openid, openid
+                    ):
+                        matched = True
+                        break
                     continue
 
     if cache is not None:
@@ -268,10 +278,59 @@ class Portal:
             raise ValueError(f"Duplicate management module: {module.id}")
         self.modules[module.id] = module
 
+    async def _resolve_live_legacy_qq(self, member) -> str | None:
+        if member.legacy_qq:
+            return str(member.legacy_qq)
+        if getattr(member, "adapter", None) != "qq":
+            return None
+        from sqlalchemy import select
+        from src.platform_identity import ProviderAlias
+        from src.plugins.platform_adapter import identity
+        from src.qq_identity import OfficialIdentity, legacy_user, store_ready
+
+        if store_ready() and member.bot_id and member.platform_id:
+            try:
+                found = await legacy_user(OfficialIdentity(member.bot_id, member.platform_id, None))
+                if found:
+                    return str(found)
+            except Exception:
+                pass
+        if member.subject is not None:
+            try:
+                async with identity.get_session() as db, db.begin():
+                    owner = await member.current_subject(db)
+                    subjects = set(
+                        await identity.same_user_subjects(
+                            db,
+                            owner,
+                            app_id=member.bot_id or None,
+                            openid=member.platform_id or None,
+                        )
+                    )
+                    subjects.add(owner)
+                    found = await db.scalar(
+                        select(ProviderAlias.external)
+                        .where(
+                            ProviderAlias.kind == "user",
+                            ProviderAlias.provider == "onebot",
+                            ProviderAlias.scope == "",
+                            ProviderAlias.subject.in_(subjects),
+                        )
+                        .limit(1)
+                    )
+                    if found and str(found).isdecimal():
+                        return str(found)
+            except (SQLAlchemyError, RuntimeError, ValueError):
+                pass
+        return None
+
     async def resolve_member_permissions(self, member) -> dict:
         scope = {"id": uuid4().hex, "active": True, "groups": {}, "auth_calls": 0, "auth_seconds": 0}
         token = request_scope.set(scope)
         try:
+            resolved_legacy_qq = await self._resolve_live_legacy_qq(member)
+            if resolved_legacy_qq and not member.legacy_qq:
+                member.legacy_qq = resolved_legacy_qq
             if not await context_allowed("management", member):
                 return {
                     "is_superuser": False,
@@ -294,13 +353,16 @@ class Portal:
                 and clanbattle_module.groups_provider is not None
             ):
                 clanbattle_groups = await clanbattle_module.groups_provider(member)
-            return {
+            result = {
                 "is_superuser": is_superuser,
                 "blocked": False,
                 "capabilities": capabilities,
                 "modules": modules,
                 "clanbattle_groups": clanbattle_groups,
             }
+            if resolved_legacy_qq:
+                result["legacy_qq"] = resolved_legacy_qq
+            return result
         finally:
             scope["active"] = False
             scope["groups"].clear()
