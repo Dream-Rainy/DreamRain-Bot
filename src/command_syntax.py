@@ -27,6 +27,23 @@ def command_pattern(body: str) -> str:
     return f"^{prefix}(?:{body})$"
 
 
+def bare_command_matcher(
+    *names: str,
+    priority: int = 6,
+    block: bool = True,
+    permission=None,
+):
+    """Match only the bare parent command (allowing surrounding whitespace), never subcommands."""
+    from nonebot import on_regex
+
+    body = "|".join(re.escape(name) for name in names)
+    inner = command_pattern(body).removeprefix("^").removesuffix("$")
+    kwargs = {"flags": re.IGNORECASE, "priority": priority, "block": block}
+    if permission is not None:
+        kwargs["permission"] = permission
+    return on_regex(rf"^\s*{inner}\s*$", **kwargs)
+
+
 # Only inspect message syntax. Running a matcher rule here can start a game or send Alconna help.
 _native = WeakKeyDictionary()
 _text_rules = WeakKeyDictionary()

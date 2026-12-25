@@ -5,12 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 from nonebot.adapters import Event, Message
+from nonebot.adapters.qq import GroupMessageCreateEvent
 from nonebot.params import CommandArg
 
 from arcade_helper.search import MatchType, SongQueryResult
 
+from src.command_syntax import bare_command_matcher
 from src.plugin_routing import register_feature
 from src.plugins.platform_adapter.context import get_message_id
+from src.qq_markdown import HelpItem, render_help_markdown
 
 from ...integrations.lxns.client import lxns_client
 from ...shared.bot_response import BotResponse
@@ -150,29 +153,57 @@ async def build_arcade_song_response(
 
 def register_arcade_commands(group) -> None:
     help_cmd = group.command("help")
+    bare_cmd = bare_command_matcher("arcade")
+    register_feature(help_cmd, "arcade", stateless=True)
+    register_feature(bare_cmd, "arcade", stateless=True)
+
+    async def _send_help(event: Event):
+        plain = (
+            "🎮 支持的游戏与功能\n\n"
+            "maimai：查歌、别名、随机选曲、曲绘识别、\n"
+            "B50/R50、玩家资料、趋势图\n"
+            "CHUNITHM：查歌、别名、随机选曲\n"
+            "其他音游：查歌、曲师查询、别名、跨游戏查询\n\n"
+            "游戏列表：/arcade.list\n"
+            "详细用法：/mai.help、/chuni.help\n"
+            "通用查歌：/arcade.song <游戏> <歌曲名或ID>\n"
+            "曲师查询：/arcade.artist <游戏> <曲师名>\n"
+            "别名查询：/arcade.alias <游戏> <歌曲名或ID>\n"
+            "跨游戏查询：/arcade.games <歌曲名>\n"
+            "账号管理：/acc help\n"
+            "赛事已暂停：/event.help\n\n"
+            "其他音游需先导入曲库；管理员（SUPERUSER）使用\n"
+            "/admin.alias sync <游戏>。"
+        )
+        markdown = render_help_markdown(
+            "街机音游帮助总览",
+            [
+                HelpItem("/arcade.list", "查看已支持游戏列表", auto_send=True),
+                HelpItem("/mai.help", "舞萌 DX 详细用法（查歌/别名/B50/R50/曲绘/趋势）", auto_send=True),
+                HelpItem("/chuni.help", "中二节奏详细用法（查歌/别名/随机）", auto_send=True),
+                HelpItem("/arcade.song ", "通用查歌", label="/arcade.song <游戏> <歌曲名或ID>"),
+                HelpItem("/arcade.artist ", "曲师查询", label="/arcade.artist <游戏> <曲师名>"),
+                HelpItem("/arcade.alias ", "别名查询", label="/arcade.alias <游戏> <歌曲名或ID>"),
+                HelpItem("/arcade.games ", "跨游戏同名曲查询", label="/arcade.games <歌曲名>"),
+                HelpItem("/acc.help", "LXNS 账号绑定与管理", auto_send=True),
+                HelpItem("/event.help", "旧赛事暂停说明", auto_send=True),
+            ],
+            group=isinstance(event, GroupMessageCreateEvent),
+            footer="其他音游需先导入曲库；管理员（SUPERUSER）使用 /admin.alias sync <游戏>。",
+        )
+        await finish_with(BotResponse(
+            text=plain,
+            markdown=markdown,
+            reply_to=get_message_id(event),
+        ))
 
     @help_cmd.handle()
     async def _help(event: Event):
-        await finish_with(BotResponse(
-            text=(
-                "🎮 支持的游戏与功能\n\n"
-                "maimai：查歌、别名、随机选曲、曲绘识别、\n"
-                "B50/R50、玩家资料、趋势图\n"
-                "CHUNITHM：查歌、别名、随机选曲\n"
-                "其他音游：查歌、曲师查询、别名、跨游戏查询\n\n"
-                "游戏列表：/arcade.list\n"
-                "详细用法：/mai.help、/chuni.help\n"
-                "通用查歌：/arcade.song <游戏> <歌曲名或ID>\n"
-                "曲师查询：/arcade.artist <游戏> <曲师名>\n"
-                "别名查询：/arcade.alias <游戏> <歌曲名或ID>\n"
-                "跨游戏查询：/arcade.games <歌曲名>\n"
-                "账号管理：/acc help\n"
-                "赛事已暂停：/event.help\n\n"
-                "其他音游需先导入曲库；管理员（SUPERUSER）使用\n"
-                "/admin.alias sync <游戏>。"
-            ),
-            reply_to=get_message_id(event),
-        ))
+        await _send_help(event)
+
+    @bare_cmd.handle()
+    async def _bare_help(event: Event):
+        await _send_help(event)
 
     list_cmd = group.command("list")
 

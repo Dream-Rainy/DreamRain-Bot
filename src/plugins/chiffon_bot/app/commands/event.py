@@ -228,8 +228,14 @@ async def query_event_rank(event_name: str, event: BotEvent, send_func, finish_f
 
 
 def register_suspended_event_commands(event_group):
+    from src.command_syntax import bare_command_matcher
+
     async def paused():
         await finish_with(BotResponse(text="赛事已暂停，历届队伍和成绩已保留。"))
+
+    bare = bare_command_matcher("event")
+    register_feature(bare, "events", native=True)
+    bare.append_handler(paused)
 
     for name in ("help", "create", "list", "bind", "unbind", "rank", "songs", "submit",
                  "team.create", "team.join", "team.leave", "team.rename", "team.delete", "team.list", "team.info"):

@@ -16,8 +16,10 @@ from ...integrations.lxns.client import lxns_client
 from arcade_helper.core.errors import AccountConflictError
 from nonebot.adapters.qq import GroupMessageCreateEvent
 from nonebot.matcher import current_bot
+from src.command_syntax import bare_command_matcher
 from src.plugin_routing import register_feature, RoutedPermission
 from src.qq_identity import account_identity
+from src.qq_markdown import HelpItem, render_help_markdown
 from src.plugins.platform_adapter.context import get_message_id
 from ...shared.bot_response import BotResponse
 from ._response import finish_with, send_with
@@ -159,10 +161,10 @@ async def _wait_for_oauth_code_from_sse_or_message(
 
 def register_account_commands(acc_group):
     help_command = acc_group.command("help", force_whitespace=True)
+    bare_command = bare_command_matcher("acc")
 
-    @help_command.handle()
-    async def handle_help(event: Event):
-        await help_command.finish(
+    async def _send_help(event: Event):
+        plain = (
             "[account] 帮助\n"
             + "绑定（friend_code）：/acc.bind <friend_code>\n"
             + "OAuth 绑定：/acc.bind\n"
@@ -172,6 +174,29 @@ def register_account_commands(acc_group):
             + "设置默认账号：/acc.default set <lxns_account_key>\n"
             + "列出已绑定账号：/acc.list\n"
         )
+        markdown = render_help_markdown(
+            "LXNS 账号管理帮助",
+            [
+                HelpItem("/acc.list", "列出已绑定账号", auto_send=True),
+                HelpItem("/acc.default show", "查看当前默认账号", auto_send=True),
+                HelpItem("/acc.default set ", "切换默认账号", label="/acc.default set <account_key>"),
+                HelpItem("/acc.bind", "发起 OAuth 绑定（私聊或前往管理后台个人工具）", auto_send=True),
+                HelpItem("/acc.bind ", "使用舞萌好友码绑定", label="/acc.bind <friend_code>"),
+                HelpItem("/acc.oauth-status", "查询最近一次 OAuth 状态", auto_send=True),
+                HelpItem("/acc.unbind", "解绑 LXNS 账号", auto_send=True),
+            ],
+            group=isinstance(event, GroupMessageCreateEvent),
+            footer="官方私域 Bot 限制私聊时，可发送 /web 前往管理后台「个人工具」完成绑定与管理。",
+        )
+        await finish_with(BotResponse(text=plain, markdown=markdown))
+
+    @help_command.handle()
+    async def handle_help(event: Event):
+        await _send_help(event)
+
+    @bare_command.handle()
+    async def handle_bare_help(event: Event):
+        await _send_help(event)
 
     bind_command = acc_group.command("bind", force_whitespace=True)
 
@@ -328,5 +353,7 @@ def register_account_commands(acc_group):
         logger.debug(f"[acc.list] platform={identity.platform} accounts={len(lxns_accounts)}")
         await list_command.finish("已绑定账号：\n" + "\n".join(lines))
 
-    for matcher in (help_command, bind_command, oauth_status_command, unbind_command, default_command, list_command):
+    for matcher in (help_command, bare_command):
+        register_feature(matcher, "accounts", stateless=True)
+    for matcher in (bind_command, oauth_status_command, unbind_command, default_command, list_command):
         register_feature(matcher, "accounts")

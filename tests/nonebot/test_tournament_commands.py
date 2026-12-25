@@ -419,8 +419,10 @@ async def test_should_handle_official_qq_group_and_private_commands_after_legacy
         "/v2/groups/group-007/messages",
         "/v2/users/000123/messages",
     ]
+    from urllib.parse import unquote
+
     assert "## 赛事系统指令" in sent[0][1]["markdown"]["content"]
-    assert "/tour list" in sent[0][1]["markdown"]["content"]
+    assert "/tour list" in unquote(sent[0][1]["markdown"]["content"])
     assert "星空杯" in sent[1][1]["markdown"]["content"]
 
 

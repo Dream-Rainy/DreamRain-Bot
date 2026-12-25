@@ -121,6 +121,42 @@ sv = Service(
 
 @sv.on_fullmatch('自动报刀帮助', feature="clanbattle", stateless=True)
 async def query_help(bot, ev):
+    from nonebot.adapters.qq import GroupMessageCreateEvent
+    from src.plugins.platform_adapter import send_rendered
+    from src.qq_markdown import HelpItem, render_help_markdown
+
+    raw_bot = getattr(bot, "_bot", bot)
+    raw_event = getattr(ev, "_event", ev)
+    if isinstance(raw_bot, QQBot):
+        markdown = render_help_markdown(
+            "自动报刀帮助",
+            [
+                "### 查看进度与战报",
+                HelpItem("/状态", "查看当前 Boss 进度与血量", auto_send=True),
+                HelpItem("/今日刀表", "查看今日出刀进度", auto_send=True),
+                HelpItem("/剩余补偿", "查看今日剩余补偿刀", auto_send=True),
+                HelpItem("/当前战报", "查看本期出刀汇总", auto_send=True),
+                HelpItem("/催刀", "查看未出满三刀成员", auto_send=True),
+                HelpItem("/会战复盘", "生成本期复盘统计图", auto_send=True),
+                HelpItem("/刀伤分布", "查看五王刀伤分布", auto_send=True),
+                "### 出刀登记与预约",
+                HelpItem("/开启本期登记", "管理员开启本期出刀登记", auto_send=True),
+                HelpItem("/申请出刀 ", "申请出刀或申报伤害", label="/申请出刀 <王号> [刀型 伤害/留言]"),
+                HelpItem("/预约 ", "预约指定 Boss", label="/预约 <王号> [周目] [留言]"),
+                HelpItem("/预约表", "查看当前预约表", auto_send=True),
+                HelpItem("/挂树 ", "挂树登记", label="/挂树 <王号> [留言]"),
+                HelpItem("/查树", "查看当前挂树成员", auto_send=True),
+                HelpItem("/sl", "记录今日 SL", auto_send=True),
+                HelpItem("/登记会战成员 ", "关联本人游戏 ID", label="/登记会战成员 <游戏ID>"),
+                "### 监控与管理",
+                HelpItem("/出刀监控", "使用已绑定默认账号开启出刀监控", auto_send=True),
+                HelpItem("/取消出刀监控", "关闭本群出刀监控", auto_send=True),
+                HelpItem("/web", "前往管理后台绑定会战账号、提交极验与管理数据", auto_send=True),
+            ],
+            group=isinstance(raw_event, GroupMessageCreateEvent),
+        )
+        await send_rendered(raw_bot, raw_event, plain_text=help_text, markdown=markdown)
+        return
     await bot.send(ev, help_text)
 
 

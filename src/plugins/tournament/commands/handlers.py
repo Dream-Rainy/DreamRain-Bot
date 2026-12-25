@@ -628,14 +628,14 @@ async def _dispatch(
     tokens: list[_Token],
 ) -> RenderedView:
     if not tokens:
-        return render_help()
+        return render_help(group=actor.group_id is not None)
     subcommand = _SUBCOMMAND_ALIASES.get(
         tokens[0].text.lower(), tokens[0].text.lower()
     )
     rest = tokens[1:]
 
     if subcommand in {"help", "h"}:
-        return render_help()
+        return render_help(group=actor.group_id is not None)
 
     if subcommand == "list":
         return render_tournament_list(

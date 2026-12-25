@@ -10,7 +10,8 @@ from src.platform_identity import ProviderAlias
 from src.plugin_adapters.context import BOT_ADMIN
 from src.plugin_routing import register_feature
 from src.qq_identity import number, official_superuser, store_ready
-from src.plugins.platform_adapter import identity
+from src.qq_markdown import HelpItem, render_help_markdown
+from src.plugins.platform_adapter import identity, send_rendered
 from src.plugins.platform_adapter.context import PlatformContext
 
 from . import store  # Register permission models and their identity merger for the ORM.
@@ -98,6 +99,34 @@ def _help(official=False) -> str:
         "perm whitelist add|del <uid|@成员> | list\n"
         "perm cap grant|revoke <capability> <uid|@成员> | group grant|revoke <capability> <群> | list [capability]"
     )
+
+
+def _help_markdown(*, official: bool, group: bool) -> str:
+    if official:
+        items = [
+            HelpItem("/perm list ", "查看指定群的插件禁用状态", label="/perm list <群号/UUID/group_openid>"),
+            HelpItem("/perm glob ", "远程开关群插件", label="/perm glob on|off <plugin_id> <目标群>"),
+            HelpItem("/perm user ", "开关用户插件权限", label="/perm user on|off <plugin_id> <用户>"),
+            HelpItem("/perm matchers ", "查看插件 matcher 列表", label="/perm matchers <plugin_id>"),
+            HelpItem("/perm level list", "查看 matcher 权限等级", auto_send=True),
+            HelpItem("/perm blacklist list", "查看全局黑名单", auto_send=True),
+            HelpItem("/perm whitelist list", "查看全局白名单", auto_send=True),
+            HelpItem("/perm cap list", "查看已授予的能力列表", auto_send=True),
+            HelpItem("/perm cap grant ", "授予用户能力", label="/perm cap grant <capability> <用户>"),
+            HelpItem("/perm cap group grant ", "授予整群能力", label="/perm cap group grant <capability> <群>"),
+        ]
+    else:
+        items = [
+            HelpItem("/perm list", "查看当前群插件状态", auto_send=True),
+            HelpItem("/perm on ", "在当前群启用插件", label="/perm on <plugin_id>"),
+            HelpItem("/perm off ", "在当前群禁用插件", label="/perm off <plugin_id>"),
+            HelpItem("/perm user ", "开关用户插件权限", label="/perm user on|off <plugin_id> <uid|@成员>"),
+            HelpItem("/perm blacklist list", "查看全局黑名单", auto_send=True),
+            HelpItem("/perm whitelist list", "查看全局白名单", auto_send=True),
+            HelpItem("/perm cap list", "查看能力授予列表", auto_send=True),
+            HelpItem("/perm cap grant ", "授予能力", label="/perm cap grant <capability> <uid|@成员>"),
+        ]
+    return render_help_markdown("权限管理 /perm 帮助", items, group=group)
 
 
 async def _set_user_rule(
@@ -331,14 +360,20 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()) -> None:
     uuid_permissions = official_c2c or official_group or store_ready()
     app_id = identity.official_app_id(bot)
     parts = args.extract_plain_text().strip().split()
-    if not parts:
-        await _cmd.finish(_help(official_c2c))
+    if not parts or parts[0].lower() in ("help", "h", "帮助"):
+        plain = _help(official_c2c)
+        if official_c2c or official_group:
+            await send_rendered(
+                bot,
+                event,
+                plain_text=plain,
+                markdown=_help_markdown(official=official_c2c, group=official_group),
+            )
+            await _cmd.finish()
+        await _cmd.finish(plain)
 
     mgr = get_permission_manager()
     sub = parts[0].lower()
-
-    if sub in ("help", "h", "帮助"):
-        await _cmd.finish(_help(official_c2c))
     if official_c2c and sub not in {"list", "glob", "g", "matchers", "level", "user", "blacklist", "whitelist", "cap"}:
         await _cmd.finish("官方好友私聊支持用户权限与远程群权限（list/glob）。当前群内开关请在目标群操作。")
 

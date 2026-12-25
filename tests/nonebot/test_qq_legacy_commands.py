@@ -54,10 +54,13 @@ async def test_arcade_help_accepts_configured_separator_on_a_native_qq_group(
         ctx.receive_event(official, event)
 
     # Assert a usable help response in the original group.
+    from urllib.parse import unquote
+
     [(path, payload)] = requests
     assert path == "/v2/groups/group-007/messages"
     assert payload["msg_id"] == "arcade-quick-help"
-    assert "/arcade.song" in payload["content"]
+    text = payload.get("content") or unquote((payload.get("markdown") or {}).get("content", ""))
+    assert "/arcade.song" in text
 
 
 async def test_calculator_keeps_an_english_word_starting_with_cal_as_chat(app, seeded_song_db, qq_transport):
@@ -111,11 +114,13 @@ async def test_game_queries_respond_in_an_official_friend_chat(
 
 
 @pytest.mark.parametrize(("plugin", "command", "response"), [
-    ("kanna_note", "环奈笔记帮助", "[日程] 活动日历"),
+    ("kanna_note", "环奈笔记帮助", "活动日历"),
     ("priconne", "/自动报刀帮助", "开启本期登记"),
     ("nonebot_plugin_tarot", "塔罗牌 帮助", "得到单张塔罗牌回应"),
 ])
 async def test_plugin_help_requires_no_legacy_member(app, seeded_song_db, qq_transport, plugin, command, response):
+    from urllib.parse import unquote
+
     # Arrange a group where only the official API identifiers are known.
     bot, requests = qq_transport
     if plugin == "priconne":
@@ -132,7 +137,8 @@ async def test_plugin_help_requires_no_legacy_member(app, seeded_song_db, qq_tra
     # Assert a single actual response.
     [(path, body)] = requests
     assert path == "/v2/groups/group-007/messages"
-    assert response in body["content"]
+    text = body.get("content") or unquote((body.get("markdown") or {}).get("content", ""))
+    assert response in text
 
 
 async def test_member_cannot_correct_a_knife_from_an_official_group(app, seeded_song_db, qq_transport):
@@ -170,9 +176,12 @@ async def test_perm_requires_a_superuser_of_the_current_app_in_private(
     # Assert only this app's configured private superuser gets help.
     assert len(requests) == int(reply)
     if reply:
+        from urllib.parse import unquote
+
         [(path, body)] = requests
         assert path == "/v2/users/000123/messages"
-        assert "perm user on|off" in body["content"]
+        text = body.get("content") or unquote((body.get("markdown") or {}).get("content", ""))
+        assert "perm user on|off" in text
 
 
 async def test_arena_screenshot_continues_only_in_the_original_group(

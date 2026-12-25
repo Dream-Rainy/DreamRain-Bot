@@ -8,10 +8,12 @@ from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
 
+from src.command_syntax import bare_command_matcher
 from src.plugin_routing import register_feature
-from src.plugins.platform_adapter import send_to_event
+from src.plugins.platform_adapter import send_rendered, send_to_event
 from src.plugins.platform_adapter.identity import subjects_for_event
 from src.qq_identity import OfficialIdentity, legacy_user
+from src.qq_markdown import HelpItem, render_help_markdown
 
 from . import ops_adapter, permissions_adapter, selfservice_adapter
 from .config import Config
@@ -36,9 +38,11 @@ ops_adapter.register()
 
 command = on_command("管理后台", priority=5, block=True)
 web_command = on_command("web", priority=5, block=True)
+global_help_command = bare_command_matcher("help", "帮助", priority=6, block=True)
 
 register_feature(command, "management", native=True)
 register_feature(web_command, "management", native=True)
+register_feature(global_help_command, "management", stateless=True)
 
 
 def _entry_url() -> str:
@@ -54,6 +58,57 @@ def _web_help() -> str:
         "/web status — 查看绑定状态\n"
         "/web unbind — 解除当前绑定"
     )
+
+
+def _web_help_markdown(*, group: bool) -> str:
+    entry = _entry_url() if config.management_web_relay_url else "管理后台入口尚未配置"
+    return render_help_markdown(
+        "管理后台 /web 帮助",
+        [
+            HelpItem("/web status", "查看当前身份绑定状态", auto_send=True),
+            HelpItem("/web bind ", "绑定当前身份", label="/web bind <验证码>"),
+            HelpItem("/web reset ", "验证密码重置", label="/web reset <验证码>"),
+            HelpItem("/web unbind", "解除当前身份绑定", auto_send=True),
+        ],
+        group=group,
+        intro=f"入口地址：{entry}",
+    )
+
+
+@global_help_command.handle()
+async def show_global_help(bot: Bot, event: Event):
+    plain = (
+        "DreamRain Bot 帮助菜单\n"
+        "音游总览：/arcade.help（或直接发 /arcade）\n"
+        "舞萌 DX：/mai.help（或直接发 /mai）\n"
+        "中二节奏：/chuni.help（或直接发 /chuni）\n"
+        "LXNS 账号：/acc.help（或直接发 /acc）\n"
+        "通用赛事：/tour help（或直接发 /tour）\n"
+        "管理后台：/web help（或直接发 /web）\n"
+        "公主连结会战：/自动报刀帮助\n"
+        "公主连结竞技场：/竞技场帮助\n"
+        "环奈笔记日历：/环奈笔记帮助\n"
+        "OpenID 身份：/openid"
+    )
+    markdown = render_help_markdown(
+        "DreamRain Bot 帮助菜单",
+        [
+            HelpItem("/arcade.help", "街机音游总览", auto_send=True),
+            HelpItem("/mai.help", "舞萌 DX 查歌 / B50 / R50", auto_send=True),
+            HelpItem("/chuni.help", "中二节奏查歌 / 随机", auto_send=True),
+            HelpItem("/acc.help", "LXNS 账号绑定与切换", auto_send=True),
+            HelpItem("/tour help", "通用多游戏赛事系统", auto_send=True),
+            HelpItem("/web help", "独立管理后台与个人工具", auto_send=True),
+            HelpItem("/自动报刀帮助", "公主连结公会战报刀与监控", auto_send=True),
+            HelpItem("/竞技场帮助", "公主连结竞技场查询与订阅", auto_send=True),
+            HelpItem("/环奈笔记帮助", "公主连结角色资料与活动日历", auto_send=True),
+            HelpItem("/openid", "查看 OpenID 身份与绑定方式", auto_send=True),
+        ],
+        group=isinstance(event, GroupMessageCreateEvent),
+        footer="提示：直接发送父指令（如 /mai、/chuni、/acc、/arcade、/tour、/web）即可打开对应帮助。",
+    )
+    await send_rendered(bot, event, plain_text=plain, markdown=markdown)
+    await global_help_command.finish()
 
 
 async def notify_permissions_invalidated(subject_uuid: str | None = None) -> None:
@@ -148,7 +203,15 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
         or subcommand not in {"bind", "reset", "status", "unbind"}
         or len(parts) != expected
     ):
-        await send_to_event(bot, event, _web_help())
+        if isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent)):
+            await send_rendered(
+                bot,
+                event,
+                plain_text=_web_help(),
+                markdown=_web_help_markdown(group=isinstance(event, GroupMessageCreateEvent)),
+            )
+        else:
+            await send_to_event(bot, event, _web_help())
         await web_command.finish()
 
     unavailable = await _web_backend_error()

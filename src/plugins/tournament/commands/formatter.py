@@ -64,7 +64,9 @@ def _format_payload(payload: dict[str, Any]) -> str:
     return "，".join(f"{key}={value}" for key, value in payload.items())
 
 
-def render_help() -> RenderedView:
+def render_help(*, group: bool = True) -> RenderedView:
+    from src.qq_markdown import HelpItem, render_help_markdown
+
     plain_lines = [
         "赛事系统指令：",
         "/tour list — 查看可见赛事",
@@ -79,21 +81,24 @@ def render_help() -> RenderedView:
         "/tour score <赛事> <选手> <游戏> <课题> key=value... [--stage=<阶段>] — 录入成绩",
         "/tour sync <赛事> [阶段] [--dry-run] — 外置拉分预览或执行",
     ]
-    markdown_lines = [
-        "## 赛事系统指令",
-        "- `/tour list`：查看可见赛事",
-        "- `/tour info <赛事> [阶段]`：查看规则、阶段与课题曲",
-        "- `/tour join <赛事> [赛道]`：自主报名",
-        "- `/tour pick <赛事> <游戏...> [--stage=<阶段>]`：选择参赛游戏",
-        "- `/tour team create|join|leave|info ...`：队伍操作",
-        "- `/tour me [赛事] [阶段]`：查看自己的成绩与剩余更新次数",
-        "- `/tour rank [赛事] [榜单]`：查看榜单与晋级线",
-        "- `/tour register <赛事> <昵称> [@|QQ|-] [赛道]`：工作人员建档",
-        "- `/tour bind <赛事> <选手> <@|QQ>`：工作人员绑定身份",
-        "- `/tour score <赛事> <选手> <游戏> <课题> key=value... [--stage=<阶段>]`：录入成绩",
-        "- `/tour sync <赛事> [阶段] [--dry-run]`：外置拉分预览或执行",
-    ]
-    return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
+    markdown = render_help_markdown(
+        "赛事系统指令",
+        [
+            HelpItem("/tour list", "查看可见赛事", auto_send=True),
+            HelpItem("/tour info ", "查看规则、阶段与课题曲", label="/tour info <赛事> [阶段]"),
+            HelpItem("/tour join ", "自主报名", label="/tour join <赛事> [赛道]"),
+            HelpItem("/tour pick ", "选择参赛游戏", label="/tour pick <赛事> <游戏...>"),
+            HelpItem("/tour team ", "队伍操作（create/join/leave/info）", label="/tour team ..."),
+            HelpItem("/tour me", "查看自己的成绩与剩余更新次数", auto_send=True),
+            HelpItem("/tour rank", "查看榜单与晋级线", auto_send=True),
+            HelpItem("/tour register ", "工作人员建档", label="/tour register <赛事> <昵称>"),
+            HelpItem("/tour bind ", "工作人员绑定身份", label="/tour bind <赛事> <选手> <@|QQ>"),
+            HelpItem("/tour score ", "录入成绩", label="/tour score <赛事> <选手> <游戏> <课题> ..."),
+            HelpItem("/tour sync ", "外置拉分预览或执行", label="/tour sync <赛事> [阶段] [--dry-run]"),
+        ],
+        group=group,
+    )
+    return RenderedView("\n".join(plain_lines), markdown)
 
 
 def render_tournament_list(events: Iterable[TournamentEvent]) -> RenderedView:

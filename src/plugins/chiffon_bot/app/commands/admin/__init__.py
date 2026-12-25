@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 
 from nonebot.adapters import Bot, Event, Message
-from nonebot.adapters.qq import C2CMessageCreateEvent
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.params import CommandArg
 
+from src.command_syntax import bare_command_matcher
 from src.plugin_adapters.context import BOT_ADMIN
 from src.plugin_routing import register_feature
+from src.plugins.platform_adapter import send_rendered
+from src.qq_markdown import HelpItem, render_help_markdown
 
 from ....integrations.lxns.client import lxns_client
 from ....infra.html_render import _clear_background_cache
@@ -108,6 +111,44 @@ def _format_embedding_status(*, local_details: bool = True) -> str:
 
 def register_admin_commands(admin_group) -> None:
     """Register cross-domain admin commands."""
+
+    help_cmd = admin_group.command("help", force_whitespace=True, permission=BOT_ADMIN)
+    bare_cmd = bare_command_matcher("admin", permission=BOT_ADMIN)
+    register_feature(help_cmd, "management", stateless=True)
+    register_feature(bare_cmd, "management", stateless=True)
+
+    async def _send_admin_help(bot: Bot, event: Event):
+        plain = (
+            "[admin] 管理员帮助\n"
+            "刷新曲库：/admin.update | /admin.update status\n"
+            "清理图片缓存：/admin.clean\n"
+            "搜索诊断：/admin.search pending | /admin.search embedding status\n"
+            "别名审核：/admin.alias pending | /admin.alias sync <游戏>\n"
+        )
+        markdown = render_help_markdown(
+            "管理员命令帮助",
+            [
+                HelpItem("/admin.update", "后台刷新音游曲库", auto_send=True),
+                HelpItem("/admin.update status", "查看曲库同步状态", auto_send=True),
+                HelpItem("/admin.clean", "清理图片与模板缓存", auto_send=True),
+                HelpItem("/admin.search pending", "查看待审核搜索候选", auto_send=True),
+                HelpItem("/admin.search embedding status", "查看 Embedding 缓存状态", auto_send=True),
+                HelpItem("/admin.alias pending", "查看待审别名队列", auto_send=True),
+                HelpItem("/admin.alias sync ", "同步指定音游曲库", label="/admin.alias sync <游戏>"),
+            ],
+            group=isinstance(event, GroupMessageCreateEvent),
+        )
+        await send_rendered(bot, event, plain_text=plain, markdown=markdown)
+
+    @help_cmd.handle()
+    async def _help(bot: Bot, event: Event):
+        await _send_admin_help(bot, event)
+        await help_cmd.finish()
+
+    @bare_cmd.handle()
+    async def _bare_help(bot: Bot, event: Event):
+        await _send_admin_help(bot, event)
+        await bare_cmd.finish()
 
     update_cmd = admin_group.command("update", force_whitespace=True, permission=BOT_ADMIN)
     register_feature(update_cmd, "management", stateless=True)
