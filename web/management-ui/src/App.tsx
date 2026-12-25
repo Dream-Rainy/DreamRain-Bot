@@ -18,22 +18,26 @@ import {
   Typography,
 } from "antd";
 import {
+  ControlOutlined,
   LogoutOutlined,
   MenuOutlined,
   ReloadOutlined,
   SafetyOutlined,
   TagsOutlined,
   TeamOutlined,
+  ToolOutlined,
   TrophyOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { apiRequest, setUnauthorizedHandler } from "./api/client";
 import { AuthPage } from "./pages/AuthPage";
 import { AccountPage } from "./pages/AccountPage";
+import { SelfServicePage } from "./pages/SelfServicePage";
 import { ClanbattlePage } from "./pages/ClanbattlePage";
 import { AliasesPage } from "./pages/AliasesPage";
 import { TournamentPage } from "./pages/TournamentPage";
 import { PermissionsPage } from "./pages/PermissionsPage";
+import { OpsPage } from "./pages/OpsPage";
 import { MODULE_META, type ModuleId, type Profile } from "./types";
 
 const { Header, Sider, Content } = Layout;
@@ -41,18 +45,22 @@ const { Text } = Typography;
 
 const MODULE_ORDER: ModuleId[] = [
   "account",
+  "selfservice",
   "clanbattle",
   "aliases",
   "tournament",
   "permissions",
+  "ops",
 ];
 
 const MODULE_ICONS: Record<ModuleId, React.ReactNode> = {
   account: <UserOutlined />,
+  selfservice: <ToolOutlined />,
   clanbattle: <TeamOutlined />,
   aliases: <TagsOutlined />,
   tournament: <TrophyOutlined />,
   permissions: <SafetyOutlined />,
+  ops: <ControlOutlined />,
 };
 
 function parseRoute(pathname: string): ModuleId | "login" | "root" | "unknown" {
@@ -60,16 +68,18 @@ function parseRoute(pathname: string): ModuleId | "login" | "root" | "unknown" {
   if (clean === "/manage") return "root";
   if (clean === "/manage/login") return "login";
   if (clean === "/manage/account") return "account";
+  if (clean === "/manage/selfservice") return "selfservice";
   if (clean === "/manage/clanbattle") return "clanbattle";
   if (clean === "/manage/aliases") return "aliases";
   if (clean === "/manage/tournament") return "tournament";
   if (clean === "/manage/permissions") return "permissions";
+  if (clean === "/manage/ops") return "ops";
   return "unknown";
 }
 
 function defaultModuleFor(profile: Profile): ModuleId {
   if (!profile.bound) return "account";
-  for (const id of ["clanbattle", "aliases", "tournament", "permissions"] as ModuleId[]) {
+  for (const id of ["clanbattle", "aliases", "tournament", "permissions", "ops", "selfservice"] as ModuleId[]) {
     if ((profile.modules || []).includes(id)) return id;
   }
   return "account";
@@ -309,6 +319,14 @@ export default function App() {
         />
       );
     }
+    if (activeModule === "selfservice") {
+      return (
+        <SelfServicePage
+          profile={profile}
+          onReloadProfile={reloadProfile}
+        />
+      );
+    }
     if (activeModule === "clanbattle") {
       return <ClanbattlePage profile={profile} />;
     }
@@ -317,6 +335,9 @@ export default function App() {
     }
     if (activeModule === "tournament") {
       return <TournamentPage />;
+    }
+    if (activeModule === "ops") {
+      return <OpsPage profile={profile} />;
     }
     return <PermissionsPage profile={profile} onReloadProfile={reloadProfile} />;
   };
@@ -366,7 +387,7 @@ export default function App() {
             gap: 12,
           }}
         >
-          <Space align="center" size={12}>
+          <Space align="center" size={12} style={{ minWidth: 0 }}>
             {isMobile ? (
               <Button
                 type="text"
@@ -382,7 +403,7 @@ export default function App() {
             />
           </Space>
 
-          <Space size={12}>
+          <Space size={isMobile ? 8 : 12} style={{ flexShrink: 0 }}>
             <Tag
               color={profile.bot_online ? "success" : "warning"}
               style={{ marginInlineEnd: 0 }}

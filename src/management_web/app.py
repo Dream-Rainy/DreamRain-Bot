@@ -45,9 +45,22 @@ from .uplink_hub import UplinkHub, UplinkOfflineError
 SESSION_COOKIE = "dr_manage_session"
 _MAX_JSON_BYTES = 65536
 _CHALLENGE_TTL_SECONDS = 600
-_ALLOWED_MODULES = ("clanbattle", "aliases", "tournament", "permissions")
+_ALLOWED_MODULES = ("selfservice", "clanbattle", "aliases", "tournament", "permissions", "ops")
 _ALLOWED_MODULE_SET = frozenset(_ALLOWED_MODULES)
 _MODULE_SUBPATH_PATTERN = re.compile(r"^[A-Za-z0-9_/-]+$")
+
+
+def _payload_subject_uuids(payload: dict[str, Any]) -> list[str]:
+    result: list[str] = []
+    primary = payload.get("subject_uuid")
+    if isinstance(primary, str) and primary.strip():
+        result.append(primary.strip())
+    extras = payload.get("subject_uuids")
+    if isinstance(extras, list):
+        for item in extras:
+            if isinstance(item, str) and item.strip() and item.strip() not in result:
+                result.append(item.strip())
+    return result
 
 
 def _parse_json_object(raw: str | None) -> dict[str, Any] | None:
@@ -338,7 +351,23 @@ def attach_management(
         snapshot = _normalize_permissions(data)
         snapshot_json = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
         refreshed_at = utcnow()
+        resolved_legacy_qq = data.get("legacy_qq")
+        resolved_legacy_qq = (
+            resolved_legacy_qq.strip()
+            if isinstance(resolved_legacy_qq, str) and resolved_legacy_qq.strip()
+            else None
+        )
         async with db.session() as session:
+            if resolved_legacy_qq and binding.legacy_qq != resolved_legacy_qq:
+                db_binding = await session.get(WebIdentityBinding, binding.id)
+                if db_binding is not None:
+                    db_binding.legacy_qq = resolved_legacy_qq
+                    if not db_binding.external_label or db_binding.external_label.startswith("qq:"):
+                        db_binding.external_label = f"QQ {resolved_legacy_qq}"
+                    db_binding.updated_at = refreshed_at
+                binding.legacy_qq = resolved_legacy_qq
+                if not binding.external_label or binding.external_label.startswith("qq:"):
+                    binding.external_label = f"QQ {resolved_legacy_qq}"
             row = await session.get(WebPermissionCache, binding.subject_uuid)
             if row is None:
                 session.add(
@@ -782,9 +811,10 @@ def attach_management(
             if not subject_uuid:
                 raise HTTPException(409, "绑定信息不完整")
 
+            subject_uuids = _payload_subject_uuids(payload)
             existing_subject = await session.scalar(
                 select(WebIdentityBinding).where(
-                    WebIdentityBinding.subject_uuid == subject_uuid
+                    WebIdentityBinding.subject_uuid.in_(subject_uuids)
                 )
             )
             if existing_subject is not None and existing_subject.user_id != user.id:
@@ -817,7 +847,7 @@ def attach_management(
                 binding.bound_at = now
                 binding.updated_at = now
             challenge.status = "consumed"
-            cache_subjects = {subject_uuid}
+            cache_subjects = set(subject_uuids)
             if old_subject:
                 cache_subjects.add(old_subject)
             await session.execute(
@@ -876,10 +906,10 @@ def attach_management(
             code = normalize_challenge_code(payload.get("code"))
         except ValueError:
             return {"ok": False, "detail": "验证码格式不正确"}
-        subject_raw = payload.get("subject_uuid")
-        if not isinstance(subject_raw, str) or not subject_raw.strip():
+        subject_uuids = _payload_subject_uuids(payload)
+        if not subject_uuids:
             return {"ok": False, "detail": "绑定信息不完整"}
-        subject_uuid = subject_raw.strip()
+        subject_uuid = subject_uuids[0]
 
         now = utcnow()
         async with db.session() as session:
@@ -893,7 +923,7 @@ def attach_management(
                 return {"ok": False, "detail": "验证码不存在或已过期"}
             existing = await session.scalar(
                 select(WebIdentityBinding).where(
-                    WebIdentityBinding.subject_uuid == subject_uuid
+                    WebIdentityBinding.subject_uuid.in_(subject_uuids)
                 )
             )
             if existing is not None and existing.user_id != challenge.user_id:
@@ -907,6 +937,7 @@ def attach_management(
             legacy_qq_raw = payload.get("legacy_qq")
             verified_payload = {
                 "subject_uuid": subject_uuid,
+                "subject_uuids": subject_uuids,
                 "adapter": str(payload.get("adapter") or ""),
                 "bot_id": str(payload.get("bot_id") or ""),
                 "platform_id": str(payload.get("platform_id") or ""),
@@ -931,8 +962,8 @@ def attach_management(
             code = normalize_challenge_code(payload.get("code"))
         except ValueError:
             return {"ok": False, "detail": "验证码格式不正确"}
-        subject_uuid = payload.get("subject_uuid")
-        if not isinstance(subject_uuid, str) or not subject_uuid:
+        subject_uuids = _payload_subject_uuids(payload)
+        if not subject_uuids:
             return {
                 "ok": False,
                 "detail": "请使用该账号已绑定的 QQ 身份进行验证",
@@ -949,7 +980,7 @@ def attach_management(
             ):
                 return {"ok": False, "detail": "验证码不存在或已过期"}
             binding = await _find_binding(session, challenge.user_id)
-            if binding is None or binding.subject_uuid != subject_uuid:
+            if binding is None or binding.subject_uuid not in subject_uuids:
                 return {
                     "ok": False,
                     "detail": "请使用该账号已绑定的 QQ 身份进行验证",
@@ -963,36 +994,38 @@ def attach_management(
         return {"ok": True, "username": username}
 
     async def handle_bind_unbind(payload: dict[str, Any]) -> dict[str, Any]:
-        subject_uuid = payload.get("subject_uuid")
-        if not isinstance(subject_uuid, str) or not subject_uuid:
+        subject_uuids = _payload_subject_uuids(payload)
+        if not subject_uuids:
             return {"ok": True, "unbound": False, "username": None}
         async with db.session() as session:
             binding = await session.scalar(
                 select(WebIdentityBinding).where(
-                    WebIdentityBinding.subject_uuid == subject_uuid
+                    WebIdentityBinding.subject_uuid.in_(subject_uuids)
                 )
             )
             if binding is None:
                 return {"ok": True, "unbound": False, "username": None}
             user = await session.get(WebUser, binding.user_id)
             username = user.username if user is not None else None
+            cache_subjects = set(subject_uuids)
+            cache_subjects.add(binding.subject_uuid)
             await session.delete(binding)
             await session.execute(
                 delete(WebPermissionCache).where(
-                    WebPermissionCache.subject_uuid == subject_uuid
+                    WebPermissionCache.subject_uuid.in_(cache_subjects)
                 )
             )
             await session.commit()
         return {"ok": True, "unbound": True, "username": username}
 
     async def handle_bind_status(payload: dict[str, Any]) -> dict[str, Any]:
-        subject_uuid = payload.get("subject_uuid")
-        if not isinstance(subject_uuid, str) or not subject_uuid:
+        subject_uuids = _payload_subject_uuids(payload)
+        if not subject_uuids:
             return {"ok": True, "bound": False, "username": None, "bound_at": None}
         async with db.session() as session:
             binding = await session.scalar(
                 select(WebIdentityBinding).where(
-                    WebIdentityBinding.subject_uuid == subject_uuid
+                    WebIdentityBinding.subject_uuid.in_(subject_uuids)
                 )
             )
             if binding is None:
@@ -1201,10 +1234,12 @@ def attach_management(
                 "/manage/",
                 "/manage/login/",
                 "/manage/account/",
+                "/manage/selfservice/",
                 "/manage/clanbattle/",
                 "/manage/aliases/",
                 "/manage/tournament/",
                 "/manage/permissions/",
+                "/manage/ops/",
             ):
                 app.add_api_route(
                     path,

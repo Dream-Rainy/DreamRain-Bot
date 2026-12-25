@@ -1,9 +1,11 @@
 export type ModuleId =
   | "account"
+  | "selfservice"
   | "clanbattle"
   | "aliases"
   | "tournament"
-  | "permissions";
+  | "permissions"
+  | "ops";
 
 export interface WebUserInfo {
   id: string;
@@ -70,6 +72,11 @@ export const MODULE_META: Record<
     path: "/manage/account/",
     description: "管理登录密码与 QQ / OpenID 身份绑定",
   },
+  selfservice: {
+    title: "个人工具",
+    path: "/manage/selfservice/",
+    description: "舞萌/中二 LXNS、公主连结会战与极验验证、OpenID 认领与群聊按钮绑定",
+  },
   clanbattle: {
     title: "公会战指挥台",
     path: "/manage/clanbattle/",
@@ -89,5 +96,10 @@ export const MODULE_META: Record<
     title: "权限管理",
     path: "/manage/permissions/",
     description: "全局能力授权、插件开关、黑白名单与 Web 账号管理",
+  },
+  ops: {
+    title: "运维中心",
+    path: "/manage/ops/",
+    description: "超管专用：OpenID 路由审批、曲库/缓存/花名册维护、会战与竞技场运维",
   },
 };

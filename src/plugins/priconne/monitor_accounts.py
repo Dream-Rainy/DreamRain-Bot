@@ -345,6 +345,24 @@ async def pending_challenges(owner, scope):
         return [(token, url, expires - now) for token, url, expires in rows]
 
 
+async def pending_challenges_for_owner(owner):
+    async with identity.get_session() as db, db.begin():
+        owner = await active(db, owner, "user", lock=False)
+        now = int(time.time())
+        rows = await db.execute(
+            select(
+                LoginChallenge.token,
+                LoginChallenge.url,
+                LoginChallenge.expires,
+                LoginChallenge.scope,
+            )
+            .filter_by(owner=owner)
+            .where(LoginChallenge.expires > now, LoginChallenge.answer.is_(None))
+            .order_by(LoginChallenge.expires.asc())
+        )
+        return [(token, url, max(0, expires - now), scope) for token, url, expires, scope in rows]
+
+
 async def count_pending_challenges(scope) -> int:
     async with identity.get_session() as db:
         result = await db.execute(
@@ -358,9 +376,17 @@ async def answer_challenge(owner, scope, token, answer):
         raise ValueError("验证码不能为空。")
     async with identity.get_session() as db, db.begin():
         owner = await active(db, owner, "user")
-        result = await db.execute(update(LoginChallenge).where(
-            LoginChallenge.owner == owner, LoginChallenge.scope == scope, LoginChallenge.token == token,
-            LoginChallenge.expires > int(time.time()), LoginChallenge.answer.is_(None)).values(answer=answer.strip()))
+        conditions = [
+            LoginChallenge.owner == owner,
+            LoginChallenge.token == token,
+            LoginChallenge.expires > int(time.time()),
+            LoginChallenge.answer.is_(None),
+        ]
+        if scope is not None:
+            conditions.append(LoginChallenge.scope == scope)
+        result = await db.execute(
+            update(LoginChallenge).where(*conditions).values(answer=answer.strip())
+        )
         if not result.rowcount:
             raise ValueError("本会话没有对应的待处理验证码。")
 

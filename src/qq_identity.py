@@ -444,6 +444,40 @@ async def confirm_link(code, member):
         await _consume(r, db)
 
 
+async def link_verified_official(
+    target: OfficialIdentity,
+    *,
+    existing_who: OfficialIdentity | None = None,
+    qq: str | None = None,
+    source: str = "web-btn",
+) -> str | None:
+    """Attach a newly proven OfficialIdentity to an existing verified QQ or official identity."""
+    async with in_transaction() as db:
+        resolved_qq = number(qq) if qq else None
+        if resolved_qq is not None:
+            await associate_verified_number(resolved_qq, target, db, source=source)
+            return resolved_qq
+        if existing_who is None:
+            raise BindingError("缺少已核验的源身份。")
+        source_acc = await _account("qq_official", existing_who.key, db, metadata={"source": "native"})
+        target_acc = await UserAccount.filter(
+            platform="qq_official", account_key=target.key
+        ).using_db(db).select_for_update().first()
+        if (
+            target_acc
+            and target_acc.user_id != source_acc.user_id
+            and await UserAccount.filter(user_id=target_acc.user_id, platform="qq").using_db(db).exists()
+        ):
+            await _attach_official(existing_who, target_acc.user_id, db)
+        else:
+            await _attach_official(target, source_acc.user_id, db)
+        for verified, linked in ((existing_who, target), (target, existing_who)):
+            if found_qq := await legacy_user(verified):
+                await associate_verified_number(found_qq, linked, db, source=source)
+                return found_qq
+        return None
+
+
 async def issue_recovery(code, app, verified_qq):
     async with in_transaction() as db:
         r = await _request(code, "recover", db)

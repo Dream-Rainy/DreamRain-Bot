@@ -820,3 +820,112 @@ def test_uplink_rejects_invalid_token(management_client):
         ) as websocket:
             websocket.receive_json()
     assert error.value.code == 1008
+
+
+def test_multi_scope_subject_uuids_match_existing_binding_across_reset_status_unbind_and_conflict(
+    management_client,
+):
+    app, client = management_client
+    bot = UplinkBot(
+        client,
+        on_rpc=lambda _frame: (
+            200,
+            {
+                "is_superuser": False,
+                "blocked": False,
+                "capabilities": [],
+                "modules": [],
+                "clanbattle_groups": [],
+            },
+        ),
+    )
+    try:
+        # Arrange: Alice binds her account from group A (subject-group-a)
+        alice_token, _ = _register(client, "AliceMulti", password="OldPassword1")
+        bob_token, _ = _register(client, "BobMulti", password="OldPassword1")
+        _bind_user(
+            client,
+            bot,
+            alice_token,
+            subject_uuid="subject-group-a",
+            adapter="qq",
+            bot_id="app-1",
+            platform_id="OPENID-ALICE",
+            legacy_qq=None,
+        )
+
+        # Act 1: Alice checks /web status from C2C (subject-c2c), with linked subject_uuids
+        status_ack = bot.send_event(
+            "bind.status",
+            {
+                "subject_uuid": "subject-c2c",
+                "subject_uuids": ["subject-c2c", "subject-group-a"],
+            },
+        )
+
+        # Act 2: Bob tries to bind the same OpenID from group B (subject-group-b)
+        bob_start = _api(
+            client,
+            "POST",
+            "/manage/api/account/bind/start",
+            token=bob_token,
+            json_body={},
+            write=True,
+        )
+        bob_conflict = bot.send_event(
+            "bind.submit",
+            {
+                "code": bob_start.json()["code"],
+                "subject_uuid": "subject-group-b",
+                "subject_uuids": ["subject-group-b", "subject-group-a"],
+                "adapter": "qq",
+                "bot_id": "app-1",
+                "platform_id": "OPENID-ALICE",
+                "legacy_qq": None,
+                "display_name": "Alice QQ",
+                "external_label": "qq:OPENID-ALICE",
+            },
+        )
+
+        # Act 3: Alice starts password reset and verifies from C2C (subject-c2c)
+        reset_start = _api(
+            client,
+            "POST",
+            "/manage/api/auth/reset/start",
+            json_body={"username": "AliceMulti"},
+            write=True,
+        )
+        assert reset_start.status_code == 200, reset_start.text
+        reset_ack = bot.send_event(
+            "reset.submit",
+            {
+                "code": reset_start.json()["code"],
+                "subject_uuid": "subject-c2c",
+                "subject_uuids": ["subject-c2c", "subject-group-a"],
+            },
+        )
+
+        # Act 4: Alice unbinds from C2C (subject-c2c)
+        unbind_ack = bot.send_event(
+            "bind.unbind",
+            {
+                "subject_uuid": "subject-c2c",
+                "subject_uuids": ["subject-c2c", "subject-group-a"],
+            },
+        )
+
+        # Assert
+        assert status_ack["ok"] is True
+        assert status_ack["data"]["bound"] is True
+        assert status_ack["data"]["username"] == "AliceMulti"
+
+        assert bob_conflict["ok"] is False
+        assert bob_conflict["detail"] == "该 QQ 身份已绑定其他管理账号，请先解绑"
+
+        assert reset_ack["ok"] is True
+        assert reset_ack["data"] == {"username": "AliceMulti"}
+
+        assert unbind_ack["ok"] is True
+        assert unbind_ack["data"] == {"unbound": True, "username": "AliceMulti"}
+    finally:
+        bot.close(app)

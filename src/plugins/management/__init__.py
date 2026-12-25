@@ -13,7 +13,7 @@ from src.plugins.platform_adapter import send_to_event
 from src.plugins.platform_adapter.identity import subjects_for_event
 from src.qq_identity import OfficialIdentity, legacy_user
 
-from . import permissions_adapter
+from . import ops_adapter, permissions_adapter, selfservice_adapter
 from .config import Config
 from .portal import Portal
 from .session import Sessions
@@ -31,6 +31,8 @@ portal = Portal(Sessions(superusers=lambda: driver.config.superusers))
 bridge = None
 uplink: ManagementUplink | None = None
 permissions_adapter.register()
+selfservice_adapter.register()
+ops_adapter.register()
 
 command = on_command("管理后台", priority=5, block=True)
 web_command = on_command("web", priority=5, block=True)
@@ -104,6 +106,30 @@ async def _event_subject(bot: Bot, event: Event) -> str:
     return (await subjects_for_event(bot, event)).user
 
 
+async def _event_subjects(bot: Bot, event: Event) -> tuple[str, list[str]]:
+    subject_uuid = await _event_subject(bot, event)
+    adapter = bot.adapter.get_name().split(maxsplit=1)[0].lower()
+    if adapter == "qq" or isinstance(
+        event, (C2CMessageCreateEvent, GroupMessageCreateEvent)
+    ):
+        try:
+            from src.plugins.platform_adapter import identity
+
+            async with identity.get_session() as db:
+                linked = await identity.same_user_subjects(
+                    db,
+                    subject_uuid,
+                    app_id=str(bot.self_id),
+                    openid=str(event.get_user_id()),
+                )
+            return subject_uuid, list(dict.fromkeys((subject_uuid, *linked)))
+        except Exception as exc:
+            logger.debug(
+                f"Management related subject lookup skipped: {type(exc).__name__}"
+            )
+    return subject_uuid, [subject_uuid]
+
+
 async def _web_backend_error() -> str | None:
     if not config.management_web_enabled:
         return "管理后台尚未启用。"
@@ -131,7 +157,7 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
         await web_command.finish()
 
     try:
-        subject_uuid = await _event_subject(bot, event)
+        subject_uuid, subject_uuids = await _event_subjects(bot, event)
         if subcommand == "bind":
             code = parts[1]
             adapter = bot.adapter.get_name().split(maxsplit=1)[0].lower()
@@ -151,19 +177,19 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
             external_label = (
                 f"QQ {legacy_qq}" if legacy_qq else f"{adapter}:{platform_id[:16]}"
             )
-            ack = await uplink.send_event(
-                "bind.submit",
-                {
-                    "code": code,
-                    "subject_uuid": subject_uuid,
-                    "adapter": adapter,
-                    "bot_id": str(bot.self_id),
-                    "platform_id": platform_id,
-                    "legacy_qq": legacy_qq,
-                    "display_name": display_name,
-                    "external_label": external_label,
-                },
-            )
+            payload = {
+                "code": code,
+                "subject_uuid": subject_uuid,
+                "adapter": adapter,
+                "bot_id": str(bot.self_id),
+                "platform_id": platform_id,
+                "legacy_qq": legacy_qq,
+                "display_name": display_name,
+                "external_label": external_label,
+            }
+            if len(subject_uuids) > 1:
+                payload["subject_uuids"] = subject_uuids
+            ack = await uplink.send_event("bind.submit", payload)
             if ack.get("ok"):
                 message = (
                     "已核验身份，请回到管理后台网页点击【确认绑定】以完成与账号 "
@@ -172,10 +198,10 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
             else:
                 message = ack.get("detail") or "绑定验证失败，请检查验证码后重试。"
         elif subcommand == "reset":
-            ack = await uplink.send_event(
-                "reset.submit",
-                {"code": parts[1], "subject_uuid": subject_uuid},
-            )
+            payload = {"code": parts[1], "subject_uuid": subject_uuid}
+            if len(subject_uuids) > 1:
+                payload["subject_uuids"] = subject_uuids
+            ack = await uplink.send_event("reset.submit", payload)
             if ack.get("ok"):
                 message = (
                     f"已核验账号 {ack.get('data', {}).get('username', '')} 的密码重置请求，"
@@ -184,10 +210,10 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
             else:
                 message = ack.get("detail") or "重置验证失败，请检查验证码后重试。"
         elif subcommand == "status":
-            ack = await uplink.send_event(
-                "bind.status",
-                {"subject_uuid": subject_uuid},
-            )
+            payload = {"subject_uuid": subject_uuid}
+            if len(subject_uuids) > 1:
+                payload["subject_uuids"] = subject_uuids
+            ack = await uplink.send_event("bind.status", payload)
             if not ack.get("ok"):
                 message = ack.get("detail") or "无法查询绑定状态，请稍后再试。"
             elif ack.get("data", {}).get("bound"):
@@ -198,10 +224,10 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
             else:
                 message = "当前身份尚未绑定管理后台账号。"
         else:
-            ack = await uplink.send_event(
-                "bind.unbind",
-                {"subject_uuid": subject_uuid},
-            )
+            payload = {"subject_uuid": subject_uuid}
+            if len(subject_uuids) > 1:
+                payload["subject_uuids"] = subject_uuids
+            ack = await uplink.send_event("bind.unbind", payload)
             if not ack.get("ok"):
                 message = ack.get("detail") or "无法解除绑定，请稍后再试。"
             elif ack.get("data", {}).get("unbound"):
@@ -242,6 +268,8 @@ async def ready():
 @driver.on_shutdown
 async def close():
     global uplink
+    await selfservice_adapter.close()
+    ops_adapter.clear_confirmations()
     if uplink is not None:
         await uplink.close()
         uplink = None
