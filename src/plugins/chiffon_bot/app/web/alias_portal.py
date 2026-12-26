@@ -1,10 +1,16 @@
-"""Private ASGI dispatch for the trusted editor; never mounted on the bot server."""
+"""Private ASGI dispatch for the unified management alias portal; never mounted on the bot server."""
 from __future__ import annotations
 
-from arcade_helper.web import BASE
 from dataclasses import asdict
+import re
 from typing import Annotated
 import httpx
+
+BASE = "/arcade/aliases"
+API_PATH = re.compile(
+    r"(?:me|games|search|songs/[1-9][0-9]*|requests(?:/[1-9][0-9]*(?:/(?:review|withdraw))?)?"
+    r"|candidates(?:/[1-9][0-9]*/decide)?|associate|imports(?:/[1-9][0-9]*(?:/records)?)?|events|logout)"
+)
 
 from arcade_helper.aliases import AliasService
 from arcade_helper.aliases.models import AliasConflictError, AliasPermissionError
@@ -54,7 +60,6 @@ class CandidateDecision(Decision):
 class AliasPortal:
     def __init__(self, client, sessions: EditorSessions):
         self.client, self.sessions = client, sessions
-        self.relay = None
         self._internal_client = None
         self.router = self.make_router()
 
@@ -72,13 +77,9 @@ class AliasPortal:
 
     async def close(self):
         try:
-            if self.relay:
-                await self.relay.close()
+            await self._close_internal_client()
         finally:
-            try:
-                await self._close_internal_client()
-            finally:
-                self.sessions.clear()
+            self.sessions.clear()
 
     def member(self, request):
         return request.state.alias_member

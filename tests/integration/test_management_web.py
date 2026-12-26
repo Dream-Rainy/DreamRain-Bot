@@ -418,42 +418,6 @@ async def test_management_relay_serves_only_static_assets_and_no_bot_api():
         assert (await c.get("/manage/%2e%2e/%2e%2e/.env")).status_code == 404
 
 
-async def test_bridge_entry_is_per_session_and_legacy_default_stays_unchanged(console, monkeypatch):
-    import asyncio, importlib
-    from time import monotonic
-    transport = importlib.import_module('src.plugins.management.bridge')
-    from src.plugins.management.portal import PATH
-    from src.plugins.chiffon_bot.app.web.relay_bridge import EditorBridge as AliasBridge
-    created = []
-    class Session:
-        def __init__(self, url, token, *, handler, on_close):
-            self.on_close = on_close;self.id = str(len(created));created.append(self)
-        async def start(self, *, page_path=None):
-            self.path = page_path or '/arcade/aliases/'
-            self.deadline = monotonic()+600
-            await asyncio.sleep(0)
-            return 'https://relay.example'+self.path
-        async def close(self):await self.on_close()
-    monkeypatch.setattr(transport, 'EditorSession', Session)
-    bridge = transport.EditorBridge(console.portal, 'https://relay.example', 'x'*32,
-        api_path=PATH, base='/manage', page_path='/manage/')
-    legacy = AliasBridge(console.portal, 'https://relay.example', 'x'*32)
-    try:
-        async def open_as(uid, path=None):
-            return await bridge.open(platform_id=str(uid), adapter='onebot', label='fixture', bot_id='10000',
-                group_id=789 if uid==1 else None, page_path=path)
-        paths = ('/manage/clanbattle/', '/manage/aliases/', None)
-        results = await asyncio.gather(*(open_as(uid, path) for uid, path in enumerate(paths,1)))
-        assert results == ['https://relay.example'+path for path in ('/manage/clanbattle/', '/manage/aliases/', '/manage/')]
-        assert bridge.page_path == '/manage/'
-        assert sorted((m.platform_id, m.group_id or 0) for m in console.portal.sessions.members.values()) == [('1',789),('2',0),('3',0)]
-        url = await legacy.open(platform_id='4', adapter='onebot', label='fixture', bot_id='10000')
-        assert url == 'https://relay.example/arcade/aliases/'
-    finally:
-        await bridge.close();await legacy.close()
-    assert not console.portal.sessions.members and not bridge.sessions and not legacy.sessions
-
-
 async def test_group_proof_reused_only_within_request_and_never_after_role_change(console, monkeypatch):
     import asyncio
     from src.plugins.management.portal import request_scope

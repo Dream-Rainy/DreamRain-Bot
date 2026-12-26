@@ -1,6 +1,6 @@
 # 通用管理后台
 
-后台采用独立 Web 后端 + 独立数据库架构（`src/management_web/`），不依赖 NoneBot 与机器人数据库。机器人仅通过单条常驻出站 WebSocket（`/manage/internal/uplink`）连接管理后端，不在机器人 HTTP 端口暴露管理 API，适合内网/NAT 后部署。原 `/arcade/aliases/`（`/arcade.editor`）独立别名工作台继续保留。
+后台采用独立 Web 后端 + 独立数据库架构（`src/management_web/`），不依赖 NoneBot 与机器人数据库。机器人仅通过单条常驻出站 WebSocket（`/manage/internal/uplink`）连接管理后端，不在机器人 HTTP 端口暴露管理 API，适合内网/NAT 后部署。
 
 ## 启用与部署
 
@@ -25,7 +25,7 @@ management_web_relay_url=https://manage.example.com
 management_web_relay_token=与ARCADE_RELAY_TOKEN相同的服务密钥
 ```
 
-默认关闭管理后台入口；`alias_web_enabled`、`alias_web_relay_url` 和 `alias_web_relay_token` 继续控制原 `/arcade.editor` 别名入口，两者可共用同一管理域名。
+默认关闭管理后台入口；`alias_web_enabled` 控制是否在统一管理后台内注册别名工作台模块（`/manage/aliases/`）。
 
 本地开发可直接运行独立后端（默认写入 `data/management-web.db`，可通过 `MANAGEMENT_WEB_DB_URL` 覆盖）：
 
@@ -76,7 +76,6 @@ ARCADE_RELAY_TOKEN="dev-token-at-least-32-ascii-chars" uv run python scripts/man
 | `/manage/aliases/` | 统一后台内的别名审批 | `SUPERUSER`，或拥有 `aliases.review` / `aliases.manage` 能力 |
 | `/manage/clanbattle/` | 公会战指挥台 | `SUPERUSER`、拥有 `clanbattle.manage` / `clanbattle.view` 能力，或经核验的已有会战群成员/管理员 |
 | `/manage/permissions/` | 权限与账号管理 | 仅 `SUPERUSER` |
-| `/arcade/aliases/` | 原独立别名工作台 | 原 `/arcade.editor` 流程，保持不变 |
 
 页面顶部导航只渲染当前账号有权访问的模块，切换路由同步更新地址栏并支持浏览器前进/后退。写操作接口同时要求同源 `Origin`/`Referer` 与 `X-Requested-With: fetch` 校验。
 

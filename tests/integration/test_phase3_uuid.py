@@ -204,22 +204,23 @@ async def test_should_refresh_both_editor_sessions_after_a_claim_and_keep_roles_
     dm = qq_message(False, "/arcade.editor")
     who = links.OfficialIdentity.from_event(bot, dm)
     sessions = []
-    def relay(owner):
-        async def open_link(**identity):
-            identity.pop("page_path", None)
-            sessions.append(owner.issue(**identity))
-            return "https://fixture.invalid/"
-        return SimpleNamespace(open=open_link)
     monkeypatch.setattr(nonebot.get_driver().config, "superusers", {"33445"})
-    monkeypatch.setattr(alias_portal, "relay", relay(alias_portal.sessions))
     server = FastAPI()
     server.include_router(alias_portal.router)
     server.include_router(management.portal.router)
     try:
-        async with app.test_matcher(list(loaded_chiffon_bot.matcher)) as ctx:
-            ctx.receive_event(bot, dm)
-        assert len(sessions) == 1
         subject = (await subjects_for_event(bot, dm)).user
+        actor = await alias_portal.client.alias_actor(bot, dm)
+        sessions.append(
+            alias_portal.sessions.issue(
+                user_id=actor,
+                platform_id=dm.get_user_id(),
+                adapter="qq",
+                label=dm.get_user_id(),
+                bot_id=bot.self_id,
+                subject=subject,
+            )
+        )
         async with uuid_storage.begin() as db:
             await store.set_capability(db, "aliases.review", subject, enabled=True)
         sessions.append(

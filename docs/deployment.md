@@ -326,7 +326,7 @@ OPENID_MAIL={"host":"smtp.example.org","port":465,"sender":"bot@example.org","pa
 | `accounts`、`calendar` | 支持纯 OpenID 的 LXNS 绑定、账号列表与默认账号、舞萌查分和群日程设置 |
 | `events` | OneBot 和官方 Bot 的赛事、队伍命令均返回暂停说明。历届参赛记录和成绩保留，赛事排名自动查分已停用 |
 | `arcade.query` | 两端支持自然语言查歌、查歌曲收录的游戏和查曲师。群聊使用群路由，好友私聊可直接发问 |
-| `aliases` | 两端支持 `/arcade.alias` 和私聊 `/arcade.editor`。`/admin.alias` 的官方超管权限由当前应用的好友私聊核验 |
+| `aliases` | 两端支持 `/arcade.alias` 和 `/arcade.editor`（引导至统一管理后台 `/manage/aliases/`）。`/admin.alias` 的官方超管权限由当前应用的好友私聊核验 |
 | `clanbattle` | 按 UUID 登记、预约、挂树、SL、查看状态和战报，用已授权的游戏账号启停本期监控，由本群选定的 Bot 发送到王与自动下树提醒 |
 | `arena` | 按用户和群 UUID 保存竞技场订阅。两端支持新增游戏 UID、实时查询、状态、记录和设置。群提醒按变化合发并记录回执。私聊使用本人所选的官方好友会话或 OneBot 好友关系 |
 | `autopcr` | 按 UUID 核验个人或群的远端账号，跨 Bot 续查已接单的任务，群内示例为 `/#日常记录` |
