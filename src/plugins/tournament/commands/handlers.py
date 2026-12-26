@@ -1090,7 +1090,13 @@ async def _handle_rank(
     rows = await runtime.tournaments.get_leaderboard(
         actor, tournament.id, board.leaderboard_id
     )
-    return render_leaderboard(tournament, board, rows)
+    return render_leaderboard(
+        tournament,
+        board,
+        rows,
+        rule=rule,
+        group=actor.group_id is not None,
+    )
 
 
 async def _dispatch(

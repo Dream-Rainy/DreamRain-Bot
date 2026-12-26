@@ -115,6 +115,8 @@ class LeaderboardRow:
     team_id: str | None = None
     member_ids: tuple[str, ...] = ()
     above_cutoff: bool = False
+    selected_games: tuple[str, ...] = ()
+    game_points: dict[str, float] = field(default_factory=dict)
 
 
 def validate_raw_payload(
@@ -542,19 +544,34 @@ def compute_participant_stage_summary(
 
 
 def _combine_summaries(
+    rule_spec: RuleSpec,
     summaries: Sequence[ParticipantStageSummary],
 ) -> dict[str, Any]:
     raw_sum: dict[str, float] = {}
     tie_sum: dict[str, float] = {}
     task_scores: dict[tuple[str, str, str], ComputedTaskScore] = {}
+    selected_games: list[str] = []
+    game_points: dict[str, float] = {}
     total_points = 0.0
     last_achieved_at: datetime | None = None
     for summary in summaries:
+        stage = rule_spec.get_stage(summary.stage_id)
         total_points += summary.total_points
         _add_sums(raw_sum, summary.raw_sum)
         _add_sums(tie_sum, summary.tie_sum)
         last_achieved_at = _later(last_achieved_at, summary.last_achieved_at)
         for game_id, game_summary in summary.game_scores.items():
+            if game_id not in selected_games:
+                selected_games.append(game_id)
+            if game_summary.task_count > 0:
+                weight = (
+                    rule_spec.get_game(game_id).weight
+                    if stage.game_aggregation.mode == "weighted_sum"
+                    else 1.0
+                )
+                game_points[game_id] = (
+                    game_points.get(game_id, 0.0) + game_summary.total_points * weight
+                )
             for score in game_summary.task_scores:
                 task_scores[(summary.stage_id, game_id, score.task_id)] = score
     return {
@@ -564,6 +581,8 @@ def _combine_summaries(
         "task_count": sum(summary.task_count for summary in summaries),
         "last_achieved_at": last_achieved_at,
         "task_scores": task_scores,
+        "selected_games": tuple(selected_games),
+        "game_points": game_points,
     }
 
 
@@ -602,7 +621,7 @@ def _participant_aggregate(
                 records,
             )
         )
-    return _combine_summaries(summaries)
+    return _combine_summaries(rule_spec, summaries)
 
 
 def _team_summary(
@@ -750,6 +769,8 @@ def compute_leaderboard(
                     task_count=aggregate["task_count"],
                     last_achieved_at=aggregate["last_achieved_at"],
                     team_id=participant.team_id,
+                    selected_games=aggregate["selected_games"],
+                    game_points=aggregate["game_points"],
                 )
             )
     else:

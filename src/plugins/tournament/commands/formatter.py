@@ -872,10 +872,21 @@ def render_leaderboard(
     event: TournamentEvent,
     leaderboard_spec: LeaderboardSpec,
     rows: Iterable[LeaderboardRow],
+    *,
+    rule: RuleSpec | None = None,
+    group: bool = True,
 ) -> RenderedView:
+    from src.qq_markdown import markdown_command_action
+
     row_list = list(rows)
     subject = "团队" if leaderboard_spec.subject == "team" else "个人"
-    plain_lines = [f"{event.name} · {leaderboard_spec.title}（{subject}榜）"]
+    game_names: dict[str, str] = (
+        {game.game_id: game.name for game in rule.games} if rule is not None else {}
+    )
+    plain_lines = [
+        f"{event.name} · {leaderboard_spec.title}",
+        f"{subject}榜",
+    ]
     markdown_lines = [
         f"## {event.name} · {leaderboard_spec.title}",
         f"{subject}榜",
@@ -885,23 +896,75 @@ def render_leaderboard(
     if not row_list:
         plain_lines.append("暂无排名。")
         markdown_lines.append("暂无排名。")
-    for row in row_list:
-        tie = "，".join(f"{key}={value:g}" for key, value in row.tie_sum.items())
-        suffix = f"（{tie}）" if tie else ""
+
+    for idx, row in enumerate(row_list):
         team_suffix = f" · {len(row.member_ids)} 人" if row.member_ids else ""
         plain_lines.append(
-            f"{row.rank}. {row.display_name} — {row.total_points:g}{suffix}{team_suffix}"
+            f"{row.rank}. {row.display_name} — 总分{row.total_points:g}{team_suffix}"
         )
         markdown_lines.append(
-            f"{row.rank}. **{row.display_name}** — {row.total_points:g}"
-            f"{suffix}{team_suffix}"
+            f"{row.rank}. **{row.display_name}** — 总分 **{row.total_points:g}**{team_suffix}"
         )
-        if cutoff is not None and row.rank == cutoff.rank:
-            plain_lines.append(f"--- {cutoff.label} ---")
-            markdown_lines.append(f"\n--- **{cutoff.label}** ---\n")
+
+        ordered_games = list(row.selected_games) or list(row.game_points)
+        if ordered_games:
+            game_parts: list[str] = []
+            for gid in ordered_games:
+                gname = game_names.get(gid, gid)
+                if gid in row.game_points:
+                    game_parts.append(f"{gname}{row.game_points[gid]:g}")
+                else:
+                    game_parts.append(f"{gname} 未上传")
+            breakdown = f"[{'  '.join(game_parts)}]"
+            plain_lines.append(breakdown)
+            markdown_lines.append(breakdown)
+
+        is_last = idx == len(row_list) - 1
+        if cutoff is not None and row.rank == cutoff.rank and not is_last:
+            plain_lines.extend(["", f"--- {cutoff.label} ---", ""])
+            markdown_lines.extend(["", f"--- **{cutoff.label}** ---", ""])
+        elif not is_last:
+            plain_lines.append("")
+            markdown_lines.append("")
+
     if cutoff is not None:
-        plain_lines.append(f"晋级线：第 {cutoff.rank} 名")
-        markdown_lines.append(f"晋级线：第 {cutoff.rank} 名")
+        if len(row_list) >= cutoff.rank:
+            cutoff_score = row_list[cutoff.rank - 1].total_points
+            cutoff_text = (
+                f"{cutoff.label}：前{cutoff.rank}名（目前第{cutoff.rank}名{cutoff_score:g}分）"
+            )
+        elif row_list:
+            last_row = row_list[-1]
+            cutoff_text = (
+                f"{cutoff.label}：前{cutoff.rank}名"
+                f"（目前不足{cutoff.rank}人，当前第{last_row.rank}名{last_row.total_points:g}分）"
+            )
+        else:
+            cutoff_text = f"{cutoff.label}：前{cutoff.rank}名（暂无成绩）"
+        plain_lines.extend(["", cutoff_text])
+        markdown_lines.extend(["", f"**{cutoff_text}**"])
+
+    quick_actions = [
+        markdown_command_action(
+            f"/tour rank {event.slug} {leaderboard_spec.leaderboard_id}",
+            "刷新榜单",
+            group=group,
+            auto_send=True,
+        ),
+        markdown_command_action(
+            f"/tour me {event.slug}",
+            "我的进度",
+            group=group,
+            auto_send=True,
+        ),
+        markdown_command_action(
+            f"/tour info {event.slug}",
+            "赛事详情",
+            group=group,
+            auto_send=True,
+        ),
+    ]
+    markdown_lines.extend(["", "### 快捷操作", " · ".join(quick_actions)])
     return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
 
 

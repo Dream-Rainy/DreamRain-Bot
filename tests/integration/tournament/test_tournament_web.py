@@ -485,6 +485,8 @@ async def test_tournament_web_rpc_workflow(console):
             "team_id": None,
             "member_ids": [],
             "above_cutoff": False,
+            "selected_games": ["g1", "g2", "g3"],
+            "game_points": {"g1": 2.0},
         }
     ]
 

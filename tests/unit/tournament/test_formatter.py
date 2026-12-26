@@ -263,38 +263,86 @@ def test_participant_me_shows_components_total_and_remaining_quota():
 
 def test_leaderboard_renders_ranks_totals_and_cutoff():
     rule = _rule()
-    board = rule.get_leaderboard("individual")
+    g1 = rule.games[0]
+    g2 = g1.model_copy(update={"game_id": "g2", "name": "SDVX"})
+    g3 = g1.model_copy(update={"game_id": "g3", "name": "IIDX"})
+    multi_rule = rule.model_copy(
+        update={
+            "games": [
+                g1.model_copy(update={"name": "中二"}),
+                g2,
+                g3,
+            ],
+            "leaderboards": [
+                rule.leaderboards[0].model_copy(
+                    update={"cutoff": rule.leaderboards[0].cutoff.model_copy(update={"rank": 2})}
+                )
+            ],
+        }
+    )
+    board = multi_rule.get_leaderboard("individual")
     rows = [
         LeaderboardRow(
             participant_id="7",
-            display_name="小明",
+            display_name="雪里屋里",
             rank=1,
-            total_points=4.0,
+            total_points=30.0,
             raw_sum={"score": 100.0},
             tie_sum={"score": 100.0},
-            task_count=1,
+            task_count=2,
             last_achieved_at=None,
             above_cutoff=True,
+            selected_games=("g1", "g2", "g3"),
+            game_points={"g1": 14.0, "g2": 16.0},
         ),
         LeaderboardRow(
             participant_id="8",
-            display_name="小红",
+            display_name="秤秤秤砣子",
             rank=2,
-            total_points=2.0,
+            total_points=7.0,
             raw_sum={"score": 90.0},
             tie_sum={"score": 90.0},
             task_count=1,
             last_achieved_at=None,
+            above_cutoff=True,
+            selected_games=("g1", "g2", "g3"),
+            game_points={"g2": 7.0},
+        ),
+        LeaderboardRow(
+            participant_id="9",
+            display_name="路人丙",
+            rank=3,
+            total_points=4.0,
+            raw_sum={"score": 80.0},
+            tie_sum={"score": 80.0},
+            task_count=1,
+            last_achieved_at=None,
+            above_cutoff=False,
+            selected_games=("g1",),
+            game_points={"g1": 4.0},
         ),
     ]
 
-    view = render_leaderboard(_event(), board, rows)
+    view = render_leaderboard(_event(), board, rows, rule=multi_rule, group=True)
 
-    assert "1. 小明 — 4" in view.plain_text
-    assert "2. 小红 — 2" in view.plain_text
-    assert "score=100" in view.plain_text
+    assert "1. 雪里屋里 — 总分30" in view.plain_text
+    assert "[中二14  SDVX16  IIDX 未上传]" in view.plain_text
+    assert "2. 秤秤秤砣子 — 总分7" in view.plain_text
+    assert "[中二 未上传  SDVX7  IIDX 未上传]" in view.plain_text
     assert "--- 晋级线 ---" in view.plain_text
-    assert "2. **小红** — 2" in view.markdown
+    assert "晋级线：前2名（目前第2名7分）" in view.plain_text
+    assert "1. **雪里屋里** — 总分 **30**" in view.markdown
+    assert "[中二14  SDVX16  IIDX 未上传]" in view.markdown
+    assert "/tour rank" in view.markdown or "tour%20rank" in view.markdown
+
+    # When fewer participants than cutoff rank, show shortage note with current last rank score
+    short_board = board.model_copy(
+        update={"cutoff": board.cutoff.model_copy(update={"rank": 4})}
+    )
+    short_view = render_leaderboard(
+        _event(), short_board, rows[:2], rule=multi_rule, group=True
+    )
+    assert "晋级线：前4名（目前不足4人，当前第2名7分）" in short_view.plain_text
 
 
 def test_score_receipt_renders_action_conversion_and_quota():

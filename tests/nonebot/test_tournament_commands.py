@@ -365,7 +365,8 @@ async def test_me_and_rank_show_components_and_leaderboard(
     assert "已选游戏：g1" in views[3].plain_text
     assert "难度底分 2" in views[3].plain_text
     assert "剩余更新次数：3（已用 0）" in views[3].plain_text
-    assert "1. tester — 3" in views[4].plain_text
+    assert "1. tester — 总分3" in views[4].plain_text
+    assert "[舞萌3]" in views[4].plain_text
 
 
 async def test_sync_dry_run_reports_no_policy_without_provider(
@@ -1389,6 +1390,95 @@ async def test_should_match_enum_input_case_insensitively_when_scoring(
     # Assert: accepted and normalized to "Master" (4 + 2 = 6)
     assert "单曲总分：6" in views[0].plain_text
     assert "diff_pt 4" in views[0].plain_text
+
+
+async def test_tour_rank_shows_per_game_scores_unsubmitted_games_and_cutoff_score(
+    app, command_harness, monkeypatch
+):
+    from src.plugins.tournament.domain import CutoffSpec
+
+    # Arrange: 3-game pick-3 tournament with cutoff top 2
+    base = _rule()
+    g1 = base.games[0].model_copy(update={"game_id": "chuni", "name": "中二"})
+    g2 = base.games[0].model_copy(update={"game_id": "sdvx", "name": "SDVX"})
+    g3 = base.games[0].model_copy(update={"game_id": "iidx", "name": "IIDX"})
+    tri_rule = base.model_copy(
+        update={
+            "games": [g1, g2, g3],
+            "stages": [
+                StageSpec(
+                    stage_id="qual",
+                    name="预选",
+                    order=1,
+                    status="active",
+                    game_selection=GameSelectionSpec(min_games=3, max_games=3),
+                    submission_policy=SubmissionPolicySpec(
+                        quota_mode="unlimited",
+                        quota_scope="participant_total",
+                    ),
+                    track_pools={
+                        "default": {
+                            "chuni": [TaskSpec(task_id="c1", title="中二曲")],
+                            "sdvx": [TaskSpec(task_id="s1", title="SDVX曲")],
+                            "iidx": [TaskSpec(task_id="i1", title="IIDX曲")],
+                        }
+                    },
+                )
+            ],
+            "leaderboards": [
+                LeaderboardSpec(
+                    leaderboard_id="individual",
+                    title="个人总榜",
+                    subject="participant",
+                    stage_ids=["qual"],
+                    sort_keys=[SortKeySpec(field="total_points", order="desc")],
+                    cutoff=CutoffSpec(rank=2, label="晋级线"),
+                )
+            ],
+        }
+    )
+    event = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="tri-cup",
+        name="铁人三项2027",
+        rule_spec=tri_rule,
+    )
+    await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        event.id,
+        expected_version=event.rule_version,
+        status="active",
+    )
+    p1 = await command_harness.runtime.participants.register_participant(
+        command_harness.admin, event.id, display_name="雪里屋里", user_id="3001"
+    )
+    p2 = await command_harness.runtime.participants.register_participant(
+        command_harness.admin, event.id, display_name="秤秤秤砣子", user_id="3002"
+    )
+    for pid in (p1.id, p2.id):
+        await command_harness.runtime.participants.set_stage_selection(
+            command_harness.admin,
+            event.id,
+            "qual",
+            participant_id=pid,
+            selected_games=["chuni", "sdvx", "iidx"],
+        )
+    views = _capture(monkeypatch)
+
+    # Act: p1 uploads chuni (4+1=5) & sdvx (3+1=4), leaves iidx unsubmitted; p2 uploads sdvx (2+1=3) only
+    await _dispatch(app, f"/tour score tri-cup {p1.id} chuni c1 4 100", 110)
+    await _dispatch(app, f"/tour score tri-cup {p1.id} sdvx s1 3 100", 111)
+    await _dispatch(app, f"/tour score tri-cup {p2.id} sdvx s1 2 100", 112)
+    await _dispatch(app, "/tour rank tri-cup", 113)
+
+    # Assert
+    rank_view = views[-1]
+    assert "铁人三项2027 · 个人总榜" in rank_view.plain_text
+    assert "1. 雪里屋里 — 总分9" in rank_view.plain_text
+    assert "[中二5  SDVX4  IIDX 未上传]" in rank_view.plain_text
+    assert "2. 秤秤秤砣子 — 总分3" in rank_view.plain_text
+    assert "[中二 未上传  SDVX3  IIDX 未上传]" in rank_view.plain_text
+    assert "晋级线：前2名（目前第2名3分）" in rank_view.plain_text
 
 
 
