@@ -1209,10 +1209,44 @@ async def _sync_apply(actor: ActorContext, query, body) -> dict[str, Any]:
     }
 
 
+async def _catalog_games(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, set())
+    from src.plugins.tournament import catalog_bridge
+
+    return {"games": await catalog_bridge.list_catalog_games()}
+
+
+async def _catalog_search(actor: ActorContext, query, body) -> dict[str, Any]:
+    _query(query, {"q", "game", "limit"})
+    q = str(query.get("q") or "").strip()
+    if not q or len(q) > 128:
+        raise HTTPException(422, "搜索关键词不能为空且不超过 128 字")
+    game_raw = str(query.get("game") or "").strip().lower() or None
+    if game_raw and len(game_raw) > 32:
+        raise HTTPException(422, "游戏代号长度不能超过 32")
+    limit_raw = query.get("limit")
+    if limit_raw is None or str(limit_raw).strip() == "":
+        limit = 20
+    else:
+        try:
+            limit = int(limit_raw)
+        except ValueError as exc:
+            raise HTTPException(422, "limit 必须是整数") from exc
+        if not 1 <= limit <= 50:
+            raise HTTPException(422, "limit 必须在 1~50 之间")
+    from src.plugins.tournament import catalog_bridge
+
+    return await catalog_bridge.search_catalog_songs(
+        q, game_code=game_raw, limit=limit
+    )
+
+
 _GET_ROUTES = {
     "list": _list,
     "detail": _detail,
     "rules-schema": _rules_schema,
+    "catalog-games": _catalog_games,
+    "catalog-search": _catalog_search,
     "members": _members,
     "participants": _participants,
     "scores": _scores,

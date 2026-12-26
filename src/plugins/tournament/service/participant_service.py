@@ -135,6 +135,50 @@ class ParticipantService:
         except KeyError as exc:
             raise ParticipantError(f"赛道不存在: {track_id}") from exc
 
+    @staticmethod
+    def _resolve_track_id(rule: RuleSpec, raw_track: str | None) -> str:
+        if raw_track is None:
+            return rule.tracks[0].track_id
+        candidate = raw_track.strip()
+        if not candidate:
+            return rule.tracks[0].track_id
+        for track in rule.tracks:
+            if track.track_id == candidate:
+                return track.track_id
+        for track in rule.tracks:
+            if track.name == candidate:
+                return track.track_id
+        lowered = candidate.lower()
+        for track in rule.tracks:
+            if track.track_id.lower() == lowered:
+                return track.track_id
+        for track in rule.tracks:
+            if track.name.lower() == lowered:
+                return track.track_id
+        raise ParticipantError(f"赛道不存在: {raw_track}")
+
+    @staticmethod
+    def _filter_games_for_track(
+        rule: RuleSpec,
+        stage: Any,
+        track_id: str,
+        selected_games: list[str] | None,
+    ) -> list[str]:
+        if not selected_games:
+            return []
+        track = rule.get_track(track_id)
+        pool = stage.track_pools.get(track_id, {})
+        allowed = (
+            set(track.allowed_game_ids)
+            if track.allowed_game_ids is not None
+            else None
+        )
+        return [
+            game_id
+            for game_id in selected_games
+            if game_id in pool and (allowed is None or game_id in allowed)
+        ]
+
     async def _ensure_stage_entry(
         self,
         repo: TournamentRepository,
@@ -186,8 +230,7 @@ class ParticipantService:
     ) -> TournamentParticipant:
         if not display_name.strip():
             raise ParticipantError("选手昵称不能为空")
-        resolved_track = track_id or rule.tracks[0].track_id
-        self._validate_track(rule, resolved_track)
+        resolved_track = self._resolve_track_id(rule, track_id)
         if team_id is not None:
             self._require_team_mode(rule)
             team = await repo.get_team(team_id)
@@ -281,6 +324,47 @@ class ParticipantService:
             if not rule.participation.self_register:
                 raise InvalidStateError("当前赛事不允许自主报名")
             repo = TournamentRepository(session)
+            existing = await repo.get_participant_by_identity(
+                event.id, actor.platform, actor.identity_ids
+            )
+            if existing is not None:
+                if existing.status == "active":
+                    raise ParticipantError("你已报名该赛事")
+                if existing.status != "withdrawn":
+                    raise ParticipantError(
+                        f"当前报名状态（{existing.status}）无法重新报名"
+                    )
+                if track_id is not None:
+                    resolved_track = self._resolve_track_id(rule, track_id)
+                elif any(
+                    track.track_id == existing.default_track_id
+                    for track in rule.tracks
+                ):
+                    resolved_track = existing.default_track_id
+                else:
+                    resolved_track = rule.tracks[0].track_id
+                if display_name.strip():
+                    existing.display_name = display_name.strip()
+                existing.default_track_id = resolved_track
+                existing.status = "active"
+                existing.updated_at = _now()
+                for stage in rule.stages:
+                    entry = await self._ensure_stage_entry(
+                        repo, event, rule, existing, stage.stage_id, resolved_track
+                    )
+                    if (
+                        not entry.selection_locked
+                        or stage.game_selection.allow_change_after_submit
+                    ):
+                        entry.track_id = resolved_track
+                        entry.selected_games = self._filter_games_for_track(
+                            rule, stage, resolved_track, list(entry.selected_games or [])
+                        )
+                        entry.updated_at = _now()
+                await session.commit()
+                await session.refresh(existing)
+                return existing
+
             participant = await self._create_participant(
                 repo,
                 event,
@@ -293,6 +377,89 @@ class ParticipantService:
                 team_id=None,
                 created_by=actor.user_id,
             )
+            await session.commit()
+            await session.refresh(participant)
+            return participant
+
+    async def self_withdraw(
+        self,
+        actor: ActorContext,
+        tournament_id: int,
+    ) -> TournamentParticipant:
+        async with self._session_factory() as session:
+            event = await self._load_event(session, tournament_id)
+            await self._require_view(session, actor, event)
+            if event.status not in {"registration", "active"}:
+                raise InvalidStateError("当前赛事状态不支持自行退赛")
+            repo = TournamentRepository(session)
+            participant = await self._load_self_participant(repo, event, actor)
+            if participant.status == "withdrawn":
+                raise ParticipantError("你已退出该赛事")
+            if participant.status != "active":
+                raise ParticipantError(
+                    f"当前状态（{participant.status}）无法自行退赛"
+                )
+            if participant.team_id is not None:
+                team = await repo.get_team(participant.team_id)
+                if team is not None and actor.matches_user(team.captain_user_id):
+                    team.captain_user_id = None
+                    team.updated_at = _now()
+                participant.team_id = None
+            participant.status = "withdrawn"
+            participant.updated_at = _now()
+            await session.commit()
+            await session.refresh(participant)
+            return participant
+
+    async def self_switch_track(
+        self,
+        actor: ActorContext,
+        tournament_id: int,
+        track_id: str,
+        *,
+        stage_id: str | None = None,
+    ) -> TournamentParticipant:
+        async with self._session_factory() as session:
+            event = await self._load_event(session, tournament_id)
+            await self._require_view(session, actor, event)
+            if event.status not in {"registration", "active"}:
+                raise InvalidStateError("当前赛事未开放切换赛道")
+            rule = _parse_rule(event.rule_spec)
+            repo = TournamentRepository(session)
+            participant = await self._load_self_participant(repo, event, actor)
+            if participant.status != "active":
+                raise ParticipantError("当前未处于有效参赛状态，无法切换赛道")
+            resolved_track = self._resolve_track_id(rule, track_id)
+            if stage_id is not None:
+                try:
+                    target_stages = [rule.get_stage(stage_id)]
+                except KeyError as exc:
+                    raise InvalidStateError(f"阶段不存在: {stage_id}") from exc
+            else:
+                target_stages = list(rule.stages)
+
+            entries: list[tuple[Any, TournamentStageEntry]] = []
+            for stage in target_stages:
+                entry = await self._ensure_stage_entry(
+                    repo, event, rule, participant, stage.stage_id, resolved_track
+                )
+                if (
+                    entry.selection_locked
+                    and not stage.game_selection.allow_change_after_submit
+                ):
+                    raise RecordLockedError(
+                        f"阶段 {stage.name} 选报已锁定，无法自行切换赛道"
+                    )
+                entries.append((stage, entry))
+
+            for stage, entry in entries:
+                entry.track_id = resolved_track
+                entry.selected_games = self._filter_games_for_track(
+                    rule, stage, resolved_track, list(entry.selected_games or [])
+                )
+                entry.updated_at = _now()
+            participant.default_track_id = resolved_track
+            participant.updated_at = _now()
             await session.commit()
             await session.refresh(participant)
             return participant
@@ -635,9 +802,12 @@ class ParticipantService:
             raise ParticipantError("同一阶段不能重复选择同一游戏")
         selection = stage.game_selection
         if not selection.min_games <= len(selected_games) <= selection.max_games:
-            raise ParticipantError(
-                f"本阶段需选择 {selection.min_games}~{selection.max_games} 个游戏"
+            count_text = (
+                f"{selection.min_games}"
+                if selection.min_games == selection.max_games
+                else f"{selection.min_games}~{selection.max_games}"
             )
+            raise ParticipantError(f"本阶段需选择 {count_text} 个游戏")
         try:
             track = rule.get_track(track_id)
         except KeyError as exc:

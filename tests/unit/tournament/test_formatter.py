@@ -125,14 +125,46 @@ def _event():
     )
 
 
-def test_tournament_info_includes_task_title_and_jacket_in_both_channels():
-    view = render_tournament_info(_event(), _rule(), stage_id="qual")
+def test_tournament_info_overview_shows_game_buttons_and_game_view_shows_tasks_and_catalog():
+    from urllib.parse import unquote
+    from src.plugins.tournament.catalog_bridge import TaskCatalogMetadata
 
-    assert "课题曲 1" in view.plain_text
-    assert JACKET_URL in view.plain_text
-    assert "课题曲 1" in view.markdown
-    assert f"![封面]({JACKET_URL})" in view.markdown
-    assert "预选" in view.plain_text and "预选" in view.markdown
+    # Act 1: Overview hides raw task dump and shows clickable game entries
+    overview = render_tournament_info(_event(), _rule(), stage_id="qual")
+    overview_md = unquote(overview.markdown)
+
+    assert "预选" in overview.plain_text and "预选" in overview_md
+    assert "/tour info star-cup qual g1" in overview_md
+    assert "课题曲 1" not in overview_md
+
+    # Act 2: Game detail view renders tasks, jacket, and enriched catalog info
+    detail = render_tournament_info(
+        _event(),
+        _rule(),
+        stage_id="qual",
+        game_id="g1",
+        task_metadata={
+            "t1": TaskCatalogMetadata(
+                game_code="maimai",
+                song_id="834",
+                title="课题曲 1",
+                artist="Omoi",
+                chart_label="DX MASTER 14+ (14.7)",
+                jacket_url=JACKET_URL,
+                lookup_command="/mai.song 834",
+            )
+        },
+    )
+    detail_md = unquote(detail.markdown)
+
+    assert "课题曲 1" in detail.plain_text
+    assert "Omoi" in detail.plain_text
+    assert JACKET_URL in detail.plain_text
+    assert "课题曲 1" in detail_md
+    assert "DX MASTER 14+ (14.7)" in detail_md
+    assert f"![封面]({JACKET_URL})" in detail_md
+    assert "/mai.song 834" in detail_md
+    assert "/tour info star-cup" in detail_md
 
 
 def test_participant_me_shows_components_total_and_remaining_quota():

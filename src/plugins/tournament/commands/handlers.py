@@ -123,6 +123,12 @@ _SUBCOMMAND_ALIASES = {
     "列表": "list",
     "详情": "info",
     "报名": "join",
+    "quit": "leave",
+    "withdraw": "leave",
+    "退出": "leave",
+    "退赛": "leave",
+    "赛道": "track",
+    "换赛道": "track",
     "选游戏": "pick",
     "队伍": "team",
     "我的": "me",
@@ -132,6 +138,22 @@ _SUBCOMMAND_ALIASES = {
     "录分": "score",
     "同步": "sync",
 }
+
+
+def _notify_tournament_changed(tournament_id: int) -> None:
+    try:
+        from src.plugins.management import schedule_snapshot_sync
+
+        schedule_snapshot_sync("tournament", str(tournament_id), delay=0.5)
+    except Exception:
+        pass
+
+
+def _track_display_name(rule: RuleSpec, track_id: str) -> str:
+    try:
+        return rule.get_track(track_id).name
+    except KeyError:
+        return track_id
 
 
 def _platform_name(context: PlatformContext) -> str:
@@ -285,10 +307,24 @@ async def _resolve_participant(
     raise ParticipantError(f"选手不存在: {reference}")
 
 
-def _resolve_game(rule: RuleSpec, reference: str) -> Any:
+def _try_resolve_stage(rule: RuleSpec, reference: str) -> StageSpec | None:
+    for stage in rule.stages:
+        if stage.stage_id == reference or stage.name == reference:
+            return stage
+    return None
+
+
+def _try_resolve_game(rule: RuleSpec, reference: str) -> Any | None:
     for game in rule.games:
         if game.game_id == reference or game.name == reference:
             return game
+    return None
+
+
+def _resolve_game(rule: RuleSpec, reference: str) -> Any:
+    game = _try_resolve_game(rule, reference)
+    if game is not None:
+        return game
     raise InvalidStateError(f"游戏不存在: {reference}")
 
 
@@ -639,18 +675,70 @@ async def _dispatch(
 
     if subcommand == "list":
         return render_tournament_list(
-            await runtime.tournaments.list_visible_tournaments(actor)
+            await runtime.tournaments.list_visible_tournaments(actor),
+            group=actor.group_id is not None,
         )
 
     if subcommand == "info":
+        rest, stage_option = _pop_stage_option(rest)
         if not rest:
-            raise InvalidStateError("用法：/tour info <赛事> [阶段]")
+            raise InvalidStateError("用法：/tour info <赛事> [阶段] [游戏]")
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
-        stage_id = rest[1].text if len(rest) > 1 else None
         rule = RuleSpec.model_validate(tournament.rule_spec)
+        extra = rest[1:]
+        stage_id: str | None = stage_option
+        game_id: str | None = None
+        if len(extra) == 1:
+            if stage_id is not None:
+                game_id = _resolve_game(rule, extra[0].text).game_id
+            else:
+                matched_stage = _try_resolve_stage(rule, extra[0].text)
+                if matched_stage is not None:
+                    stage_id = matched_stage.stage_id
+                else:
+                    matched_game = _try_resolve_game(rule, extra[0].text)
+                    if matched_game is None:
+                        raise InvalidStateError(f"未找到阶段或游戏: {extra[0].text}")
+                    game_id = matched_game.game_id
+        elif len(extra) == 2:
+            if stage_id is not None:
+                raise InvalidStateError("info 参数过多")
+            matched_stage = _try_resolve_stage(rule, extra[0].text)
+            if matched_stage is None:
+                raise InvalidStateError(f"阶段不存在: {extra[0].text}")
+            stage_id = matched_stage.stage_id
+            game_id = _resolve_game(rule, extra[1].text).game_id
+        elif len(extra) > 2:
+            raise InvalidStateError("info 参数过多")
+
         if stage_id is not None:
             _resolve_stage(rule, stage_id)
-        return render_tournament_info(tournament, rule, stage_id=stage_id)
+
+        task_metadata = None
+        if game_id is not None:
+            from .. import catalog_bridge
+
+            selected_stages = (
+                [rule.get_stage(stage_id)] if stage_id is not None else rule.stages
+            )
+            game_tasks = [
+                task
+                for stage in selected_stages
+                for game_pools in stage.track_pools.values()
+                for task in game_pools.get(game_id, [])
+            ]
+            task_metadata = await catalog_bridge.resolve_task_catalog_metadata(
+                game_tasks
+            )
+
+        return render_tournament_info(
+            tournament,
+            rule,
+            stage_id=stage_id,
+            game_id=game_id,
+            task_metadata=task_metadata,
+            group=actor.group_id is not None,
+        )
 
     if subcommand == "join":
         if not rest:
@@ -663,9 +751,52 @@ async def _dispatch(
             display_name=_display_name(event, context),
             track_id=track_id,
         )
+        _notify_tournament_changed(tournament.id)
+        rule = RuleSpec.model_validate(tournament.rule_spec)
+        track_name = _track_display_name(rule, participant.default_track_id)
+        track_suffix = (
+            ""
+            if len(rule.tracks) == 1 and participant.default_track_id == "default"
+            else f"，赛道：{track_name}"
+        )
         return RenderedView(
-            f"报名成功：{participant.display_name}（选手 ID {participant.id}）",
-            f"报名成功：**{participant.display_name}**（选手 ID {participant.id}）",
+            f"报名成功：{participant.display_name}（选手 ID {participant.id}{track_suffix}）",
+            f"报名成功：**{participant.display_name}**（选手 ID {participant.id}{track_suffix}）",
+        )
+
+    if subcommand == "leave":
+        if not rest:
+            raise InvalidStateError("用法：/tour leave <赛事>")
+        tournament = await _resolve_tournament(runtime, actor, rest[0].text)
+        participant = await runtime.participants.self_withdraw(
+            actor, tournament.id
+        )
+        _notify_tournament_changed(tournament.id)
+        return RenderedView(
+            f"已退出赛事 {tournament.name}：{participant.display_name}",
+            f"已退出赛事 **{tournament.name}**：**{participant.display_name}**",
+        )
+
+    if subcommand == "track":
+        rest, stage_option = _pop_stage_option(rest)
+        if len(rest) < 2:
+            raise InvalidStateError("用法：/tour track <赛事> <赛道> [--stage=<阶段>]")
+        tournament = await _resolve_tournament(runtime, actor, rest[0].text)
+        rule = RuleSpec.model_validate(tournament.rule_spec)
+        if stage_option is not None:
+            _resolve_stage(rule, stage_option)
+        participant = await runtime.participants.self_switch_track(
+            actor,
+            tournament.id,
+            rest[1].text,
+            stage_id=stage_option,
+        )
+        _notify_tournament_changed(tournament.id)
+        track_name = _track_display_name(rule, participant.default_track_id)
+        stage_note = f"（阶段 {stage_option}）" if stage_option else ""
+        return RenderedView(
+            f"已切换赛道为 {track_name}{stage_note}",
+            f"已切换赛道为 **{track_name}**{stage_note}",
         )
 
     if subcommand == "pick":
@@ -684,6 +815,7 @@ async def _dispatch(
             stage.stage_id,
             selected_games=[game.game_id for game in games],
         )
+        _notify_tournament_changed(tournament.id)
         names = [game.name for game in games]
         return RenderedView(
             f"阶段 {selection.stage_id} 已选游戏：{', '.join(names)}",
@@ -708,7 +840,9 @@ async def _dispatch(
             )
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         known_tracks = {
-            track.track_id for track in RuleSpec.model_validate(tournament.rule_spec).tracks
+            value
+            for track in RuleSpec.model_validate(tournament.rule_spec).tracks
+            for value in (track.track_id, track.name)
         }
         display_name = rest[1].text
         remaining = rest[2:]

@@ -262,15 +262,20 @@ async def _dispatch_message(app, message, message_id: int, user_id: int = 1001):
 async def test_list_and_info_show_visible_tournament_and_tasks(
     app, command_harness, monkeypatch
 ):
+    from urllib.parse import unquote
+
     views = _capture(monkeypatch)
 
     await _dispatch(app, "/tour list", 1)
     await _dispatch(app, "/tour info star-cup qual", 2)
+    await _dispatch(app, "/tour info star-cup qual g1", 3)
 
     assert "星空杯" in views[0].plain_text
-    assert "课题曲 1" in views[1].plain_text
-    assert JACKET_URL in views[1].plain_text
-    assert f"![封面]({JACKET_URL})" in views[1].markdown
+    assert "/tour info star-cup qual g1" in unquote(views[1].markdown)
+    assert "课题曲 1" not in views[1].markdown
+    assert "课题曲 1" in views[2].plain_text
+    assert JACKET_URL in views[2].plain_text
+    assert f"![封面]({JACKET_URL})" in views[2].markdown
 
 
 async def test_join_and_pick_select_games_for_self(
@@ -523,5 +528,285 @@ async def test_should_register_and_bind_plain_openid_and_uuid_for_pure_openid_st
         )
     bound = next(item for item in participants if item.display_name == "纯OpenID选手")
     assert bound.user_id == player_uuid
+
+
+async def test_tour_list_and_info_render_clickable_actions_tracks_and_clean_formatting(
+    app, command_harness, monkeypatch
+):
+    from urllib.parse import unquote
+
+    # Arrange
+    views = _capture(monkeypatch)
+
+    # Act
+    await _dispatch(app, "/tour list", 1)
+    await _dispatch(app, "/tour info star-cup", 2)
+    await _dispatch(app, "/tour info star-cup 舞萌", 3)
+
+    # Assert 1: /tour list has clickable commands in markdown and clean plain text
+    list_md = unquote(views[0].markdown)
+    assert "/tour info star-cup" in list_md
+    assert "/tour join star-cup" in list_md
+    assert "/tour leave star-cup" in list_md
+    assert "/tour me star-cup" in list_md
+    assert "/tour rank star-cup" in list_md
+    assert "<qqbot-cmd-" in views[0].markdown
+    assert "<qqbot-cmd-" not in views[0].plain_text
+
+    # Assert 2: /tour info overview simplifies "选 1 个游戏", shows game picker & quick actions
+    info_md = unquote(views[1].markdown)
+    assert "选 1 个游戏" in views[1].plain_text
+    assert "选 1~1 个游戏" not in views[1].plain_text
+    assert "选 1 个游戏" in info_md
+    assert "### 赛道" in info_md
+    assert "/tour info star-cup g1" in info_md
+    assert "/tour join star-cup" in info_md
+    assert "/tour leave star-cup" in info_md
+
+    # Assert 3: /tour info <slug> <game> expands tasks and omits raw "default"
+    game_md = unquote(views[2].markdown)
+    assert "#### 预选 / 舞萌" in game_md
+    assert "#### 预选 / default / 舞萌" not in game_md
+    assert "课题曲 1" in game_md
+    assert "/tour info star-cup" in game_md
+
+
+async def test_tour_join_switch_track_leave_and_rejoin_lifecycle(
+    app, command_harness, monkeypatch
+):
+    from urllib.parse import unquote
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    # Arrange a multi-track tournament open for registration
+    base = _rule()
+    multi_rule = base.model_copy(
+        update={
+            "tracks": [
+                TrackSpec(track_id="novice", name="萌新组"),
+                TrackSpec(track_id="master", name="大师组"),
+            ],
+            "stages": [
+                StageSpec(
+                    stage_id="qual",
+                    name="预选",
+                    order=1,
+                    status="active",
+                    game_selection=GameSelectionSpec(min_games=1, max_games=1),
+                    submission_policy=SubmissionPolicySpec(
+                        quota_mode="updates_only",
+                        quota_scope="participant_total",
+                        max_count=3,
+                    ),
+                    track_pools={
+                        "novice": {"g1": [TaskSpec(task_id="t1", title="萌新曲")]},
+                        "master": {"g1": [TaskSpec(task_id="t2", title="大师曲")]},
+                    },
+                )
+            ],
+        }
+    )
+    multi = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="multi-cup",
+        name="双赛道杯",
+        rule_spec=multi_rule,
+    )
+    multi = await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        multi.id,
+        expected_version=multi.rule_version,
+        status="registration",
+    )
+    views = _capture(monkeypatch)
+
+    # Act 1: /tour info lists both tracks & game button; clicking game expands track pools with track names
+    await _dispatch(app, "/tour info multi-cup", 10, user_id="20001")
+    await _dispatch(app, "/tour info multi-cup g1", 100, user_id="20001")
+    info_md = unquote(views[0].markdown)
+    game_md = unquote(views[1].markdown)
+    assert "萌新组" in info_md and "大师组" in info_md
+    assert "/tour join multi-cup novice" in info_md
+    assert "/tour track multi-cup master" in info_md
+    assert "/tour info multi-cup g1" in info_md
+    assert "#### 预选 / 萌新组 / 舞萌" in game_md
+
+    # Act 2: join by Chinese track name -> switch track by Chinese name -> leave -> rejoin
+    await _dispatch(app, "/tour join multi-cup 萌新组", 11, user_id="20001")
+    await _dispatch(app, "/tour track multi-cup 大师组", 12, user_id="20001")
+    await _dispatch(app, "/tour leave multi-cup", 13, user_id="20001")
+
+    async with command_harness.sessions() as session:
+        parts_after_leave = await TournamentRepository(session).list_participants(multi.id)
+    part_after_leave = next(
+        (item for item in parts_after_leave if item.user_id == "20001"), None
+    )
+    assert part_after_leave is not None
+    assert part_after_leave.status == "withdrawn"
+    assert part_after_leave.default_track_id == "master"
+
+    await _dispatch(app, "/tour join multi-cup novice", 14, user_id="20001")
+    async with command_harness.sessions() as session:
+        parts_after_rejoin = await TournamentRepository(session).list_participants(multi.id)
+    part_after_rejoin = next(
+        (item for item in parts_after_rejoin if item.user_id == "20001"), None
+    )
+    assert part_after_rejoin is not None
+    assert part_after_rejoin.status == "active"
+    assert part_after_rejoin.default_track_id == "novice"
+
+
+async def test_tour_switch_track_rejects_locked_stage(
+    app, command_harness, monkeypatch
+):
+    # Arrange a multi-track tournament and lock the participant's stage selection
+    base = _rule()
+    multi_rule = base.model_copy(
+        update={
+            "tracks": [
+                TrackSpec(track_id="novice", name="萌新组"),
+                TrackSpec(track_id="master", name="大师组"),
+            ],
+            "stages": [
+                StageSpec(
+                    stage_id="qual",
+                    name="预选",
+                    order=1,
+                    status="active",
+                    game_selection=GameSelectionSpec(
+                        min_games=1, max_games=1, allow_change_after_submit=False
+                    ),
+                    submission_policy=SubmissionPolicySpec(
+                        quota_mode="updates_only",
+                        quota_scope="participant_total",
+                        max_count=3,
+                    ),
+                    track_pools={
+                        "novice": {"g1": [TaskSpec(task_id="t1", title="萌新曲")]},
+                        "master": {"g1": [TaskSpec(task_id="t2", title="大师曲")]},
+                    },
+                )
+            ],
+        }
+    )
+    multi = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="locked-cup",
+        name="锁定杯",
+        rule_spec=multi_rule,
+    )
+    multi = await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        multi.id,
+        expected_version=multi.rule_version,
+        status="active",
+    )
+    views = _capture(monkeypatch)
+    await _dispatch(app, "/tour join locked-cup novice", 20, user_id="20002")
+    part = (
+        await command_harness.runtime.participants.list_participants(
+            command_harness.admin, multi.id
+        )
+    )[0]
+    await command_harness.runtime.participants.set_stage_selection(
+        command_harness.admin,
+        multi.id,
+        "qual",
+        participant_id=part.participant_id,
+        selected_games=["g1"],
+        lock=True,
+    )
+
+    # Act
+    await _dispatch(app, "/tour track locked-cup master", 21, user_id="20002")
+
+    # Assert
+    assert "锁定" in views[-1].plain_text
+
+
+async def test_tour_info_game_enriches_chart_ref_from_arcade_helper(
+    app, command_harness, monkeypatch
+):
+    from urllib.parse import unquote
+    from src.plugins.tournament import catalog_bridge
+    from src.plugins.tournament.domain import ChartRefSpec
+
+    # Arrange a tournament task bound to arcade-helper via chart_ref
+    base = _rule()
+    linked_rule = base.model_copy(
+        update={
+            "stages": [
+                StageSpec(
+                    stage_id="qual",
+                    name="预选",
+                    order=1,
+                    status="active",
+                    game_selection=GameSelectionSpec(min_games=1, max_games=1),
+                    submission_policy=SubmissionPolicySpec(
+                        quota_mode="updates_only",
+                        quota_scope="participant_total",
+                        max_count=3,
+                    ),
+                    track_pools={
+                        "default": {
+                            "g1": [
+                                TaskSpec(
+                                    task_id="t_teo",
+                                    title="テオ",
+                                    chart_ref=ChartRefSpec(
+                                        game_code="maimai",
+                                        song_id="834",
+                                        chart_type="dx",
+                                        level_index=3,
+                                    ),
+                                )
+                            ]
+                        }
+                    },
+                )
+            ],
+        }
+    )
+    linked = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="catalog-cup",
+        name="曲库联动杯",
+        rule_spec=linked_rule,
+    )
+    linked = await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        linked.id,
+        expected_version=linked.rule_version,
+        status="active",
+    )
+
+    async def fake_resolve(tasks):
+        return {
+            "t_teo": catalog_bridge.TaskCatalogMetadata(
+                game_code="maimai",
+                song_id="834",
+                title="テオ",
+                artist="Omoi",
+                chart_label="DX MASTER 14+ (14.7)",
+                jacket_url="https://assets2.lxns.net/maimai/jacket/834.png",
+                lookup_command="/mai.song 834",
+            )
+        }
+
+    monkeypatch.setattr(
+        catalog_bridge, "resolve_task_catalog_metadata", fake_resolve
+    )
+    views = _capture(monkeypatch)
+
+    # Act
+    await _dispatch(app, "/tour info catalog-cup g1", 30)
+
+    # Assert
+    view = views[0]
+    md = unquote(view.markdown)
+    assert "テオ" in view.plain_text
+    assert "Omoi" in view.plain_text
+    assert "DX MASTER 14+ (14.7)" in md
+    assert "/mai.song 834" in md
+    assert "https://assets2.lxns.net/maimai/jacket/834.png" in md
 
 

@@ -37,7 +37,11 @@ import {
 import { apiRequest, type DataSourceMeta, safeImageUrl, splitList } from "../api/client";
 import { isPlaceholderGroupName, useDirectory } from "../api/directory";
 import { onManagementEvent } from "../api/events";
-import { RuleSchemaEditor } from "../components/RuleSchemaEditor";
+import {
+  type CatalogGameOption,
+  type CatalogSongItem,
+  RuleSchemaEditor,
+} from "../components/RuleSchemaEditor";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import {
   EVENT_STATUS_META,
@@ -80,10 +84,12 @@ export const TournamentPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState("overview");
   const [loading, setLoading] = useState(false);
 
-  // Rule schema
+  // Rule schema & arcade-helper catalog
   const [rulesSchema, setRulesSchema] = useState<any>(null);
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [schemaError, setSchemaError] = useState("");
+  const [catalogGames, setCatalogGames] = useState<CatalogGameOption[]>([]);
+  const [catalogGamesLoaded, setCatalogGamesLoaded] = useState(false);
 
   // Create Drawer
   const [createOpen, setCreateOpen] = useState(false);
@@ -150,6 +156,12 @@ export const TournamentPage: React.FC = () => {
   const [syncSummary, setSyncSummary] = useState<any>(null);
 
   const ensureSchema = useCallback(async () => {
+    if (!catalogGamesLoaded) {
+      setCatalogGamesLoaded(true);
+      tourApi<{ games?: CatalogGameOption[] }>("catalog-games")
+        .then((res) => setCatalogGames(res.games || []))
+        .catch(() => setCatalogGames([]));
+    }
     if (rulesSchema || schemaLoading) return;
     setSchemaLoading(true);
     setSchemaError("");
@@ -161,7 +173,18 @@ export const TournamentPage: React.FC = () => {
     } finally {
       setSchemaLoading(false);
     }
-  }, [rulesSchema, schemaLoading, tourApi]);
+  }, [rulesSchema, schemaLoading, catalogGamesLoaded, tourApi]);
+
+  const handleSearchCatalog = useCallback(
+    async (query: string, gameCode?: string) => {
+      const params = new URLSearchParams({ q: query });
+      if (gameCode) params.set("game", gameCode);
+      return tourApi<{ items: CatalogSongItem[]; total: number }>(
+        `catalog-search?${params.toString()}`,
+      );
+    },
+    [tourApi],
+  );
 
   const loadList = useCallback(
     async (preferredId?: number | null, forceRefresh = false, silent = false) => {
@@ -838,7 +861,7 @@ export const TournamentPage: React.FC = () => {
                                               {tasks.map((task) => {
                                                 const img = safeImageUrl(task.jacket_url);
                                                 return (
-                                                  <Space key={task.task_id} align="center">
+                                                  <Space key={task.task_id} align="center" wrap size={6}>
                                                     {img ? (
                                                       <Image
                                                         width={36}
@@ -848,8 +871,14 @@ export const TournamentPage: React.FC = () => {
                                                       />
                                                     ) : null}
                                                     <Text style={{ fontSize: 12 }}>
-                                                      {task.title || task.task_id} · {task.task_id}
+                                                      {task.title || task.task_id}
+                                                      {task.subtitle ? ` · ${task.subtitle}` : ""}
                                                     </Text>
+                                                    {task.chart_ref ? (
+                                                      <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                                        {task.chart_ref.game_code} #{task.chart_ref.song_id}
+                                                      </Tag>
+                                                    ) : null}
                                                   </Space>
                                                 );
                                               })}
@@ -892,6 +921,8 @@ export const TournamentPage: React.FC = () => {
                             onChange={setRuleDraft}
                             onJsonErrorChange={setRuleJsonError}
                             providers={listData?.providers || []}
+                            catalogGames={catalogGames}
+                            onSearchCatalog={handleSearchCatalog}
                           />
                         </Card>
 
@@ -1956,6 +1987,8 @@ export const TournamentPage: React.FC = () => {
             onJsonErrorChange={setCreateRuleJsonError}
             template={TEMPLATE_8_PICK_3}
             providers={listData?.providers || []}
+            catalogGames={catalogGames}
+            onSearchCatalog={handleSearchCatalog}
           />
         </Form>
       </Drawer>

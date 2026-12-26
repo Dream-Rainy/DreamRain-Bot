@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Alert,
+  AutoComplete,
   Button,
   Card,
   Checkbox,
@@ -11,10 +12,12 @@ import {
   Image,
   Input,
   InputNumber,
+  Modal,
   Row,
   Segmented,
   Select,
   Space,
+  Spin,
   Steps,
   Switch,
   Table,
@@ -31,6 +34,7 @@ import {
   FormOutlined,
   InfoCircleOutlined,
   PlusOutlined,
+  SearchOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { safeImageUrl } from "../api/client";
@@ -110,6 +114,38 @@ const FieldLabel: React.FC<{ title: string; tip?: string }> = ({ title, tip }) =
   </Space>
 );
 
+export interface CatalogGameOption {
+  game_code: string;
+  label: string;
+}
+
+export interface CatalogChartOption {
+  chart_type: string;
+  level_index: number;
+  difficulty: string;
+  level: string;
+  internal_level?: number | null;
+  note_designer?: string | null;
+  label: string;
+  chart_ref: {
+    game_code: string;
+    song_id: string;
+    chart_type: string | null;
+    level_index: number | null;
+  };
+}
+
+export interface CatalogSongItem {
+  game_code: string;
+  game_label?: string;
+  song_id: string;
+  title: string;
+  artist?: string;
+  jacket_url?: string | null;
+  lookup_command?: string;
+  charts: CatalogChartOption[];
+}
+
 export interface RuleSchemaEditorProps {
   schema?: any;
   schemaLoading?: boolean;
@@ -119,6 +155,11 @@ export interface RuleSchemaEditorProps {
   onJsonErrorChange?: (error: string) => void;
   template?: any;
   providers?: { provider_id: string; display_name?: string }[];
+  catalogGames?: CatalogGameOption[];
+  onSearchCatalog?: (
+    query: string,
+    gameCode?: string,
+  ) => Promise<{ items: CatalogSongItem[]; total: number }>;
 }
 
 export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
@@ -127,6 +168,8 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   onJsonErrorChange,
   template,
   providers = [],
+  catalogGames = [],
+  onSearchCatalog,
 }) => {
   const [mode, setMode] = useState<"guided" | "json">("guided");
   const [step, setStep] = useState<number>(0);
@@ -136,6 +179,16 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   const [poolGameId, setPoolGameId] = useState<string>("");
   const [jsonText, setJsonText] = useState<string>(() => JSON.stringify(value ?? {}, null, 2));
   const [jsonError, setJsonError] = useState<string>("");
+
+  // Arcade-helper catalog song picker modal
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerTargetIdx, setPickerTargetIdx] = useState<number | null>(null);
+  const [pickerGameCode, setPickerGameCode] = useState<string | undefined>(undefined);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerError, setPickerError] = useState("");
+  const [pickerItems, setPickerItems] = useState<CatalogSongItem[]>([]);
+  const [pickerAddedCount, setPickerAddedCount] = useState(0);
 
   const spec = normalizeSpec(value);
   const games: any[] = spec.games;
@@ -609,13 +662,30 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   />
                 </Col>
                 <Col xs={12} sm={6}>
-                  <FieldLabel title="自动拉分游戏代号（选填）" tip="仅启用外置自动拉分时填写，如 maimai / chunithm" />
-                  <Input
-                    placeholder="留空表示手动录分"
+                  <FieldLabel
+                    title="曲库 / 自动拉分游戏代号（选填）"
+                    tip="关联 arcade-helper 曲库选曲及外置拉分，如 maimai / chunithm / sdvx"
+                  />
+                  <AutoComplete
+                    style={{ width: "100%" }}
+                    allowClear
+                    placeholder="选择或输入如 maimai / chunithm"
                     value={activeGame.provider_game_code || ""}
-                    onChange={(e) =>
+                    options={catalogGames.map((g) => ({
+                      value: g.game_code,
+                      label: g.label,
+                    }))}
+                    filterOption={(input, opt) =>
+                      String(opt?.value || "")
+                        .toLowerCase()
+                        .includes(input.toLowerCase()) ||
+                      String(opt?.label || "")
+                        .toLowerCase()
+                        .includes(input.toLowerCase())
+                    }
+                    onChange={(val) =>
                       updateActiveGame((g) => {
-                        g.provider_game_code = e.target.value.trim() || null;
+                        g.provider_game_code = String(val || "").trim() || null;
                       })
                     }
                   />
@@ -1952,8 +2022,28 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     ])
                   }
                 >
-                  添加课题曲
+                  手工添加
                 </Button>
+                {onSearchCatalog ? (
+                  <Button
+                    type="primary"
+                    ghost
+                    icon={<SearchOutlined />}
+                    disabled={!poolTrackId || !poolGameId}
+                    onClick={() => {
+                      const poolGame = games.find((g) => g.game_id === poolGameId);
+                      setPickerTargetIdx(null);
+                      setPickerGameCode(poolGame?.provider_game_code || undefined);
+                      setPickerQuery("");
+                      setPickerError("");
+                      setPickerItems([]);
+                      setPickerAddedCount(0);
+                      setPickerOpen(true);
+                    }}
+                  >
+                    从曲库选曲
+                  </Button>
+                ) : null}
               </Space>
 
               <Table<any>
@@ -1962,7 +2052,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 scroll={{ x: "max-content" }}
                 rowKey={(_, i) => String(i)}
                 dataSource={activeTasks}
-                locale={{ emptyText: "当前赛道/游戏暂无课题曲，点击上方「添加课题曲」" }}
+                locale={{ emptyText: "当前赛道/游戏暂无课题曲，点击上方「从曲库选曲」或「手工添加」" }}
                 columns={[
                   {
                     title: "曲绘",
@@ -1999,16 +2089,33 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   {
                     title: "课题曲名称",
                     render: (_, t, idx) => (
-                      <Input
-                        size="small"
-                        value={t.title || ""}
-                        placeholder="曲名"
-                        onChange={(e) => {
-                          const copy = clone(activeTasks);
-                          copy[idx].title = e.target.value || null;
-                          setPoolTasks(copy);
-                        }}
-                      />
+                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                        <Input
+                          size="small"
+                          value={t.title || ""}
+                          placeholder="曲名"
+                          onChange={(e) => {
+                            const copy = clone(activeTasks);
+                            copy[idx].title = e.target.value || null;
+                            setPoolTasks(copy);
+                          }}
+                        />
+                        {t.chart_ref ? (
+                          <Tag
+                            color="geekblue"
+                            closable
+                            onClose={() => {
+                              const copy = clone(activeTasks);
+                              copy[idx].chart_ref = null;
+                              setPoolTasks(copy);
+                            }}
+                            style={{ marginInlineEnd: 0, width: "fit-content" }}
+                          >
+                            曲库 {t.chart_ref.game_code} #{t.chart_ref.song_id}
+                            {t.chart_ref.chart_type ? ` · ${t.chart_ref.chart_type}` : ""}
+                          </Tag>
+                        ) : null}
+                      </Space>
                     ),
                   },
                   {
@@ -2043,20 +2150,211 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     ),
                   },
                   {
-                    title: "删",
-                    width: 50,
+                    title: "操作",
+                    width: onSearchCatalog ? 84 : 50,
                     render: (_, __, idx) => (
-                      <Button
-                        size="small"
-                        type="text"
-                        danger
-                        icon={<DeleteOutlined />}
-                        onClick={() => setPoolTasks(activeTasks.filter((_, i) => i !== idx))}
-                      />
+                      <Space size={2}>
+                        {onSearchCatalog ? (
+                          <Tooltip title="从曲库替换此课题曲">
+                            <Button
+                              size="small"
+                              type="text"
+                              icon={<SearchOutlined />}
+                              onClick={() => {
+                                const poolGame = games.find((g) => g.game_id === poolGameId);
+                                setPickerTargetIdx(idx);
+                                setPickerGameCode(
+                                  activeTasks[idx]?.chart_ref?.game_code ||
+                                    poolGame?.provider_game_code ||
+                                    undefined,
+                                );
+                                setPickerQuery(activeTasks[idx]?.title || "");
+                                setPickerError("");
+                                setPickerItems([]);
+                                setPickerAddedCount(0);
+                                setPickerOpen(true);
+                              }}
+                            />
+                          </Tooltip>
+                        ) : null}
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          onClick={() => setPoolTasks(activeTasks.filter((_, i) => i !== idx))}
+                        />
+                      </Space>
                     ),
                   },
                 ]}
               />
+
+              <Modal
+                title={
+                  pickerTargetIdx !== null
+                    ? "从 arcade-helper 曲库替换课题曲"
+                    : "从 arcade-helper 曲库选曲添加"
+                }
+                open={pickerOpen}
+                onCancel={() => setPickerOpen(false)}
+                footer={
+                  <Space>
+                    {pickerAddedCount > 0 ? (
+                      <Tag color="success">本次已添加 {pickerAddedCount} 首</Tag>
+                    ) : null}
+                    <Button onClick={() => setPickerOpen(false)}>关闭</Button>
+                  </Space>
+                }
+                width={760}
+              >
+                <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                  <Space wrap style={{ width: "100%" }}>
+                    <Select
+                      allowClear
+                      showSearch
+                      optionFilterProp="label"
+                      style={{ width: 220, maxWidth: "100%" }}
+                      placeholder="全部已导入游戏"
+                      value={pickerGameCode}
+                      onChange={(val) => setPickerGameCode(val || undefined)}
+                      options={catalogGames.map((g) => ({
+                        value: g.game_code,
+                        label: g.label,
+                      }))}
+                    />
+                    <Input.Search
+                      style={{ width: 380, maxWidth: "100%" }}
+                      placeholder="输入曲名、别名或歌曲 ID 搜索"
+                      enterButton="搜索"
+                      loading={pickerLoading}
+                      value={pickerQuery}
+                      onChange={(e) => setPickerQuery(e.target.value)}
+                      onSearch={async (raw) => {
+                        const q = raw.trim();
+                        if (!q || !onSearchCatalog) return;
+                        setPickerLoading(true);
+                        setPickerError("");
+                        try {
+                          const res = await onSearchCatalog(q, pickerGameCode);
+                          setPickerItems(res.items || []);
+                        } catch (err: any) {
+                          setPickerError(err.message || "搜索曲库失败");
+                        } finally {
+                          setPickerLoading(false);
+                        }
+                      }}
+                    />
+                  </Space>
+
+                  {pickerError ? <Alert type="error" message={pickerError} /> : null}
+
+                  <Spin spinning={pickerLoading}>
+                    {pickerItems.length === 0 ? (
+                      <Empty
+                        description={
+                          pickerQuery.trim()
+                            ? "未找到匹配曲目，可尝试曲名别名或切换曲库游戏"
+                            : "输入曲名、别名或歌曲 ID 开始搜索"
+                        }
+                      />
+                    ) : (
+                      <Space
+                        direction="vertical"
+                        size={10}
+                        style={{ width: "100%", maxHeight: 440, overflowY: "auto" }}
+                      >
+                        {pickerItems.map((song) => {
+                          const img = safeImageUrl(song.jacket_url);
+                          const applySelection = (chart: CatalogChartOption | null) => {
+                            const nextTask = {
+                              task_id:
+                                pickerTargetIdx !== null
+                                  ? activeTasks[pickerTargetIdx]?.task_id || `t${pickerTargetIdx + 1}`
+                                  : (() => {
+                                      const used = new Set(activeTasks.map((x: any) => x.task_id));
+                                      let n = activeTasks.length + 1;
+                                      while (used.has(`t${n}`)) n += 1;
+                                      return `t${n}`;
+                                    })(),
+                              title: song.title,
+                              subtitle: chart ? chart.label : song.artist || null,
+                              jacket_url: song.jacket_url || null,
+                              chart_ref: chart
+                                ? chart.chart_ref
+                                : {
+                                    game_code: song.game_code,
+                                    song_id: song.song_id,
+                                    chart_type: null,
+                                    level_index: null,
+                                  },
+                            };
+                            if (pickerTargetIdx !== null) {
+                              const copy = clone(activeTasks);
+                              copy[pickerTargetIdx] = {
+                                ...copy[pickerTargetIdx],
+                                ...nextTask,
+                              };
+                              setPoolTasks(copy);
+                              setPickerOpen(false);
+                            } else {
+                              setPoolTasks([...activeTasks, nextTask]);
+                              setPickerAddedCount((c) => c + 1);
+                            }
+                          };
+                          return (
+                            <Card
+                              key={`${song.game_code}:${song.song_id}`}
+                              size="small"
+                              styles={{ body: { padding: 10 } }}
+                            >
+                              <Space align="start" size={12} style={{ width: "100%" }}>
+                                {img ? (
+                                  <Image
+                                    width={48}
+                                    height={48}
+                                    src={img}
+                                    style={{ borderRadius: 6, objectFit: "cover" }}
+                                  />
+                                ) : null}
+                                <Space direction="vertical" size={6} style={{ flex: 1 }}>
+                                  <Space wrap size={6}>
+                                    <Text strong>{song.title}</Text>
+                                    <Tag>{song.game_code} #{song.song_id}</Tag>
+                                    {song.artist ? (
+                                      <Text type="secondary" style={{ fontSize: 12 }}>
+                                        {song.artist}
+                                      </Text>
+                                    ) : null}
+                                  </Space>
+                                  <Space wrap size={6}>
+                                    {song.charts.map((chart) => (
+                                      <Button
+                                        key={`${chart.chart_type}-${chart.level_index}`}
+                                        size="small"
+                                        onClick={() => applySelection(chart)}
+                                      >
+                                        {chart.label}
+                                      </Button>
+                                    ))}
+                                    <Button
+                                      size="small"
+                                      type="dashed"
+                                      onClick={() => applySelection(null)}
+                                    >
+                                      整曲添加（不限谱面）
+                                    </Button>
+                                  </Space>
+                                </Space>
+                              </Space>
+                            </Card>
+                          );
+                        })}
+                      </Space>
+                    )}
+                  </Spin>
+                </Space>
+              </Modal>
 
               {providers.length > 0 ? (
                 <>

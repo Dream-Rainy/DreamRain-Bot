@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable
 
 if TYPE_CHECKING:
+    from ..catalog_bridge import TaskCatalogMetadata
     from ..domain import (
         LeaderboardRow,
         LeaderboardSpec,
@@ -64,14 +65,52 @@ def _format_payload(payload: dict[str, Any]) -> str:
     return "，".join(f"{key}={value}" for key, value in payload.items())
 
 
+def _format_game_count(min_games: int, max_games: int) -> str:
+    if min_games == max_games:
+        return f"选 {min_games} 个游戏"
+    return f"选 {min_games}~{max_games} 个游戏"
+
+
+def _track_label(rule: RuleSpec, track_id: str) -> str:
+    try:
+        return rule.get_track(track_id).name
+    except KeyError:
+        return track_id
+
+
+def _hide_default_track(rule: RuleSpec, track_id: str) -> bool:
+    return len(rule.tracks) == 1 and track_id == "default"
+
+
+def _is_open_self_register(
+    event: TournamentEvent, rule: RuleSpec | None = None
+) -> bool:
+    if event.status not in {"registration", "active"}:
+        return False
+    if rule is not None:
+        return bool(rule.participation.self_register)
+    raw = getattr(event, "rule_spec", None)
+    if isinstance(raw, dict):
+        participation = raw.get("participation")
+        if isinstance(participation, dict):
+            return bool(participation.get("self_register", True))
+        return True
+    participation = getattr(raw, "participation", None)
+    if participation is not None:
+        return bool(getattr(participation, "self_register", True))
+    return True
+
+
 def render_help(*, group: bool = True) -> RenderedView:
     from src.qq_markdown import HelpItem, render_help_markdown
 
     plain_lines = [
         "赛事系统指令：",
         "/tour list — 查看可见赛事",
-        "/tour info <赛事> [阶段] — 查看规则、阶段与课题曲",
+        "/tour info <赛事> [阶段] [游戏] — 查看规则、赛道与指定游戏课题曲",
         "/tour join <赛事> [赛道] — 自主报名",
+        "/tour leave <赛事> — 退出赛事",
+        "/tour track <赛事> <赛道> [--stage=<阶段>] — 切换赛道",
         "/tour pick <赛事> <游戏...> [--stage=<阶段>] — 选择参赛游戏",
         "/tour team create|join|leave|info ... — 队伍操作",
         "/tour me [赛事] [阶段] — 查看自己的成绩与剩余更新次数",
@@ -85,8 +124,10 @@ def render_help(*, group: bool = True) -> RenderedView:
         "赛事系统指令",
         [
             HelpItem("/tour list", "查看可见赛事", auto_send=True),
-            HelpItem("/tour info ", "查看规则、阶段与课题曲", label="/tour info <赛事> [阶段]"),
+            HelpItem("/tour info ", "查看规则、赛道与指定游戏课题曲", label="/tour info <赛事> [阶段] [游戏]"),
             HelpItem("/tour join ", "自主报名", label="/tour join <赛事> [赛道]"),
+            HelpItem("/tour leave ", "退出赛事", label="/tour leave <赛事>"),
+            HelpItem("/tour track ", "切换赛道", label="/tour track <赛事> <赛道>"),
             HelpItem("/tour pick ", "选择参赛游戏", label="/tour pick <赛事> <游戏...>"),
             HelpItem("/tour team ", "队伍操作（create/join/leave/info）", label="/tour team ..."),
             HelpItem("/tour me", "查看自己的成绩与剩余更新次数", auto_send=True),
@@ -101,7 +142,11 @@ def render_help(*, group: bool = True) -> RenderedView:
     return RenderedView("\n".join(plain_lines), markdown)
 
 
-def render_tournament_list(events: Iterable[TournamentEvent]) -> RenderedView:
+def render_tournament_list(
+    events: Iterable[TournamentEvent], *, group: bool = True
+) -> RenderedView:
+    from src.qq_markdown import markdown_command_action
+
     rows = list(events)
     if not rows:
         return RenderedView("当前没有可见赛事。", "当前没有可见赛事。")
@@ -114,7 +159,48 @@ def render_tournament_list(events: Iterable[TournamentEvent]) -> RenderedView:
         markdown_lines.append(
             f"- **{event.name}** `{event.slug}` · ID {event.id} · {_status(event.status)}"
         )
+        actions = [
+            markdown_command_action(
+                f"/tour info {event.slug}", "详情", group=group, auto_send=True
+            )
+        ]
+        if _is_open_self_register(event):
+            actions.append(
+                markdown_command_action(
+                    f"/tour join {event.slug}", "报名加入", group=group, auto_send=True
+                )
+            )
+            actions.append(
+                markdown_command_action(
+                    f"/tour leave {event.slug}", "退出赛事", group=group, auto_send=True
+                )
+            )
+        actions.append(
+            markdown_command_action(
+                f"/tour me {event.slug}", "我的进度", group=group, auto_send=True
+            )
+        )
+        actions.append(
+            markdown_command_action(
+                f"/tour rank {event.slug}", "查看榜单", group=group, auto_send=True
+            )
+        )
+        markdown_lines.append("  " + " · ".join(actions))
     return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
+
+
+def _merge_task_subtitle(
+    raw_subtitle: str | None, chart_label: str | None
+) -> str:
+    sub = (raw_subtitle or "").strip()
+    chart = (chart_label or "").strip()
+    if sub and chart:
+        if chart.lower() in sub.lower():
+            return sub
+        if sub.lower() in chart.lower():
+            return chart
+        return f"{sub} · {chart}"
+    return sub or chart
 
 
 def render_tournament_info(
@@ -122,8 +208,113 @@ def render_tournament_info(
     rule: RuleSpec,
     *,
     stage_id: str | None = None,
+    game_id: str | None = None,
+    task_metadata: dict[str, TaskCatalogMetadata] | None = None,
+    group: bool = True,
 ) -> RenderedView:
+    from src.qq_markdown import markdown_command_action
+
     stages = [rule.get_stage(stage_id)] if stage_id is not None else rule.stages
+    can_join = _is_open_self_register(event, rule)
+
+    if game_id is not None:
+        game = rule.get_game(game_id)
+        stage_suffix = f" · 阶段 {stage_id}" if stage_id is not None else ""
+        plain_lines = [
+            f"{event.name} · {game.name} 课题曲（{event.slug}{stage_suffix}）",
+        ]
+        markdown_lines = [
+            f"## {event.name} · {game.name} 课题曲",
+            f"`{event.slug}` · {_status(event.status)}"
+            + (f" · 阶段 `{stage_id}`" if stage_id is not None else ""),
+            "",
+        ]
+        meta_by_task = task_metadata or {}
+        found_any = False
+        for stage in stages:
+            for track_id, game_pools in stage.track_pools.items():
+                tasks = game_pools.get(game_id)
+                if not tasks:
+                    continue
+                found_any = True
+                hide_track = _hide_default_track(rule, track_id)
+                track_label = _track_label(rule, track_id)
+                if hide_track:
+                    plain_lines.append(f"[{stage.stage_id}] {game.name}:")
+                    markdown_lines.append(f"#### {stage.name} / {game.name}")
+                else:
+                    plain_lines.append(
+                        f"[{stage.stage_id}/{track_label}] {game.name}:"
+                    )
+                    markdown_lines.append(
+                        f"#### {stage.name} / {track_label} / {game.name}"
+                    )
+                for task in tasks:
+                    meta = meta_by_task.get(task.task_id)
+                    title = task.title or (meta.title if meta else task.task_id)
+                    subtitle = _merge_task_subtitle(
+                        task.subtitle, meta.chart_label if meta else None
+                    )
+                    artist = meta.artist if meta and meta.artist else ""
+                    jacket_url = task.jacket_url or (meta.jacket_url if meta else None)
+                    lookup_cmd = meta.lookup_command if meta and meta.lookup_command else None
+
+                    plain_extras = [part for part in (subtitle, artist) if part]
+                    plain_detail = (
+                        f"{title}（{' / '.join(plain_extras)}）"
+                        if plain_extras
+                        else title
+                    )
+                    plain_lines.append(f"  - {plain_detail}")
+                    if jacket_url:
+                        plain_lines.append(f"    封面：{jacket_url}")
+                    if lookup_cmd:
+                        plain_lines.append(f"    查曲：{lookup_cmd}")
+
+                    if jacket_url:
+                        md_line = f"- [{title}]({jacket_url}) ![封面]({jacket_url})"
+                    else:
+                        md_line = f"- **{title}**"
+                    if subtitle:
+                        md_line += f" · {subtitle}"
+                    if artist:
+                        md_line += f" · {artist}"
+                    if lookup_cmd:
+                        md_line += " · " + markdown_command_action(
+                            lookup_cmd, "查曲", group=group, auto_send=True
+                        )
+                    markdown_lines.append(md_line)
+
+        if not found_any:
+            plain_lines.append("该游戏当前阶段暂未配置课题曲。")
+            markdown_lines.append("该游戏当前阶段暂未配置课题曲。")
+
+        back_cmd = (
+            f"/tour info {event.slug} {stage_id}"
+            if stage_id is not None
+            else f"/tour info {event.slug}"
+        )
+        quick_actions = [
+            markdown_command_action(
+                back_cmd, "返回赛事详情", group=group, auto_send=True
+            ),
+            markdown_command_action(
+                f"/tour pick {event.slug} {game.game_id}",
+                f"选报 {game.name}",
+                group=group,
+                auto_send=False,
+            ),
+            markdown_command_action(
+                f"/tour me {event.slug}", "我的进度", group=group, auto_send=True
+            ),
+            markdown_command_action(
+                f"/tour rank {event.slug}", "查看榜单", group=group, auto_send=True
+            ),
+        ]
+        markdown_lines.extend(["", "### 快捷操作", " · ".join(quick_actions)])
+        return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
+
+    multi_track = len(rule.tracks) > 1
     plain_lines = [
         f"{event.name}（{event.slug}，{_status(event.status)}）",
         f"时区：{event.timezone}",
@@ -136,6 +327,42 @@ def render_tournament_info(
         plain_lines.append(f"介绍：{event.description}")
         markdown_lines.extend(["", event.description])
 
+    plain_lines.append("赛道：")
+    markdown_lines.extend(["", "### 赛道"])
+    for track in rule.tracks:
+        if track.allowed_game_ids is not None:
+            allowed_names: list[str] = []
+            for gid in track.allowed_game_ids:
+                try:
+                    allowed_names.append(rule.get_game(gid).name)
+                except KeyError:
+                    allowed_names.append(gid)
+            games_note = f"（允许：{'、'.join(allowed_names)}）"
+        else:
+            games_note = ""
+        plain_lines.append(f"- {track.name}（{track.track_id}）{games_note}")
+        md_track = f"- **{track.name}** `{track.track_id}`{games_note}"
+        if can_join:
+            track_actions = [
+                markdown_command_action(
+                    f"/tour join {event.slug} {track.track_id}",
+                    "报名此赛道",
+                    group=group,
+                    auto_send=True,
+                )
+            ]
+            if multi_track:
+                track_actions.append(
+                    markdown_command_action(
+                        f"/tour track {event.slug} {track.track_id}",
+                        "切换此赛道",
+                        group=group,
+                        auto_send=True,
+                    )
+                )
+            md_track += " · " + " · ".join(track_actions)
+        markdown_lines.append(md_track)
+
     plain_lines.append("阶段：")
     markdown_lines.extend(["", "### 阶段"])
     for stage in stages:
@@ -146,43 +373,70 @@ def render_tournament_info(
             if policy.quota_mode == "unlimited"
             else f"最多 {policy.max_count} 次（{policy.quota_mode}）"
         )
+        pick_text = _format_game_count(selection.min_games, selection.max_games)
         plain_lines.append(
             f"- {stage.stage_id} {stage.name} [{stage.status}] "
-            f"选 {selection.min_games}~{selection.max_games} 个游戏，更新：{quota}"
+            f"{pick_text}，更新：{quota}"
         )
         markdown_lines.append(
             f"- **{stage.name}** `{stage.stage_id}` · {stage.status} · "
-            f"选 {selection.min_games}~{selection.max_games} 个游戏 · 更新：{quota}"
+            f"{pick_text} · 更新：{quota}"
         )
 
-    plain_lines.append("课题曲：")
-    markdown_lines.extend(["", "### 课题曲"])
-    for stage in stages:
-        for track_id, game_pools in stage.track_pools.items():
-            for game_id, tasks in game_pools.items():
-                game_name = rule.get_game(game_id).name
-                plain_lines.append(f"[{stage.stage_id}/{track_id}] {game_name}:")
-                markdown_lines.append(
-                    f"#### {stage.name} / {track_id} / {game_name}"
-                )
-                for task in tasks:
-                    title = _task_name(task)
-                    detail = title
-                    if task.subtitle:
-                        detail = f"{title}（{task.subtitle}）"
-                    plain_lines.append(f"  - {detail}")
-                    if task.jacket_url:
-                        plain_lines.append(f"    封面：{task.jacket_url}")
-                        markdown_lines.append(
-                            f"- [{title}]({task.jacket_url})"
-                            f" ![封面]({task.jacket_url})"
-                            + (f" · {task.subtitle}" if task.subtitle else "")
-                        )
-                    else:
-                        markdown_lines.append(
-                            f"- {title}"
-                            + (f" · {task.subtitle}" if task.subtitle else "")
-                        )
+    plain_lines.append("参赛游戏（点击或发送指令查看对应课题曲）：")
+    markdown_lines.extend(["", "### 参赛游戏与课题曲（点击展开）"])
+    for game in rule.games:
+        task_count = sum(
+            len(game_pools.get(game.game_id, []))
+            for stage in stages
+            for game_pools in stage.track_pools.values()
+        )
+        cmd = (
+            f"/tour info {event.slug} {stage_id} {game.game_id}"
+            if stage_id is not None
+            else f"/tour info {event.slug} {game.game_id}"
+        )
+        plain_lines.append(
+            f"- {game.name}（{game.game_id}，{task_count} 首课题曲）— {cmd}"
+        )
+        markdown_lines.append(
+            "- "
+            + markdown_command_action(
+                cmd,
+                f"{game.name}（{task_count} 首课题曲）",
+                group=group,
+                auto_send=True,
+            )
+        )
+
+    quick_actions = []
+    if can_join:
+        quick_actions.append(
+            markdown_command_action(
+                f"/tour join {event.slug}", "报名加入", group=group, auto_send=True
+            )
+        )
+        quick_actions.append(
+            markdown_command_action(
+                f"/tour leave {event.slug}", "退出赛事", group=group, auto_send=True
+            )
+        )
+    quick_actions.append(
+        markdown_command_action(
+            f"/tour pick {event.slug} ", "选报游戏", group=group, auto_send=False
+        )
+    )
+    quick_actions.append(
+        markdown_command_action(
+            f"/tour me {event.slug}", "我的进度", group=group, auto_send=True
+        )
+    )
+    quick_actions.append(
+        markdown_command_action(
+            f"/tour rank {event.slug}", "查看榜单", group=group, auto_send=True
+        )
+    )
+    markdown_lines.extend(["", "### 快捷操作", " · ".join(quick_actions)])
     return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
 
 
@@ -205,15 +459,16 @@ def render_participant_me(
     if used_updates is not None:
         quota_text += f"（已用 {used_updates}）"
 
+    track_label = _track_label(rule, detail.track_id)
     plain_lines = [
         f"{event.name} · {detail.display_name} · 阶段 {detail.stage_id}",
-        f"赛道：{detail.track_id} · 总分：{total:g}",
+        f"赛道：{track_label} · 总分：{total:g}",
         f"已选游戏：{', '.join(detail.selected_games) or '未选择'}",
         quota_text,
     ]
     markdown_lines = [
         f"## {event.name} · {detail.display_name}",
-        f"阶段 `{detail.stage_id}` · 赛道 `{detail.track_id}` · 总分 **{total:g}**",
+        f"阶段 `{detail.stage_id}` · 赛道 **{track_label}** · 总分 **{total:g}**",
         f"已选游戏：{', '.join(detail.selected_games) or '未选择'}",
         quota_text,
         "",

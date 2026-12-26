@@ -777,3 +777,78 @@ async def test_should_allow_readonly_viewer_and_group_allowlist_on_web_and_provi
     manager_groups = manager_list.json()["groups"]
     assert any(g.get("group_openid") == group_allowed for g in manager_groups)
 
+
+async def test_should_expose_catalog_games_and_search_for_authorized_tournament_users(
+    console, monkeypatch
+):
+    # Arrange
+    from src.plugins.tournament import catalog_bridge
+
+    async def fake_games():
+        return [
+            {"game_code": "maimai", "label": "舞萌 DX (maimai)"},
+            {"game_code": "sdvx", "label": "SOUND VOLTEX (sdvx)"},
+        ]
+
+    async def fake_search(query: str, *, game_code: str | None = None, limit: int = 20):
+        return {
+            "items": [
+                {
+                    "game_code": game_code or "maimai",
+                    "song_id": "834",
+                    "title": "テオ",
+                    "artist": "Omoi",
+                    "jacket_url": "https://assets2.lxns.net/maimai/jacket/834.png",
+                    "lookup_command": "/mai.song 834",
+                    "charts": [
+                        {
+                            "chart_type": "dx",
+                            "level_index": 3,
+                            "difficulty": "MASTER",
+                            "level": "14+",
+                            "internal_level": 14.7,
+                            "label": "DX MASTER 14+ (14.7)",
+                            "chart_ref": {
+                                "game_code": "maimai",
+                                "song_id": "834",
+                                "chart_type": "dx",
+                                "level_index": 3,
+                            },
+                        }
+                    ],
+                }
+            ],
+            "total": 1,
+        }
+
+    monkeypatch.setattr(catalog_bridge, "list_catalog_games", fake_games)
+    monkeypatch.setattr(catalog_bridge, "search_catalog_songs", fake_search)
+
+    # Act 1: Unauthorized user is denied
+    console.login(2002)
+    denied_games = await console.client.get("/manage/api/tournament/catalog-games")
+    denied_search = await console.client.get(
+        "/manage/api/tournament/catalog-search", params={"q": "テオ"}
+    )
+
+    # Act 2: Authorized tournament admin queries catalog games & songs
+    console.login(1001)
+    games_resp = await console.client.get("/manage/api/tournament/catalog-games")
+    search_resp = await console.client.get(
+        "/manage/api/tournament/catalog-search",
+        params={"q": "テオ", "game": "maimai"},
+    )
+    empty_query = await console.client.get(
+        "/manage/api/tournament/catalog-search", params={"q": "  "}
+    )
+
+    # Assert
+    assert denied_games.status_code == 403
+    assert denied_search.status_code == 403
+    assert games_resp.status_code == 200
+    assert games_resp.json()["games"][0]["game_code"] == "maimai"
+    assert search_resp.status_code == 200
+    assert search_resp.json()["items"][0]["song_id"] == "834"
+    assert search_resp.json()["items"][0]["charts"][0]["chart_ref"]["level_index"] == 3
+    assert empty_query.status_code == 422
+
