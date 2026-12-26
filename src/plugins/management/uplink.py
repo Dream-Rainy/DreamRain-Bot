@@ -12,6 +12,8 @@ from uuid import uuid4
 import websockets
 from nonebot import logger
 
+from src.request_timing import _RPC_SLOW_SECONDS, record_probe_event
+
 from .session import Identity
 
 
@@ -242,8 +244,9 @@ class ManagementUplink:
         payload = frame.get("payload")
         if not isinstance(payload, dict):
             payload = {}
+        started = monotonic()
+        action = frame.get("action")
         try:
-            action = frame.get("action")
             if action == "auth.resolve_permissions":
                 member = Identity.from_actor(payload)
                 data = await self.portal.resolve_member_permissions(member)
@@ -277,6 +280,28 @@ class ManagementUplink:
         except Exception:
             logger.exception("Management uplink RPC failed")
             status, data = 503, {"detail": "服务暂时不可用，请稍后重试"}
+        elapsed_ms = (monotonic() - started) * 1000
+        if elapsed_ms >= _RPC_SLOW_SECONDS * 1000:
+            mod = str(payload.get("module") or "") if action == "module.dispatch" else ""
+            subpath_str = str(payload.get("path") or "") if action == "module.dispatch" else ""
+            record_probe_event(
+                "rpc_slow",
+                {
+                    "action": str(action or ""),
+                    "module": mod,
+                    "path": subpath_str,
+                    "status": status,
+                    "duration_ms": round(elapsed_ms, 1),
+                },
+            )
+            logger.warning(
+                "[uplink rpc slow] action={} module={} path={} status={} duration_ms={:.1f}",
+                action,
+                mod or "-",
+                subpath_str or "-",
+                status,
+                elapsed_ms,
+            )
         try:
             await self._send_frame(
                 websocket,

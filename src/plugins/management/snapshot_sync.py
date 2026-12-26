@@ -4,9 +4,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from time import perf_counter
 from typing import Any
 
 from nonebot import logger
+
+from src.request_timing import _SNAPSHOT_SLOW_SECONDS, record_probe_event
 
 
 SnapshotProvider = Callable[[str | None], Awaitable[list[dict[str, Any]]]]
@@ -104,6 +107,7 @@ class SnapshotSync:
         uplink = self._get_uplink()
         if provider is None or uplink is None or not uplink.connected:
             return False
+        build_started = perf_counter()
         try:
             items = await provider(scope)
         except asyncio.CancelledError:
@@ -113,10 +117,30 @@ class SnapshotSync:
                 f"Management snapshot build failed for {module}({scope or 'all'}): {type(exc).__name__}: {exc}"
             )
             return False
+        build_ms = (perf_counter() - build_started) * 1000
         if not items:
+            if build_ms >= _SNAPSHOT_SLOW_SECONDS * 1000:
+                record_probe_event(
+                    "snapshot_slow",
+                    {
+                        "module": module,
+                        "scope": scope or "all",
+                        "build_ms": round(build_ms, 1),
+                        "push_ms": 0.0,
+                        "total_ms": round(build_ms, 1),
+                        "items": 0,
+                    },
+                )
+                logger.warning(
+                    "[snapshot slow] module={} scope={} build_ms={:.1f} push_ms=0.0 items=0",
+                    module,
+                    scope or "all",
+                    build_ms,
+                )
             return True
+        push_started = perf_counter()
         try:
-            return await uplink.push_snapshots(items)
+            ok = await uplink.push_snapshots(items)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -124,6 +148,28 @@ class SnapshotSync:
                 f"Management snapshot push failed for {module}({scope or 'all'}): {type(exc).__name__}: {exc}"
             )
             return False
+        push_ms = (perf_counter() - push_started) * 1000
+        if build_ms >= _SNAPSHOT_SLOW_SECONDS * 1000 or push_ms >= _SNAPSHOT_SLOW_SECONDS * 1000:
+            record_probe_event(
+                "snapshot_slow",
+                {
+                    "module": module,
+                    "scope": scope or "all",
+                    "build_ms": round(build_ms, 1),
+                    "push_ms": round(push_ms, 1),
+                    "total_ms": round(build_ms + push_ms, 1),
+                    "items": len(items),
+                },
+            )
+            logger.warning(
+                "[snapshot slow] module={} scope={} build_ms={:.1f} push_ms={:.1f} items={}",
+                module,
+                scope or "all",
+                build_ms,
+                push_ms,
+                len(items),
+            )
+        return ok
 
     async def push_all(self) -> None:
         for module in list(self._providers):

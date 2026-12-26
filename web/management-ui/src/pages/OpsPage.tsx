@@ -3,6 +3,7 @@ import {
   Alert,
   App as AntdApp,
   AutoComplete,
+  Badge,
   Button,
   Card,
   Col,
@@ -25,6 +26,7 @@ import {
   ClearOutlined,
   ControlOutlined,
   CopyOutlined,
+  DashboardOutlined,
   DatabaseOutlined,
   DeleteOutlined,
   ReloadOutlined,
@@ -33,12 +35,72 @@ import {
   ThunderboltOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { apiRequest, copyText, type DataSourceMeta, shortUuid } from "../api/client";
+import {
+  apiRequest,
+  copyText,
+  type DataSourceMeta,
+  formatDateTime,
+  shortUuid,
+} from "../api/client";
 import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
 
 const { Text, Paragraph } = Typography;
+
+const PROBE_KIND_META: Record<string, { label: string; color: string }> = {
+  loop_lag: { label: "事件循环卡顿", color: "orange" },
+  loop_stall: { label: "主线程抓栈", color: "red" },
+  threadpool_lag: { label: "线程池拥塞", color: "volcano" },
+  snapshot_slow: { label: "慢快照", color: "gold" },
+  rpc_slow: { label: "慢 RPC", color: "purple" },
+};
+
+function formatUptime(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const total = Math.floor(seconds);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days}天 ${hours}小时 ${mins}分`;
+  if (hours > 0) return `${hours}小时 ${mins}分`;
+  if (mins > 0) return `${mins}分 ${secs}秒`;
+  return `${secs}秒`;
+}
+
+function formatProbeDuration(ev: any): string {
+  if (!ev || typeof ev !== "object") return "—";
+  if (ev.kind === "loop_lag" && ev.lag_ms != null) return `${ev.lag_ms} ms`;
+  if (ev.kind === "loop_stall" && ev.blocked_ms != null) return `${ev.blocked_ms} ms`;
+  if (ev.kind === "threadpool_lag" && ev.queue_ms != null) return `${ev.queue_ms} ms`;
+  if (ev.kind === "snapshot_slow") {
+    return `构建 ${ev.build_ms ?? 0}ms / 推送 ${ev.push_ms ?? 0}ms`;
+  }
+  if (ev.kind === "rpc_slow" && ev.duration_ms != null) return `${ev.duration_ms} ms`;
+  return "—";
+}
+
+function formatProbeDetail(ev: any): string {
+  if (!ev || typeof ev !== "object") return "—";
+  if (ev.kind === "loop_lag") {
+    return `协程数=${ev.tasks_total ?? "?"} | Top=${ev.top_tasks || "none"}`;
+  }
+  if (ev.kind === "loop_stall") {
+    return ev.stack || "unavailable";
+  }
+  if (ev.kind === "threadpool_lag") {
+    return ev.workers || "none";
+  }
+  if (ev.kind === "snapshot_slow") {
+    return `module=${ev.module || "-"} scope=${ev.scope || "all"} items=${ev.items ?? 0}`;
+  }
+  if (ev.kind === "rpc_slow") {
+    const target = ev.module ? `${ev.module}/${ev.path || ""}` : ev.action || "-";
+    return `${ev.action || "-"} (${target}) status=${ev.status ?? "-"}`;
+  }
+  return JSON.stringify(ev);
+}
 
 interface OpsPageProps {
   profile: Profile;
@@ -79,6 +141,13 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
   const [bulkPreview, setBulkPreview] = useState<any>(null);
   const [removeTarget, setRemoveTarget] = useState("");
   const [removePreview, setRemovePreview] = useState<any>(null);
+
+  // ── 5. Runtime probe & uplink diagnostics ─────────────────────
+  const [runtimeHealth, setRuntimeHealth] = useState<any>(null);
+  const [runtimeProbe, setRuntimeProbe] = useState<any>(null);
+  const [runtimeProbeError, setRuntimeProbeError] = useState("");
+  const [runtimeLoading, setRuntimeLoading] = useState(false);
+  const [probeKindFilter, setProbeKindFilter] = useState<string>("all");
 
   const loadOpenId = useCallback(
     async (forceRefresh = false, silent = false) => {
@@ -152,12 +221,37 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
     [message],
   );
 
+  const loadRuntime = useCallback(
+    async (silent = false) => {
+      if (!silent) setRuntimeLoading(true);
+      try {
+        const [healthRes, probeRes] = await Promise.allSettled([
+          apiRequest<any>("health", undefined, { silentAuth: true }),
+          apiRequest<any>("ops/runtime/probe?limit=100"),
+        ]);
+        if (healthRes.status === "fulfilled") {
+          setRuntimeHealth(healthRes.value);
+        }
+        if (probeRes.status === "fulfilled") {
+          setRuntimeProbe(probeRes.value);
+          setRuntimeProbeError("");
+        } else {
+          setRuntimeProbeError(probeRes.reason?.message || "无法获取 Bot 运行期探针数据");
+        }
+      } finally {
+        if (!silent) setRuntimeLoading(false);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (activeTab === "openid") loadOpenId();
     else if (activeTab === "maintenance") loadMaint();
     else if (activeTab === "priconne") loadPriconne();
     else if (activeTab === "arena") loadArena();
-  }, [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena]);
+    else if (activeTab === "runtime") loadRuntime();
+  }, [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena, loadRuntime]);
 
   useEffect(
     () =>
@@ -169,6 +263,16 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
         else if (activeTab === "arena") loadArena(false, true);
       }),
     [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena],
+  );
+
+  useEffect(
+    () =>
+      onManagementEvent("bot_status", () => {
+        if (activeTab === "runtime") {
+          loadRuntime(true);
+        }
+      }),
+    [activeTab, loadRuntime],
   );
 
   const runAction = async (
@@ -1065,6 +1169,391 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                 </Row>
               </Space>
             ),
+          },
+          {
+            key: "runtime",
+            label: (
+              <Space size={6}>
+                <DashboardOutlined />
+                <span>运行探针与连接</span>
+              </Space>
+            ),
+            children: (() => {
+              const uplink = runtimeHealth?.uplink || {};
+              const connected = Boolean(runtimeHealth?.bot_online ?? uplink.connected);
+              const counters = runtimeProbe?.counters || {};
+              const peaks = runtimeProbe?.peaks || {};
+              const allEvents: any[] = Array.isArray(runtimeProbe?.recent_events)
+                ? runtimeProbe.recent_events
+                : [];
+              const filteredEvents =
+                probeKindFilter === "all"
+                  ? allEvents
+                  : allEvents.filter((ev) => ev?.kind === probeKindFilter);
+              const topTasksList = String(runtimeProbe?.top_tasks || "")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+              return (
+                <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                  <Card
+                    title="Web ↔ Bot Uplink 连接诊断"
+                    loading={runtimeLoading && !runtimeHealth}
+                    extra={
+                      <Space wrap size={8}>
+                        <Button
+                          size="small"
+                          icon={<CopyOutlined />}
+                          onClick={async () => {
+                            const report = JSON.stringify(
+                              { health: runtimeHealth, runtime_probe: runtimeProbe },
+                              null,
+                              2,
+                            );
+                            try {
+                              await copyText(report);
+                              message.success("已复制连接与运行探针 JSON 报告");
+                            } catch {
+                              message.warning("复制失败，请检查浏览器剪贴板权限");
+                            }
+                          }}
+                        >
+                          复制 JSON 报告
+                        </Button>
+                        <Button
+                          size="small"
+                          icon={<ReloadOutlined />}
+                          loading={runtimeLoading}
+                          onClick={() => loadRuntime(false)}
+                        >
+                          刷新
+                        </Button>
+                      </Space>
+                    }
+                  >
+                    <Space direction="vertical" size={14} style={{ width: "100%" }}>
+                      <Row gutter={[12, 12]}>
+                        <Col xs={12} sm={8} lg={4}>
+                          <Card size="small">
+                            <Statistic
+                              title="连接状态"
+                              value={connected ? "在线" : "离线"}
+                              prefix={<Badge status={connected ? "success" : "warning"} />}
+                              valueStyle={{
+                                fontSize: 18,
+                                color: connected ? "#10a976" : "#fa8c16",
+                              }}
+                            />
+                          </Card>
+                        </Col>
+                        <Col xs={12} sm={8} lg={4}>
+                          <Card size="small">
+                            <Statistic
+                              title="心跳 RTT"
+                              value={uplink.last_rtt_ms != null ? uplink.last_rtt_ms : "—"}
+                              suffix={uplink.last_rtt_ms != null ? "ms" : ""}
+                              valueStyle={{ fontSize: 18 }}
+                            />
+                          </Card>
+                        </Col>
+                        <Col xs={12} sm={8} lg={4}>
+                          <Card size="small">
+                            <Statistic
+                              title="进行中 RPC"
+                              value={uplink.pending_rpcs ?? 0}
+                              valueStyle={{ fontSize: 18 }}
+                            />
+                          </Card>
+                        </Col>
+                        <Col xs={12} sm={12} lg={6}>
+                          <Card size="small">
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              建立连接时间
+                            </Text>
+                            <div style={{ marginTop: 4 }}>
+                              <Text strong className="dr-mono" style={{ fontSize: 12 }}>
+                                {uplink.connected_at ? formatDateTime(uplink.connected_at) : "—"}
+                              </Text>
+                            </div>
+                          </Card>
+                        </Col>
+                        <Col xs={24} sm={12} lg={6}>
+                          <Card size="small">
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              最近心跳 Pong
+                            </Text>
+                            <div style={{ marginTop: 4 }}>
+                              <Text strong className="dr-mono" style={{ fontSize: 12 }}>
+                                {uplink.last_pong_at ? formatDateTime(uplink.last_pong_at) : "—"}
+                              </Text>
+                            </div>
+                          </Card>
+                        </Col>
+                      </Row>
+
+                      <Descriptions column={1} size="small" bordered>
+                        <Descriptions.Item label="Bot 已上报模块">
+                          {Array.isArray(uplink.modules) && uplink.modules.length ? (
+                            <Space wrap size={[4, 4]}>
+                              {uplink.modules.map((mod: string) => (
+                                <Tag key={mod} color="blue" style={{ marginInlineEnd: 0 }}>
+                                  {mod}
+                                </Tag>
+                              ))}
+                            </Space>
+                          ) : (
+                            <Text type="secondary">尚未上报（Bot 离线或旧版本镜像）</Text>
+                          )}
+                        </Descriptions.Item>
+                      </Descriptions>
+                    </Space>
+                  </Card>
+
+                  <Card
+                    title="Bot 进程运行期性能探针"
+                    loading={runtimeLoading && !runtimeProbe && !runtimeProbeError}
+                  >
+                    {runtimeProbeError && !runtimeProbe ? (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        message={runtimeProbeError}
+                        description="请确认 Bot 已在线且已更新至包含 runtime/probe 接口的版本。"
+                      />
+                    ) : (
+                      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                        {runtimeProbeError ? (
+                          <Alert type="warning" showIcon message={runtimeProbeError} />
+                        ) : null}
+
+                        <Row gutter={[12, 12]}>
+                          <Col xs={12} sm={8} lg={4}>
+                            <Card size="small">
+                              <Statistic
+                                title="事件循环卡顿"
+                                value={counters.loop_lag ?? 0}
+                                suffix="次"
+                                valueStyle={
+                                  (counters.loop_lag ?? 0) > 0 ? { color: "#fa8c16" } : undefined
+                                }
+                              />
+                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                峰值 {peaks.max_loop_lag_ms ?? 0} ms
+                              </Text>
+                            </Card>
+                          </Col>
+                          <Col xs={12} sm={8} lg={4}>
+                            <Card size="small">
+                              <Statistic
+                                title="主线程阻塞抓栈"
+                                value={counters.loop_stall ?? 0}
+                                suffix="次"
+                                valueStyle={
+                                  (counters.loop_stall ?? 0) > 0 ? { color: "#ff4d4f" } : undefined
+                                }
+                              />
+                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                峰值 {peaks.max_stall_ms ?? 0} ms
+                              </Text>
+                            </Card>
+                          </Col>
+                          <Col xs={12} sm={8} lg={4}>
+                            <Card size="small">
+                              <Statistic
+                                title="线程池拥塞"
+                                value={counters.threadpool_lag ?? 0}
+                                suffix="次"
+                                valueStyle={
+                                  (counters.threadpool_lag ?? 0) > 0
+                                    ? { color: "#fa541c" }
+                                    : undefined
+                                }
+                              />
+                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                峰值 {peaks.max_threadpool_queue_ms ?? 0} ms
+                              </Text>
+                            </Card>
+                          </Col>
+                          <Col xs={12} sm={8} lg={4}>
+                            <Card size="small">
+                              <Statistic
+                                title="慢快照 / 慢 RPC"
+                                value={`${counters.snapshot_slow ?? 0} / ${counters.rpc_slow ?? 0}`}
+                                valueStyle={{ fontSize: 20 }}
+                              />
+                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                峰值 {peaks.max_snapshot_ms ?? 0} / {peaks.max_rpc_ms ?? 0} ms
+                              </Text>
+                            </Card>
+                          </Col>
+                          <Col xs={12} sm={8} lg={4}>
+                            <Card size="small">
+                              <Statistic
+                                title="当前活跃协程"
+                                value={runtimeProbe?.current_tasks_total ?? 0}
+                                suffix="个"
+                              />
+                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                运行 {formatUptime(runtimeProbe?.uptime_seconds)}
+                              </Text>
+                            </Card>
+                          </Col>
+                          <Col xs={12} sm={8} lg={4}>
+                            <Card size="small">
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                JSONL 持久化落盘
+                              </Text>
+                              <div style={{ marginTop: 6 }}>
+                                {runtimeProbe?.log_file ? (
+                                  <Tag color="success">已启用</Tag>
+                                ) : (
+                                  <Tag>未启用</Tag>
+                                )}
+                              </div>
+                              <Text
+                                type="secondary"
+                                className="dr-mono"
+                                style={{ fontSize: 11, wordBreak: "break-all" }}
+                              >
+                                {runtimeProbe?.log_file || "配置 PERF_PROBE_LOG_PATH 启用"}
+                              </Text>
+                            </Card>
+                          </Col>
+                        </Row>
+
+                        <Descriptions column={{ xs: 1, lg: 2 }} size="small" bordered>
+                          <Descriptions.Item label="探针启动时间">
+                            <Text className="dr-mono" style={{ fontSize: 12 }}>
+                              {runtimeProbe?.started_at
+                                ? formatDateTime(runtimeProbe.started_at)
+                                : "—"}
+                            </Text>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="告警阈值">
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              {runtimeProbe?.thresholds
+                                ? `Loop≥${runtimeProbe.thresholds.loop_lag_ms}ms · Stall≥${runtimeProbe.thresholds.stall_stack_ms}ms · Pool≥${runtimeProbe.thresholds.threadpool_lag_ms}ms · Snapshot≥${runtimeProbe.thresholds.snapshot_slow_ms}ms · RPC≥${runtimeProbe.thresholds.rpc_slow_ms}ms`
+                                : "—"}
+                            </Text>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="当前 Top 活跃协程" span={2}>
+                            {topTasksList.length ? (
+                              <Space wrap size={[4, 4]}>
+                                {topTasksList.map((item) => (
+                                  <Tag key={item} className="dr-mono" style={{ marginInlineEnd: 0 }}>
+                                    {item}
+                                  </Tag>
+                                ))}
+                              </Space>
+                            ) : (
+                              <Text type="secondary">—</Text>
+                            )}
+                          </Descriptions.Item>
+                        </Descriptions>
+
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <Segmented
+                            size="small"
+                            value={probeKindFilter}
+                            onChange={(v) => setProbeKindFilter(String(v))}
+                            options={[
+                              { label: `全部（${allEvents.length}）`, value: "all" },
+                              { label: `卡顿（${counters.loop_lag ?? 0}）`, value: "loop_lag" },
+                              { label: `抓栈（${counters.loop_stall ?? 0}）`, value: "loop_stall" },
+                              {
+                                label: `线程池（${counters.threadpool_lag ?? 0}）`,
+                                value: "threadpool_lag",
+                              },
+                              {
+                                label: `慢快照（${counters.snapshot_slow ?? 0}）`,
+                                value: "snapshot_slow",
+                              },
+                              { label: `慢 RPC（${counters.rpc_slow ?? 0}）`, value: "rpc_slow" },
+                            ]}
+                          />
+                        </div>
+
+                        <Table
+                          size="small"
+                          rowKey={(r, idx) => `${r.ts || idx}-${r.kind || ""}-${idx}`}
+                          pagination={{ pageSize: 15, hideOnSinglePage: true }}
+                          scroll={{ x: "max-content" }}
+                          dataSource={filteredEvents}
+                          locale={{ emptyText: "启动以来尚未记录到性能告警事件" }}
+                          columns={[
+                            {
+                              title: "时间",
+                              dataIndex: "ts",
+                              width: 165,
+                              render: (v: string) => (
+                                <Text className="dr-mono" style={{ fontSize: 12 }}>
+                                  {v ? formatDateTime(v) : "—"}
+                                </Text>
+                              ),
+                            },
+                            {
+                              title: "类型",
+                              dataIndex: "kind",
+                              width: 120,
+                              render: (k: string) => {
+                                const meta = PROBE_KIND_META[k] || {
+                                  label: k,
+                                  color: "default",
+                                };
+                                return (
+                                  <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                    {meta.label}
+                                  </Tag>
+                                );
+                              },
+                            },
+                            {
+                              title: "耗时",
+                              key: "duration",
+                              width: 150,
+                              render: (_, ev) => (
+                                <Text strong className="dr-mono" style={{ fontSize: 12 }}>
+                                  {formatProbeDuration(ev)}
+                                </Text>
+                              ),
+                            },
+                            {
+                              title: "详情 / 现场堆栈",
+                              key: "detail",
+                              render: (_, ev) => {
+                                const detail = formatProbeDetail(ev);
+                                return (
+                                  <Text
+                                    copyable={{ text: detail }}
+                                    className="dr-mono"
+                                    style={{
+                                      fontSize: 11,
+                                      whiteSpace: "pre-wrap",
+                                      wordBreak: "break-all",
+                                    }}
+                                  >
+                                    {detail}
+                                  </Text>
+                                );
+                              },
+                            },
+                          ]}
+                        />
+                      </Space>
+                    )}
+                  </Card>
+                </Space>
+              );
+            })(),
           },
         ]}
       />

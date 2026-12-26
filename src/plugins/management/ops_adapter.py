@@ -660,6 +660,16 @@ async def _dispatch_inner(member, method: str, path: str, query: dict, body: dic
     if path == "arena/remove/confirm" and method == "POST":
         return await _arena_remove_confirm(member, payload)
 
+    if path == "runtime/probe" and method == "GET":
+        from src.request_timing import get_runtime_probe_summary
+
+        raw_limit = query.get("limit", "100") if isinstance(query, dict) else "100"
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "limit 参数必须为整数") from exc
+        return get_runtime_probe_summary(limit=limit)
+
     raise HTTPException(404, "接口不存在")
 
 
