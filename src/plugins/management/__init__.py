@@ -360,7 +360,9 @@ async def manage_web(bot: Bot, event: Event, args: Message = CommandArg()):
     await web_command.finish()
 
 
-@driver.on_startup
+_registered_startup_drivers: set[int] = set()
+
+
 async def ready():
     global uplink
     if (
@@ -377,6 +379,16 @@ async def ready():
         uplink.start()
         snapshot_sync.start_periodic()
     logger.info("Management modules: " + ", ".join(portal.modules))
+
+
+def register_startup(target_driver=None) -> None:
+    """Register management uplink startup after all plugin startups have registered."""
+    resolved_driver = driver if target_driver is None else target_driver
+    marker = id(resolved_driver)
+    if marker in _registered_startup_drivers:
+        return
+    _registered_startup_drivers.add(marker)
+    resolved_driver.on_startup(ready)
 
 
 @driver.on_shutdown

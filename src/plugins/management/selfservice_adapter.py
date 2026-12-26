@@ -174,6 +174,14 @@ def _lxns_client():
     return lxns_client
 
 
+def _require_lxns_client():
+    client = _lxns_client()
+    state = getattr(getattr(client, "data", None), "state", "started")
+    if state != "started":
+        raise HTTPException(503, "曲库与 LXNS 服务正在启动初始化，请几秒后重试")
+    return client
+
+
 def _cancel_oauth_task(state: str) -> None:
     session = _oauth_sessions.get(state)
     if session is not None and session.task is not None and not session.task.done():
@@ -206,7 +214,7 @@ async def _lxns_overview(member) -> dict[str, Any]:
     from arcade_helper.core.errors import AccountConflictError
 
     _cleanup_runtime()
-    client = _lxns_client()
+    client = _require_lxns_client()
     ident, _ = await _resolve_lxns_identity(member)
 
     pending_choices = await client.accounts.pending_choices(ident)
@@ -254,7 +262,7 @@ async def _lxns_overview(member) -> dict[str, Any]:
 
 
 def _lxns_oauth_status_payload(ident, requested_state: str | None = None) -> dict[str, Any]:
-    client = _lxns_client()
+    client = _require_lxns_client()
     pending_state = client.data.auth.get_lxns_pending_state(ident)
     result = client.data.auth.get_lxns_bind_result(ident)
     active_session = None
@@ -314,7 +322,7 @@ async def _lxns_bind_friend_code(member, body: dict[str, Any]) -> dict[str, Any]
     friend_code = str(body.get("friend_code") or "").strip()
     if not friend_code or len(friend_code) > 64:
         raise HTTPException(422, "请填写有效的好友码")
-    client = _lxns_client()
+    client = _require_lxns_client()
     ident, _ = await _resolve_lxns_identity(member)
     try:
         result = await client.data.users.bind_lxns_by_friend_code(
@@ -332,7 +340,7 @@ async def _lxns_bind_friend_code(member, body: dict[str, Any]) -> dict[str, Any]
 
 async def _lxns_oauth_start(member) -> dict[str, Any]:
     _cleanup_runtime()
-    client = _lxns_client()
+    client = _require_lxns_client()
     if not client.oauth.redirect_uri:
         raise HTTPException(400, "服务端尚未配置 LXNS OAuth redirect_uri，暂不可用")
     ident, owner_id = await _resolve_lxns_identity(member)
@@ -371,7 +379,7 @@ async def _lxns_oauth_complete(member, body: dict[str, Any]) -> dict[str, Any]:
     if not raw_input:
         raise HTTPException(422, "请粘贴授权码或包含 code 的完整回调 URL")
 
-    client = _lxns_client()
+    client = _require_lxns_client()
     ident, owner_id = await _resolve_lxns_identity(member)
     state = str(body.get("state") or "").strip() or (
         client.data.auth.get_lxns_pending_state(ident) or ""
@@ -413,7 +421,7 @@ async def _lxns_set_default(member, body: dict[str, Any]) -> dict[str, Any]:
     account_key = str(body.get("account_key") or "").strip()
     if not account_key:
         raise HTTPException(422, "请选择要设为默认的 LXNS 账号")
-    client = _lxns_client()
+    client = _require_lxns_client()
     ident, _ = await _resolve_lxns_identity(member)
     try:
         await client.data.users.set_default_lxns_account(
@@ -426,7 +434,7 @@ async def _lxns_set_default(member, body: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _lxns_unbind(member) -> dict[str, Any]:
-    client = _lxns_client()
+    client = _require_lxns_client()
     ident, _ = await _resolve_lxns_identity(member)
     result = await client.data.users.unbind_lxns(ident)
     return {

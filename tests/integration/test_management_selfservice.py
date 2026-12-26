@@ -691,3 +691,47 @@ async def test_clanbattle_monitor_captcha_notifies_group_and_completes_via_web(
                 await verifier_task
             except asyncio.CancelledError:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_selfservice_lxns_returns_503_when_client_not_started(
+    selfservice_env, monkeypatch
+):
+    from src.plugins.management import selfservice_adapter
+
+    # Arrange: LXNS client still in "created" state before lifecycle.start() completes
+    env = selfservice_env
+    await env.login_onebot("1110099")
+    real_client = selfservice_adapter._lxns_client()
+    monkeypatch.setattr(real_client.data, "_state", "created")
+
+    # Act
+    res = await env.client.get("/manage/api/selfservice/lxns/overview")
+
+    # Assert: returns controlled 503 with startup hint instead of unhandled ClientNotStartedError
+    assert res.status_code == 503
+    assert "正在启动初始化" in res.json()["detail"]
+
+
+def test_management_register_startup_appends_idempotently_after_other_hooks():
+    from src.plugins import management
+
+    # Arrange: minimal fake driver recording startup hook registration order
+    registered: list[object] = []
+
+    class FakeDriver:
+        def on_startup(self, func):
+            registered.append(func)
+            return func
+
+    driver = FakeDriver()
+    other_hook = object()
+    driver.on_startup(other_hook)
+
+    # Act: register twice to verify idempotency and placement after existing hooks
+    management.register_startup(driver)
+    management.register_startup(driver)
+
+    # Assert
+    assert registered == [other_hook, management.ready]
+
