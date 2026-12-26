@@ -1,0 +1,630 @@
+from __future__ import annotations
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from src.plugins.tournament.domain import (
+    ParticipantError,
+    QuotaExceededError,
+    RecordLockedError,
+    ScoreValidationError,
+)
+from tests.integration.tournament.test_tournament_permissions_and_lifecycle import (
+    Harness,
+    build_rule,
+    count_rows,
+    create_event,
+    open_harness,
+    payload,
+    register_and_select,
+)
+
+
+@pytest_asyncio.fixture
+async def harness(app, tmp_path, monkeypatch) -> Harness:
+    async with open_harness(tmp_path, monkeypatch) as instance:
+        yield instance
+
+
+async def test_offline_participant_can_be_bound_later_and_identity_cannot_be_duplicated(
+    harness: Harness,
+):
+    from src.plugins.tournament.storage.models import TournamentParticipant
+
+    event = await create_event(harness)
+    participant = await harness.participants.register_participant(
+        harness.admin,
+        event.id,
+        display_name="线下 A",
+        external_code="OFL-1",
+    )
+    assert participant.user_id is None
+
+    await harness.participants.set_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        selected_games=["g1"],
+    )
+    await harness.scoring.submit_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(),
+    )
+    await harness.participants.bind_participant_identity(
+        harness.admin,
+        event.id,
+        participant.id,
+        user_id="8888",
+    )
+
+    async with harness.sessions() as session:
+        bound = await session.get(TournamentParticipant, participant.id)
+        assert bound.user_id == "8888"
+        assert bound.platform == "qq"
+
+    second = await harness.participants.register_participant(
+        harness.admin,
+        event.id,
+        display_name="线下 B",
+        external_code="OFL-2",
+    )
+    with pytest.raises(ParticipantError):
+        await harness.participants.bind_participant_identity(
+            harness.admin,
+            event.id,
+            second.id,
+            user_id="8888",
+        )
+    with pytest.raises(ParticipantError):
+        await harness.participants.register_participant(
+            harness.admin,
+            event.id,
+            display_name="重复编号",
+            external_code="OFL-1",
+        )
+
+    from src.plugins.tournament.service.permissions import ActorContext
+
+    with pytest.raises(ParticipantError):
+        await harness.participants.self_register(
+            ActorContext(user_id="8888"),
+            event.id,
+            display_name="重复报名",
+        )
+
+
+async def test_eight_pick_three_flow_enforces_selection_quota_and_lock(harness: Harness):
+    from src.plugins.tournament.storage.models import (
+        TournamentScoreLog,
+        TournamentScoreRecord,
+        TournamentStageEntry,
+    )
+
+    rule = build_rule(
+        game_count=8,
+        tasks_per_game=3,
+        min_games=3,
+        max_games=3,
+        quota_mode="updates_only",
+        max_count=3,
+    )
+    event = await create_event(harness, rule=rule)
+    participant = await harness.participants.register_participant(
+        harness.admin,
+        event.id,
+        display_name="8选3选手",
+    )
+
+    with pytest.raises(ParticipantError):
+        await harness.participants.set_stage_selection(
+            harness.admin,
+            event.id,
+            "qual",
+            participant_id=participant.id,
+            selected_games=["g1", "g1", "g2"],
+        )
+    with pytest.raises(ParticipantError):
+        await harness.participants.set_stage_selection(
+            harness.admin,
+            event.id,
+            "qual",
+            participant_id=participant.id,
+            selected_games=["g1", "g2"],
+        )
+
+    await harness.participants.set_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        selected_games=["g1", "g2", "g3"],
+    )
+
+    expected_remaining = [3] * 9
+    for index, game_id in enumerate(("g1", "g2", "g3")):
+        for task_id in ("t1", "t2", "t3"):
+            result = await harness.scoring.submit_score(
+                harness.admin,
+                event.id,
+                "qual",
+                participant.id,
+                game_id,
+                task_id,
+                payload(),
+            )
+            assert result.action == "create"
+            assert result.counts_toward_quota is False
+            assert result.remaining_quota_after == expected_remaining[index * 3]
+
+    async with harness.sessions() as session:
+        records = (
+            await session.execute(
+                select(TournamentScoreRecord).where(
+                    TournamentScoreRecord.tournament_id == event.id
+                )
+            )
+        ).scalars().all()
+        logs = (
+            await session.execute(
+                select(TournamentScoreLog).where(
+                    TournamentScoreLog.tournament_id == event.id
+                )
+            )
+        ).scalars().all()
+        entry = (
+            await session.execute(
+                select(TournamentStageEntry).where(
+                    TournamentStageEntry.tournament_id == event.id,
+                    TournamentStageEntry.participant_id == participant.id,
+                )
+            )
+        ).scalar_one()
+
+    assert len(records) == 9
+    assert sum(sum(record.computed_components.values()) for record in records) == pytest.approx(
+        18.0
+    )
+    assert len(logs) == 9
+    assert all(log.counts_toward_quota is False for log in logs)
+    assert entry.selection_locked is True
+    assert entry.selected_games == ["g1", "g2", "g3"]
+
+    with pytest.raises(RecordLockedError):
+        await harness.participants.set_stage_selection(
+            harness.admin,
+            event.id,
+            "qual",
+            participant_id=participant.id,
+            selected_games=["g1", "g2", "g4"],
+        )
+
+    remaining_sequence = [2, 1, 0]
+    for expected in remaining_sequence:
+        result = await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+        )
+        assert result.action == "update"
+        assert result.counts_toward_quota is True
+        assert result.remaining_quota_after == expected
+
+    with pytest.raises(QuotaExceededError):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+        )
+
+    assert (
+        await count_rows(
+            harness,
+            TournamentScoreLog,
+            TournamentScoreLog.tournament_id == event.id,
+            TournamentScoreLog.counts_toward_quota.is_(True),
+        )
+        == 3
+    )
+    board = await harness.tournaments.get_leaderboard(harness.admin, event.id, "individual")
+    assert board[0].total_points == pytest.approx(18.0)
+
+
+async def test_preview_returns_exact_values_without_mutating_database(harness: Harness):
+    from src.plugins.tournament.storage.models import (
+        TournamentScoreLog,
+        TournamentScoreRecord,
+        TournamentStageEntry,
+    )
+
+    rule = build_rule(
+        game_count=2,
+        quota_mode="updates_only",
+        max_count=2,
+    )
+    event = await create_event(harness, rule=rule)
+    participant = await register_and_select(harness, event, games=("g1",))
+
+    preview = await harness.scoring.preview_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(),
+    )
+    assert preview.allowed is True
+    assert preview.computed is not None
+    assert preview.computed.components == {"diff_pt": 1.0, "score_pt": 1.0}
+    assert preview.computed.total_points == pytest.approx(2.0)
+    assert preview.action == "create"
+    assert preview.counts_toward_quota is False
+    assert preview.used_quota_before == 0
+    assert preview.remaining_quota_after == 2
+    assert preview.previous_total_points == pytest.approx(0.0)
+    assert preview.delta_points == pytest.approx(2.0)
+
+    rejected = await harness.scoring.preview_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g2",
+        "t1",
+        payload(),
+    )
+    assert rejected.allowed is False
+    assert rejected.rejection_code == "score_validation"
+    assert rejected.computed is None
+
+    assert await count_rows(harness, TournamentScoreRecord) == 0
+    assert await count_rows(harness, TournamentScoreLog) == 0
+    async with harness.sessions() as session:
+        entry = (
+            await session.execute(
+                select(TournamentStageEntry).where(
+                    TournamentStageEntry.participant_id == participant.id
+                )
+            )
+        ).scalar_one()
+        assert entry.selection_locked is False
+
+    await harness.scoring.submit_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(),
+    )
+    preview_update = await harness.scoring.preview_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(),
+    )
+    assert preview_update.allowed is True
+    assert preview_update.action == "update"
+    assert preview_update.counts_toward_quota is True
+    assert preview_update.used_quota_before == 0
+    assert preview_update.remaining_quota_after == 1
+    assert preview_update.previous_total_points == pytest.approx(2.0)
+    assert preview_update.delta_points == pytest.approx(0.0)
+    assert await count_rows(harness, TournamentScoreRecord) == 1
+    assert await count_rows(harness, TournamentScoreLog) == 1
+
+
+async def test_override_bypasses_quota_locks_record_and_void_preserves_audit(harness: Harness):
+    from src.plugins.tournament.storage.models import (
+        TournamentScoreLog,
+        TournamentScoreRecord,
+    )
+
+    rule = build_rule(
+        tasks_per_game=2,
+        quota_mode="updates_only",
+        max_count=0,
+    )
+    event = await create_event(harness, rule=rule)
+    participant = await register_and_select(harness, event)
+    for task_id in ("t1", "t2"):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            task_id,
+            payload(),
+        )
+
+    with pytest.raises(QuotaExceededError):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+        )
+    with pytest.raises(ScoreValidationError):
+        await harness.scoring.override_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+            reason="   ",
+        )
+
+    override = await harness.scoring.override_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(difficulty="2"),
+        reason="裁判修正",
+    )
+    assert override.action == "override"
+    assert override.total_points == pytest.approx(3.0)
+
+    async with harness.sessions() as session:
+        record = (
+            await session.execute(
+                select(TournamentScoreRecord).where(
+                    TournamentScoreRecord.tournament_id == event.id,
+                    TournamentScoreRecord.task_id == "t1",
+                )
+            )
+        ).scalar_one()
+        assert record.locked_by_override is True
+
+    with pytest.raises(RecordLockedError):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+        )
+
+    board = await harness.tournaments.get_leaderboard(harness.admin, event.id, "individual")
+    assert board[0].total_points == pytest.approx(5.0)
+
+    await harness.scoring.void_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        reason="作废",
+    )
+    board_after = await harness.tournaments.get_leaderboard(
+        harness.admin, event.id, "individual"
+    )
+    assert board_after[0].total_points == pytest.approx(2.0)
+    assert board_after[0].task_count == 1
+
+    async with harness.sessions() as session:
+        records = (
+            await session.execute(
+                select(TournamentScoreRecord).where(
+                    TournamentScoreRecord.tournament_id == event.id
+                )
+            )
+        ).scalars().all()
+        logs = (
+            await session.execute(
+                select(TournamentScoreLog)
+                .where(TournamentScoreLog.tournament_id == event.id)
+                .order_by(TournamentScoreLog.id)
+            )
+        ).scalars().all()
+
+    assert len(records) == 2
+    voided = next(record for record in records if record.task_id == "t1")
+    assert voided.status == "voided"
+    assert voided.locked_by_override is True
+    assert [log.action for log in logs] == ["create", "create", "override", "void"]
+    assert logs[2].reason == "裁判修正"
+    assert logs[3].reason == "作废"
+    assert logs[3].counts_toward_quota is False
+
+
+async def test_hybrid_individual_and_team_leaderboards(harness: Harness):
+    rule = build_rule(
+        participation_mode="hybrid",
+        include_team_board=True,
+    )
+    event = await create_event(harness, rule=rule)
+    team_a = await harness.participants.create_team(
+        harness.admin, event.id, code="A", name="Alpha"
+    )
+    team_b = await harness.participants.create_team(
+        harness.admin, event.id, code="B", name="Beta"
+    )
+
+    participants = []
+    for name in ("P1", "P2", "P3"):
+        participant = await harness.participants.register_participant(
+            harness.admin,
+            event.id,
+            display_name=name,
+        )
+        await harness.participants.set_stage_selection(
+            harness.admin,
+            event.id,
+            "qual",
+            participant_id=participant.id,
+            selected_games=["g1"],
+        )
+        participants.append(participant)
+
+    await harness.participants.assign_participant_team(
+        harness.admin, event.id, participants[0].id, team_a.id
+    )
+    await harness.participants.assign_participant_team(
+        harness.admin, event.id, participants[1].id, team_a.id
+    )
+    await harness.participants.assign_participant_team(
+        harness.admin, event.id, participants[2].id, team_b.id
+    )
+
+    for participant, difficulty in zip(participants, ("1", "3", "2"), strict=True):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(difficulty=difficulty),
+        )
+
+    individual = await harness.tournaments.get_leaderboard(
+        harness.admin, event.id, "individual"
+    )
+    assert [(row.display_name, row.total_points) for row in individual] == [
+        ("P2", pytest.approx(4.0)),
+        ("P3", pytest.approx(3.0)),
+        ("P1", pytest.approx(2.0)),
+    ]
+
+    team_board = await harness.tournaments.get_leaderboard(harness.admin, event.id, "team")
+    assert [(row.display_name, row.total_points) for row in team_board] == [
+        ("Alpha", pytest.approx(6.0)),
+        ("Beta", pytest.approx(3.0)),
+    ]
+    assert team_board[0].member_ids == (str(participants[0].id), str(participants[1].id))
+
+
+async def test_should_allow_incremental_game_picks_and_block_scoring_and_leaderboard_until_min_games_met(
+    harness: Harness,
+):
+    from src.plugins.tournament.domain import ScoreValidationError
+
+    # Arrange: 8-pick-3 tournament
+    rule = build_rule(
+        game_count=8,
+        tasks_per_game=2,
+        min_games=3,
+        max_games=3,
+    )
+    event = await create_event(harness, rule=rule)
+    participant = await harness.participants.register_participant(
+        harness.admin,
+        event.id,
+        display_name="逐个选游选手",
+        user_id="30001",
+    )
+
+    # Act 1: Pick 1 game incrementally
+    sel1 = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        add_games=["g1"],
+    )
+    assert sel1.selected_games == ("g1",)
+
+    # Assert 1: Normal score submission is rejected until min_games (3) are selected
+    with pytest.raises(ScoreValidationError, match="选满 3 个游戏"):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+        )
+
+    # Even an admin override score while incomplete must NOT appear on leaderboard
+    await harness.scoring.override_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(),
+        reason="临时补录测试",
+        lock_record=False,
+    )
+    board_incomplete = await harness.tournaments.get_leaderboard(
+        harness.admin, event.id, "individual"
+    )
+    assert board_incomplete == []
+
+    # Act 2: Add g2, remove g2, then finish selecting g2 and g3
+    sel2 = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        add_games=["g2"],
+    )
+    assert sel2.selected_games == ("g1", "g2")
+
+    sel_removed = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        remove_games=["g2"],
+    )
+    assert sel_removed.selected_games == ("g1",)
+
+    sel3 = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        add_games=["g2", "g3"],
+    )
+    assert sel3.selected_games == ("g1", "g2", "g3")
+
+    # Assert 2: Normal score submission & leaderboard now succeed
+    submitted = await harness.scoring.submit_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g2",
+        "t1",
+        payload(difficulty="3"),
+    )
+    assert submitted.total_points == pytest.approx(4.0)
+    board_complete = await harness.tournaments.get_leaderboard(
+        harness.admin, event.id, "individual"
+    )
+    assert len(board_complete) == 1
+    assert board_complete[0].display_name == "逐个选游选手"

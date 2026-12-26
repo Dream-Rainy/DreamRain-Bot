@@ -77,6 +77,7 @@
 
 示例配置支持斜杠和空前缀，以及点号和空格分隔符。全量群可直接发 `mai song 181`，仅接收 @ 的群需先从成员菜单 @ 官方 Bot。官方好友私聊也支持查歌。
 
+- **全局帮助** — `/help` 或 `帮助`（QQ 官方 Bot 支持点击指令直接执行或预填；直接发送父指令如 `/mai`、`/chuni`、`/acc`、`/arcade`、`/tour`、`/web`、`/perm`、`/admin` 即可打开对应帮助）
 - **音游帮助** — `/arcade.help`、`/arcade.list`、`/mai.help`、`/chuni.help`
 - **舞萌和中二** — `/mai.song テオ`、`/mai.pic`（附图或引用已解析的图片）、`/mai.b50`、`/chuni song 1`
 - **街机曲库** — `/arcade.song sdvx FLOWER`、`/arcade.games FLOWER`、`/arcade.artist sdvx xi`

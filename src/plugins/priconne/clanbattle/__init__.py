@@ -121,6 +121,42 @@ sv = Service(
 
 @sv.on_fullmatch('自动报刀帮助', feature="clanbattle", stateless=True)
 async def query_help(bot, ev):
+    from nonebot.adapters.qq import GroupMessageCreateEvent
+    from src.plugins.platform_adapter import send_rendered
+    from src.qq_markdown import HelpItem, render_help_markdown
+
+    raw_bot = getattr(bot, "_bot", bot)
+    raw_event = getattr(ev, "_event", ev)
+    if isinstance(raw_bot, QQBot):
+        markdown = render_help_markdown(
+            "自动报刀帮助",
+            [
+                "### 查看进度与战报",
+                HelpItem("/状态", "查看当前 Boss 进度与血量", auto_send=True),
+                HelpItem("/今日刀表", "查看今日出刀进度", auto_send=True),
+                HelpItem("/剩余补偿", "查看今日剩余补偿刀", auto_send=True),
+                HelpItem("/当前战报", "查看本期出刀汇总", auto_send=True),
+                HelpItem("/催刀", "查看未出满三刀成员", auto_send=True),
+                HelpItem("/会战复盘", "生成本期复盘统计图", auto_send=True),
+                HelpItem("/刀伤分布", "查看五王刀伤分布", auto_send=True),
+                "### 出刀登记与预约",
+                HelpItem("/开启本期登记", "管理员开启本期出刀登记", auto_send=True),
+                HelpItem("/申请出刀 ", "申请出刀或申报伤害", label="/申请出刀 <王号> [刀型 伤害/留言]"),
+                HelpItem("/预约 ", "预约指定 Boss", label="/预约 <王号> [周目] [留言]"),
+                HelpItem("/预约表", "查看当前预约表", auto_send=True),
+                HelpItem("/挂树 ", "挂树登记", label="/挂树 <王号> [留言]"),
+                HelpItem("/查树", "查看当前挂树成员", auto_send=True),
+                HelpItem("/sl", "记录今日 SL", auto_send=True),
+                HelpItem("/登记会战成员 ", "关联本人游戏 ID", label="/登记会战成员 <游戏ID>"),
+                "### 监控与管理",
+                HelpItem("/出刀监控", "使用已绑定默认账号开启出刀监控", auto_send=True),
+                HelpItem("/取消出刀监控", "关闭本群出刀监控", auto_send=True),
+                HelpItem("/web", "前往管理后台绑定会战账号、提交极验与管理数据", auto_send=True),
+            ],
+            group=isinstance(raw_event, GroupMessageCreateEvent),
+        )
+        await send_rendered(raw_bot, raw_event, plain_text=help_text, markdown=markdown)
+        return
     await bot.send(ev, help_text)
 
 
@@ -395,6 +431,29 @@ def _invalidate_monitor_loop(group_id):
         clan_info.loop_check = False
 
 
+_MONITOR_SNAPSHOT_BUSINESS_KEYS = (
+    "rank",
+    "boss",
+    "bosses",
+    "clan_battle_id",
+    "battle_start",
+    "battle_end",
+    "records_synced_at",
+    "record_sync_ok",
+    "monitor_owner_uuid",
+    "monitor_name",
+    "monitor_qq_id",
+)
+_MONITOR_HEARTBEAT_SYNC_INTERVAL_SECONDS = 60.0
+_last_monitor_snapshot_sync_at: dict[str, float] = {}
+
+
+def _monitor_snapshot_changed(previous: dict | None, current: dict | None) -> bool:
+    prev = previous if isinstance(previous, dict) else {}
+    curr = current if isinstance(current, dict) else {}
+    return any(prev.get(key) != curr.get(key) for key in _MONITOR_SNAPSHOT_BUSINESS_KEYS)
+
+
 def _set_monitor_snapshot(group_id, snapshot):
     """保存最近状态；只为当前或曾经登记过的群创建快照。"""
     info = run_group.get(group_id)
@@ -651,24 +710,49 @@ async def _monitor_loop(bot, ev, group_id, qq_id, self_id, loop_num):
                 )
 
                 # 保存最新状态快照，供离线「状态」命令展示
-                if _set_monitor_snapshot(
-                    group_id,
-                    {
-                        "time": state_updated_at,
-                        "rank": clan_info.rank,
-                        "rank_at": clan_info.rank_at,
-                        "boss": clan_info.general_boss(),
-                        "bosses": bosses,
-                        "clan_battle_id": clan_battle_top.get("clan_battle_id", getattr(clan_info, "clan_battle_id", 0)),
-                        "battle_start": clan_info.event.start,
-                        "battle_end": clan_info.event.end - 1,
-                        "records_synced_at": records_synced_at,
-                        "record_sync_ok": record_sync_ok is True,
-                        **({"monitor_owner_uuid": lease.owner, "monitor_name": clan_info.user_name}
-                           if lease else {"monitor_qq_id": qq_id}),
-                    },
-                ):
+                previous_monitor_snapshot = (
+                    run_group.get(group_id, {}).get("snapshot")
+                    if isinstance(run_group.get(group_id), dict)
+                    else None
+                )
+                next_monitor_snapshot = {
+                    "time": state_updated_at,
+                    "rank": clan_info.rank,
+                    "rank_at": clan_info.rank_at,
+                    "boss": clan_info.general_boss(),
+                    "bosses": bosses,
+                    "clan_battle_id": clan_battle_top.get("clan_battle_id", getattr(clan_info, "clan_battle_id", 0)),
+                    "battle_start": clan_info.event.start,
+                    "battle_end": clan_info.event.end - 1,
+                    "records_synced_at": records_synced_at,
+                    "record_sync_ok": record_sync_ok is True,
+                    **({"monitor_owner_uuid": lease.owner, "monitor_name": clan_info.user_name}
+                       if lease else {"monitor_qq_id": qq_id}),
+                }
+                if _set_monitor_snapshot(group_id, next_monitor_snapshot):
                     await _save_run_group()
+                    try:
+                        room_key = str(lease.room if lease else group_id)
+                        now_mono = time.monotonic()
+                        changed = _monitor_snapshot_changed(
+                            previous_monitor_snapshot,
+                            run_group.get(group_id, {}).get("snapshot"),
+                        )
+                        last_sync = _last_monitor_snapshot_sync_at.get(room_key, 0.0)
+                        if (
+                            changed
+                            or (now_mono - last_sync) >= _MONITOR_HEARTBEAT_SYNC_INTERVAL_SECONDS
+                        ):
+                            _last_monitor_snapshot_sync_at[room_key] = now_mono
+                            from src.plugins.management import schedule_snapshot_sync
+
+                            schedule_snapshot_sync(
+                                "clanbattle",
+                                room_key,
+                                delay=2.0 if changed else 5.0,
+                            )
+                    except Exception:
+                        pass
 
             except Exception as e:
                 print(traceback.format_exc())
@@ -1910,13 +1994,62 @@ async def _import_registry(period_id):
         _imported_registry = True
 
 
+def _management_selfservice_priconne_url() -> str | None:
+    try:
+        from src.plugins import management
+
+        if (
+            management.config.management_web_enabled
+            and management.config.management_web_relay_url
+        ):
+            base = management.config.management_web_relay_url.rstrip("/")
+            return f"{base}/manage/selfservice/?tab=priconne"
+    except Exception:
+        pass
+    return None
+
+
+def _monitor_captcha_notice(bot, ttl: int) -> str:
+    bot_name = "官方 QQ Bot" if isinstance(bot, QQBot) else "OneBot"
+    web_url = _management_selfservice_priconne_url()
+    step_1 = (
+        f"1. 打开管理后台：{web_url}（首次使用请先注册账号并在「账号中心」绑定本人身份）"
+        if web_url
+        else "1. 打开管理后台网页（首次使用请先注册账号并在「账号中心」绑定本人身份）"
+    )
+    return (
+        f"出刀监控登录需要人工极验验证，请监控账号持有人在 {ttl} 秒内完成验证：\n"
+        "【方式一：管理后台网页过码（推荐，无需私聊）】\n"
+        f"{step_1}\n"
+        "2. 进入左侧「个人工具」→「公主连结会战」→「待处理极验验证码中心」\n"
+        "3. 点击「打开极验验证链接」完成拼图，复制返回的 validate 结果并粘贴提交\n"
+        "【方式二：Bot 好友私聊过码】\n"
+        f"在 {bot_name} 的好友私聊发送 /priconne.validate 获取链接并按提示提交验证结果"
+    )
+
+
 def _monitor_login_context(lease, bot):
+    from ..config import config as priconne_config
+
     async def waiting(_private_prompt):
         bot_name = "官方 QQ Bot" if isinstance(bot, QQBot) else "OneBot"
+        ttl = max(priconne_config.priconne_captcha_timeout, 1)
         await accounts.mark(
             lease,
-            f"等待监控账号持有人在 {bot_name} 的好友私聊发送 /priconne.validate 完成验证。",
+            f"等待监控账号持有人完成极验验证：请前往管理后台「个人工具 → 公主连结会战」提交验证码，或在 {bot_name} 好友私聊发送 /priconne.validate。",
         )
+        try:
+            await send_bound_group(
+                await _monitor_address(lease.room),
+                _monitor_captcha_notice(bot, ttl),
+                preferred=bot,
+                feature="clanbattle",
+            )
+        except Exception as exc:
+            logger.warning(
+                f"priconne monitor captcha notice failed, group={lease.room}: {type(exc).__name__}"
+            )
+
     return CaptchaContext(owner=lease.owner, scope=private_scope(bot), prompt=waiting)
 
 

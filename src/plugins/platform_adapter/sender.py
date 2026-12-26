@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from sqlalchemy import select
 
 from nonebot import get_bots, get_plugin_config
+from nonebot.log import logger
 from nonebot.adapters.onebot.v11 import Bot as OneBot, Message, MessageSegment
 from nonebot.adapters.qq import Bot as QQBot, GroupMessageCreateEvent, Message as QQMessage, MessageSegment as QQSegment
 
@@ -17,7 +19,7 @@ from src.onebot_routing import PushDisabled, official_member_present
 from src.qq_identity import BindingError, GroupBinding, group_by_number, group_for, member_for_qq, OfficialIdentity, store_ready
 from src.request_timing import timed_stage
 
-from .capability import AdapterCapability, require_capability
+from .capability import AdapterCapability, get_capabilities, require_capability
 from .message import coerce_message, prepend_at, to_qq_message
 
 
@@ -40,6 +42,38 @@ async def send_to_event(bot: Any, event: Any, message: Any, *, at_sender: bool =
     user_id = getattr(event, "user_id", None) if at_sender else None
     msg = prepend_at(message, user_id)
     return await bot.send(event=event, message=msg)
+
+
+async def send_rendered(
+    bot: Any,
+    event: Any,
+    *,
+    plain_text: str,
+    markdown: str | None = None,
+    at_sender: bool = False,
+) -> Any:
+    if markdown and AdapterCapability.MARKDOWN in get_capabilities(bot):
+        try:
+            message = _build_markdown_message(bot, markdown)
+            return await bot.send(event=event, message=message)
+        except Exception as exc:
+            logger.warning(
+                "Markdown 消息发送失败，已回退纯文本: {}", type(exc).__name__
+            )
+    return await send_to_event(bot, event, plain_text, at_sender=at_sender)
+
+
+def _build_markdown_message(bot: Any, markdown: str) -> Any:
+    instance_vars = getattr(bot, "__dict__", None)
+    if isinstance(instance_vars, dict):
+        hook = instance_vars.get("build_markdown_message")
+        if callable(hook):
+            return hook(markdown)
+    descriptor = inspect.getattr_static(type(bot), "build_markdown_message", None)
+    hook = descriptor.__get__(bot, type(bot)) if descriptor is not None else None
+    if callable(hook):
+        return hook(markdown)
+    return QQSegment.markdown(markdown)
 
 
 async def send_private(bot: Any, user_id: int | str, message: Any) -> Any:

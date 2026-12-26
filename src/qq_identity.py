@@ -444,6 +444,40 @@ async def confirm_link(code, member):
         await _consume(r, db)
 
 
+async def link_verified_official(
+    target: OfficialIdentity,
+    *,
+    existing_who: OfficialIdentity | None = None,
+    qq: str | None = None,
+    source: str = "web-btn",
+) -> str | None:
+    """Attach a newly proven OfficialIdentity to an existing verified QQ or official identity."""
+    async with in_transaction() as db:
+        resolved_qq = number(qq) if qq else None
+        if resolved_qq is not None:
+            await associate_verified_number(resolved_qq, target, db, source=source)
+            return resolved_qq
+        if existing_who is None:
+            raise BindingError("缺少已核验的源身份。")
+        source_acc = await _account("qq_official", existing_who.key, db, metadata={"source": "native"})
+        target_acc = await UserAccount.filter(
+            platform="qq_official", account_key=target.key
+        ).using_db(db).select_for_update().first()
+        if (
+            target_acc
+            and target_acc.user_id != source_acc.user_id
+            and await UserAccount.filter(user_id=target_acc.user_id, platform="qq").using_db(db).exists()
+        ):
+            await _attach_official(existing_who, target_acc.user_id, db)
+        else:
+            await _attach_official(target, source_acc.user_id, db)
+        for verified, linked in ((existing_who, target), (target, existing_who)):
+            if found_qq := await legacy_user(verified):
+                await associate_verified_number(found_qq, linked, db, source=source)
+                return found_qq
+        return None
+
+
 async def issue_recovery(code, app, verified_qq):
     async with in_transaction() as db:
         r = await _request(code, "recover", db)
@@ -466,6 +500,16 @@ async def group_for(who):
 
 async def record_group_presence(app, room, *, present: bool, observed_at: int) -> None:
     """Record an explicit membership event for a known app and room."""
+    if present:
+        await GroupBinding.get_or_create(
+            app_id=app,
+            group_openid=room,
+            defaults={
+                "delivery": "qq",
+                "official_present": True,
+                "official_presence_at": observed_at,
+            },
+        )
     await GroupBinding.filter(app_id=app, group_openid=room).filter(
         Q(official_presence_at__lt=observed_at)
         | Q(official_presence_at=observed_at, official_present=not present),
@@ -634,7 +678,7 @@ class LegacyKeys:
 
 
 def store_ready():
-    return "GroupBinding" in Tortoise.apps.get("models", {})
+    return bool(Tortoise._inited and "GroupBinding" in Tortoise.apps.get("models", {}))
 
 
 async def group_for_event(bot, event) -> GroupBinding | None:
@@ -719,8 +763,10 @@ def business_group(event):
 def official_superuser(bot, event):
     if isinstance(event, C2CMessageCreateEvent):
         uid = event.author.user_openid
-    elif isinstance(event, InteractionCreateEvent) and event.chat_type == 2:
-        uid = event.user_openid
+    elif isinstance(event, GroupMessageCreateEvent):
+        uid = event.author.member_openid
+    elif isinstance(event, InteractionCreateEvent) and event.chat_type in (1, 2):
+        uid = event.get_user_id()
     else:
         return False
     return f"qq:{bot.self_id}:{uid}" in bot.config.superusers

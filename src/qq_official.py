@@ -3,7 +3,15 @@
 import re
 
 from nonebot.adapters.qq import Bot, C2CMessageCreateEvent, GroupAtMessageCreateEvent, GroupMessageCreateEvent
-from nonebot.adapters.qq.event import Event, GroupAddRobotEvent, GroupDelRobotEvent, register_event_class
+from nonebot.adapters.qq.event import (
+    Event,
+    GroupAddRobotEvent,
+    GroupDelRobotEvent,
+    GroupMemberAddEvent,
+    GroupMemberRemoveEvent,
+    InteractionCreateEvent,
+    register_event_class,
+)
 from nonebot.adapters.qq.models.qq import GroupMemberAuthor
 from nonebot.message import event_preprocessor
 
@@ -75,11 +83,62 @@ async def _strip_group_bot_mention(bot: Bot, event: GroupMessageCreateEvent) -> 
 
 @event_preprocessor
 async def observe_group_robot_membership(bot: Bot, event: GroupAddRobotEvent | GroupDelRobotEvent):
+    present = isinstance(event, GroupAddRobotEvent)
     if store_ready():
         await record_group_presence(
-            bot.self_id, event.group_openid, present=isinstance(event, GroupAddRobotEvent),
+            bot.self_id, event.group_openid, present=present,
             observed_at=int(event.timestamp.timestamp() * 1_000_000),
         )
+    if not present:
+        from src.qq_group_members import mark_group_members_absent
+
+        await mark_group_members_absent(bot.self_id, event.group_openid)
+
+
+@event_preprocessor
+async def observe_group_member_activity(
+    bot: Bot,
+    event: (
+        GroupMessageCreateEvent
+        | GroupAtMessageCreateEvent
+        | GroupMemberAddEvent
+        | GroupMemberRemoveEvent
+        | InteractionCreateEvent
+    ),
+):
+    from src.qq_group_members import record_observed_member
+
+    if isinstance(event, (GroupMessageCreateEvent, GroupAtMessageCreateEvent)):
+        group_openid = getattr(event, "group_openid", None)
+        author = getattr(event, "author", None)
+        member_openid = getattr(author, "member_openid", None)
+        nickname = getattr(author, "member_nickname", None) or getattr(author, "username", None)
+        if group_openid and member_openid:
+            await record_observed_member(
+                bot.self_id,
+                group_openid,
+                member_openid,
+                present=True,
+                nickname=nickname,
+            )
+    elif isinstance(event, (GroupMemberAddEvent, GroupMemberRemoveEvent)):
+        await record_observed_member(
+            bot.self_id,
+            event.group_openid,
+            event.member_openid,
+            present=isinstance(event, GroupMemberAddEvent),
+            force=True,
+        )
+    elif isinstance(event, InteractionCreateEvent) and event.chat_type == 1:
+        group_openid = getattr(event, "group_openid", None)
+        member_openid = getattr(event, "group_member_openid", None)
+        if group_openid and member_openid:
+            await record_observed_member(
+                bot.self_id,
+                group_openid,
+                member_openid,
+                present=True,
+            )
 
 
 def is_qq_command_event(event: Event, starts, *, allow_targets=False, bare_targets=False) -> bool:

@@ -111,7 +111,9 @@ async def test_qq_private_help_lists_the_registered_maimai_commands(app, loaded_
     # Assert the examples use the same command group as the actual matchers.
     [(path, body)] = requests
     assert path == "/v2/users/000123/messages" and body["msg_id"] == event.id
-    assert all(command in body["content"] for command in ("/mai.song", "/mai.alias", "/mai.random"))
+    assert body["msg_type"] == 2
+    content = unquote(body["markdown"]["content"])
+    assert all(command in content for command in ("/mai.song", "/mai.alias", "/mai.random"))
 
 
 async def test_group_at_matches_when_qq_includes_the_bot_in_mentions(

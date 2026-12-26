@@ -3,15 +3,19 @@
 import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass
+import json
+import re
+from uuid import UUID
 
+import nonebot
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, NoticeEvent, RequestEvent
 from nonebot.exception import ActionFailed, NetworkError
 from pydantic import ValidationError
 from sqlalchemy import select, tuple_
-from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent
 
 from src import qq_identity as proof
-from src.platform_identity import IdentityConflict, ProviderAlias, ProviderKey, Subject, merge_verified, resolve
+from src.platform_identity import IdentityConflict, ProviderAlias, ProviderKey, Subject, active, merge_verified, resolve
 from src.request_timing import timed_stage
 from nonebot_plugin_orm import get_session
 from .context import get_platform, raw_group_id
@@ -189,6 +193,7 @@ async def official_group_member_names(bot, event, users, *, fallbacks=None):
         members = (await session.execute(select(ProviderAlias.subject, ProviderAlias.external).where(
             ProviderAlias.subject.in_(names), ProviderAlias.kind == "user", ProviderAlias.provider == "qq",
             ProviderAlias.scope == scope))).all()
+    unresolved: list[tuple[str, str]] = []
     for user, openid in members:
         if openid == sender and sender_name:
             names[user] = sender_name
@@ -196,9 +201,21 @@ async def official_group_member_names(bot, event, users, *, fallbacks=None):
         try:
             profile = await bot.get_group_member(group_openid=group_openid, member_openid=openid)
         except (ActionFailed, NetworkError, ValidationError):
+            unresolved.append((user, openid))
             continue
         if profile.member_openid == openid and not profile.bot and profile.username:
             names[user] = profile.username
+        else:
+            unresolved.append((user, openid))
+    if unresolved:
+        from src.qq_group_members import observed_member_nicknames
+
+        observed = await observed_member_nicknames(
+            bot.self_id, group_openid, [openid for _, openid in unresolved]
+        )
+        for user, openid in unresolved:
+            if openid in observed:
+                names[user] = observed[openid]
     return names
 
 
@@ -266,3 +283,216 @@ async def registration_target(bot, event, sender, *, admin_required):
         raise IdentityConflict("无法核验被提及的群成员。")
     async with get_session() as session, session.begin():
         return await verified_user(session, number=member)
+
+
+_OPENID_TOKEN = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+
+
+def _is_canonical_uuid(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _scope_app(scope: str) -> str | None:
+    try:
+        parts = json.loads(scope)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parts, list) and parts and isinstance(parts[0], str):
+        return parts[0]
+    return None
+
+
+def official_app_id(bot=None) -> str | None:
+    if isinstance(bot, QQBot):
+        return str(bot.self_id)
+    if bot is not None:
+        try:
+            if bot.adapter.get_name().lower() == "qq":
+                return str(bot.self_id)
+        except Exception:
+            pass
+    try:
+        bots = nonebot.get_bots().values()
+    except Exception:
+        return None
+    apps = {
+        str(item.self_id)
+        for item in bots
+        if isinstance(item, QQBot)
+        or getattr(getattr(item, "adapter", None), "get_name", lambda: "")().lower() == "qq"
+    }
+    return next(iter(apps)) if len(apps) == 1 else None
+
+
+async def same_user_subjects(
+    session, subject: str, *, app_id: str | None = None, openid: str | None = None
+) -> tuple[str, ...]:
+    owner = await active(session, subject, "user", lock=False)
+    subjects = {owner}
+    if openid:
+        rows = (
+            await session.execute(
+                select(ProviderAlias.subject, ProviderAlias.scope).where(
+                    ProviderAlias.kind == "user",
+                    ProviderAlias.provider == "qq",
+                    ProviderAlias.external == openid,
+                )
+            )
+        ).all()
+        for row_subject, scope in rows:
+            if app_id and _scope_app(scope) != app_id:
+                continue
+            subjects.add(await active(session, row_subject, "user", lock=False))
+    return tuple(sorted(subjects))
+
+
+async def user_aliases(session, subjects) -> tuple[str, ...]:
+    canonical = sorted({str(item) for item in subjects if item})
+    if not canonical:
+        return ()
+    externals = (
+        await session.scalars(
+            select(ProviderAlias.external).where(
+                ProviderAlias.kind == "user",
+                ProviderAlias.subject.in_(canonical),
+            )
+        )
+    ).all()
+    return tuple(dict.fromkeys([*externals, *canonical]))
+
+
+async def resolve_user_target(
+    session,
+    target: str,
+    *,
+    app_id: str | None = None,
+    group_openid: str | None = None,
+) -> tuple[list[str], str | None]:
+    raw = target.strip()
+    if not raw:
+        raise ValueError("用户标识不能为空")
+    if raw.isascii() and raw.isdecimal():
+        legacy = proof.number(raw)
+        owner = await verified_user(session, number=legacy)
+        return [owner], legacy
+    if _is_canonical_uuid(raw):
+        owner = await active(session, raw, "user")
+        legacy = await provider_address(session, owner, "user", "onebot", "")
+        return [owner], legacy
+    if raw.startswith("["):
+        who = proof.OfficialIdentity.parse(raw)
+        owner = await verified_user(session, who=who)
+        legacy = await provider_address(session, owner, "user", "onebot", "")
+        return [owner], legacy
+    if raw.startswith("qq:"):
+        parts = raw.split(":", 2)
+        if len(parts) != 3 or not parts[1] or not parts[2] or any(p.strip() != p for p in parts):
+            raise ValueError("官方身份格式应为 qq:<AppID>:<openid>")
+        app_id, raw = parts[1], parts[2]
+    if not _OPENID_TOKEN.fullmatch(raw):
+        raise ValueError("请输入有效的 QQ 号、OpenID、用户 UUID 或 /openid 标识")
+
+    rows = (
+        await session.execute(
+            select(ProviderAlias.subject, ProviderAlias.scope).where(
+                ProviderAlias.kind == "user",
+                ProviderAlias.provider == "qq",
+                ProviderAlias.external == raw,
+            )
+        )
+    ).all()
+    if app_id:
+        matched = [(subj, scope) for subj, scope in rows if _scope_app(scope) == app_id]
+    else:
+        row_apps = {_scope_app(scope) for _, scope in rows if _scope_app(scope)}
+        if len(row_apps) > 1:
+            raise ValueError("该 openid 对应多个应用，请改用 qq:<AppID>:<openid> 或 /openid 标识")
+        if len(row_apps) == 1:
+            app_id = next(iter(row_apps))
+        matched = rows
+
+    subjects: list[str] = []
+    if app_id:
+        c2c_owner = await verified_user(session, who=proof.OfficialIdentity(app_id, raw))
+        subjects.append(c2c_owner)
+    for subj, _ in matched:
+        resolved = await active(session, subj, "user")
+        if resolved not in subjects:
+            subjects.append(resolved)
+    if app_id and group_openid:
+        group_owner = await verified_user(
+            session, who=proof.OfficialIdentity(app_id, raw, group_openid)
+        )
+        if group_owner not in subjects:
+            subjects.append(group_owner)
+    if not subjects:
+        raise ValueError("未找到该 openid 的已记录身份，请先让用户与官方 Bot 互动，或使用 qq:<AppID>:<openid>")
+
+    legacy = None
+    for subj in subjects:
+        legacy = await provider_address(session, subj, "user", "onebot", "")
+        if legacy:
+            break
+    return subjects, legacy
+
+
+async def resolve_group_target(
+    session, target: str, *, app_id: str | None = None
+) -> tuple[str, int | None]:
+    raw = target.strip()
+    if not raw:
+        raise ValueError("群标识不能为空")
+    if raw.isascii() and raw.isdecimal():
+        legacy = proof.number(raw)
+        room = await verified_group(session, number=legacy)
+        return room, int(legacy)
+    if _is_canonical_uuid(raw):
+        room = await active(session, raw, "group")
+        legacy = await provider_address(session, room, "group", "onebot", "")
+        return room, int(legacy) if legacy and legacy.isdecimal() else None
+    if raw.startswith("["):
+        data = proof.parse_key(raw)
+        if len(data) != 3 or data[1] != "room":
+            raise ValueError("请提供有效的群号、群 UUID 或 /openid 群标识")
+        room = await verified_group(session, who=proof.OfficialIdentity(data[0], "", data[2]))
+        legacy = await provider_address(session, room, "group", "onebot", "")
+        return room, int(legacy) if legacy and legacy.isdecimal() else None
+    if raw.startswith("qq:"):
+        parts = raw.split(":", 2)
+        if len(parts) != 3 or not parts[1] or not parts[2] or any(p.strip() != p for p in parts):
+            raise ValueError("官方群格式应为 qq:<AppID>:<group_openid>")
+        app_id, raw = parts[1], parts[2]
+    if not _OPENID_TOKEN.fullmatch(raw):
+        raise ValueError("群号/群标识无效")
+
+    rows = (
+        await session.execute(
+            select(ProviderAlias.subject, ProviderAlias.scope).where(
+                ProviderAlias.kind == "group",
+                ProviderAlias.provider == "qq",
+                ProviderAlias.external == raw,
+            )
+        )
+    ).all()
+    if app_id:
+        matched = [(subj, scope) for subj, scope in rows if _scope_app(scope) == app_id]
+    else:
+        row_apps = {_scope_app(scope) for _, scope in rows if _scope_app(scope)}
+        if len(row_apps) > 1:
+            raise ValueError("该 group_openid 对应多个应用，请改用 qq:<AppID>:<group_openid> 或群 UUID")
+        if len(row_apps) == 1:
+            app_id = next(iter(row_apps))
+        matched = rows
+
+    if matched:
+        room = await active(session, matched[0][0], "group")
+    elif app_id:
+        room = await verified_group(session, who=proof.OfficialIdentity(app_id, "", raw))
+    else:
+        raise ValueError("未找到该群的已记录身份，请先在官方群内互动或使用 qq:<AppID>:<group_openid>")
+    legacy = await provider_address(session, room, "group", "onebot", "")
+    return room, int(legacy) if legacy and legacy.isdecimal() else None
+

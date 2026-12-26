@@ -1,5 +1,6 @@
 """Arena subscription commands, profile queries and scheduled notification delivery."""
 import asyncio
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from os import getenv
@@ -9,7 +10,7 @@ import time
 from nonebot import get_driver, logger, on_command, on_fullmatch, on_notice, on_regex, require
 from nonebot.adapters import Bot as BaseBot, Event, Message as BaseMessage
 from nonebot.adapters.onebot.v11 import Bot, GroupDecreaseNoticeEvent, GroupMessageEvent, MessageEvent, MessageSegment, PrivateMessageEvent
-from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent
+from nonebot.adapters.qq import Bot as QQBot, C2CMessageCreateEvent, GroupMessageCreateEvent, Message as QQMessage, MessageSegment as QQSegment
 from nonebot.adapters.qq.event import GroupMemberRemoveEvent
 from nonebot.matcher import Matcher
 from nonebot.message import event_preprocessor
@@ -26,7 +27,8 @@ from src.onebot_routing import binding_only_event, is_official_number
 from src.plugin_routing import register_feature
 from src.qq_first_command import register_member_query
 from src.plugins.platform_adapter import delivery, identity
-from src.plugins.platform_adapter.sender import PushDisabled, check_push_protocol, connected_onebots, send_to_event
+from src.plugins.platform_adapter.sender import PushDisabled, check_push_protocol, connected_onebots, send_rendered, send_to_event
+from src.qq_markdown import HelpItem, render_help_markdown
 from src.plugins.priconne.orm.arena import Entry, Player, Subscriber
 from . import jobs, notifications, query, subscriptions as store
 from .config import Config, config
@@ -140,19 +142,79 @@ def sender_name(event):
     return event.sender.card or event.sender.nickname or "你"
 
 
+def _arena_help_markdown(
+    *,
+    group: bool,
+    caption: str = "",
+    include_private_admin: bool = False,
+    include_query_admin: bool = False,
+) -> str:
+    items: list[HelpItem | str] = [
+        HelpItem("/竞技场查询", "查询已绑定账号当前排名（可接 UID 或 #序号）", auto_send=True),
+        HelpItem("/竞技场订阅状态", "查看当前竞技场订阅配置", auto_send=True),
+        HelpItem("/竞技场绑定 ", "绑定 13 位 UID（昵称可省略）", label="/竞技场绑定 <uid> [昵称]"),
+        HelpItem("/删除竞技场绑定 ", "按序号删除已绑定的 UID", label="/删除竞技场绑定 <序号>"),
+        HelpItem("/竞技场设置 ", "按 5 位开关调整订阅项（如 11110 1）", label="/竞技场设置 <开关> [序号]"),
+        HelpItem("/开启竞技场推送", "恢复推送提醒", auto_send=True),
+        HelpItem("/关闭竞技场推送", "暂停推送提醒（不删除绑定）", auto_send=True),
+        HelpItem("/在本群推送", "切换为在本群接收推送提醒", auto_send=True),
+        HelpItem("/竞技场记录", "查看最近击剑记录", auto_send=True),
+    ]
+    if include_private_admin:
+        items.append(HelpItem("/pcrjjc上线时段", "查看或修改当天一级上线提醒时段", auto_send=True))
+    if include_query_admin:
+        items.append(HelpItem("/validatex", "查看查询账号人工验证任务", auto_send=True))
+    return render_help_markdown(
+        "竞技场快捷指令",
+        items,
+        group=group,
+        intro=caption,
+    )
+
+
 @exact("竞技场帮助").handle()
 async def help_command(bot: BaseBot, event: ArenaMessage):
     help_text = sv_help
     if isinstance(bot, Bot) and await SUPERUSER(bot, event):
         help_text += "\n" + sv_help_adm
-    if await is_private_superuser(bot, event):
+    private_admin = await is_private_superuser(bot, event)
+    if private_admin:
         help_text += sv_help_private_admin
-    if await query.admin(bot, event):
+    query_admin = await query.admin(bot, event)
+    if query_admin:
         help_text += "\n/validatex 查看查询账号的人工验证任务"
     repository, revision = getenv("IMAGE_SOURCE"), getenv("VCS_REF")
     caption = ""
     if repository and revision:
         caption = f"本版本源码（AGPLv3）\n{repository.rstrip('/')}/tree/{revision}"
+    if isinstance(bot, QQBot):
+        markdown = _arena_help_markdown(
+            group=isinstance(event, GroupMessageCreateEvent),
+            caption=caption,
+            include_private_admin=private_admin,
+            include_query_admin=query_admin,
+        )
+        try:
+            image_b64 = image_draw(help_text)
+            image_bytes = (
+                base64.b64decode(image_b64[9:], validate=True)
+                if isinstance(image_b64, str) and image_b64.startswith("base64://")
+                else image_b64
+            )
+        except OSError:
+            await send_rendered(
+                bot,
+                event,
+                plain_text=(f"{caption}\n{help_text}" if caption else help_text),
+                markdown=markdown,
+            )
+            return
+        await send_to_event(
+            bot,
+            event,
+            QQMessage([QQSegment.file_image(image_bytes), QQSegment.markdown(markdown)]),
+        )
+        return
     await picture(bot, event, help_text, caption=caption)
 
 

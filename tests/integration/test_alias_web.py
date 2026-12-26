@@ -245,48 +245,36 @@ async def test_chart_candidate_group_exposes_all_members_and_validates_last_vers
         assert not (await admin.get(BASE+"/api/candidates")).json()["items"]
 
 
-async def test_editor_private_command_uses_real_actor_and_refuses_group_links(app,portal,monkeypatch):
-    from types import SimpleNamespace
-    from nonebot.adapters.onebot.v11 import Adapter,Bot,PrivateMessageEvent
+async def test_editor_command_guides_users_to_unified_management_portal(app, portal, monkeypatch):
+    from nonebot.adapters.onebot.v11 import Adapter, Bot
+    from src.plugins import management
     from src.plugins.chiffon_bot.app import web
-    from tests.nonebot.test_arcade_queries import _group_event,_find_matcher,_finish_capture
-    p,_=portal
-    calls=[];responses=[]
-    async def open_editor(**identity):
-        calls.append(("open",identity))
-        return "https://editor.example/arcade/aliases/#temporary"
-    monkeypatch.setattr(p,"relay",SimpleNamespace(open=open_editor))
-    _finish_capture(monkeypatch,web,responses)
-    matcher=_find_matcher(web,"_arcade_editor")
-    async def dispatch(text,private):
-        event=_group_event(text,800+len(responses))
-        if private:
-            data=event.model_dump();data.pop("group_id")
-            data.update(message_type="private",sub_type="friend")
-            event=PrivateMessageEvent(**data)
+    from tests.nonebot.test_arcade_queries import _group_event, _find_matcher, _finish_capture
+
+    responses = []
+    _finish_capture(monkeypatch, web, responses)
+    matcher = _find_matcher(web, "_arcade_editor")
+
+    async def dispatch(text: str):
+        event = _group_event(text, 800 + len(responses))
         async with app.test_matcher(matcher) as ctx:
-            bot=ctx.create_bot(base=Bot,adapter=ctx.create_adapter(base=Adapter),self_id="10000")
-            ctx.receive_event(bot,event)
-        return bot,event
-    await dispatch("/arcade.editor",False)
-    assert not calls and "请私聊" in responses[-1].text
-    bot,event=await dispatch("/arcade.editor",True)
-    actor=await p.client.data.users.from_platform("qq", "123")
-    assert calls[0][1]["user_id"]==actor.user_id
-    assert calls[0][1]["platform_id"]=="123"
-    assert "#temporary" in responses[-1].text
-    assert "打开即可使用" in responses[-1].text
-    await dispatch("/arcade.editor unexpected",True)
-    assert len(calls)==1 and "无需其他参数" in responses[-1].text
-    monkeypatch.setattr(p, "relay", None)
-    await dispatch("/arcade.editor", True)
-    assert "alias_web_relay_url" in responses[-1].text
+            bot = ctx.create_bot(base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000")
+            ctx.receive_event(bot, event)
+
+    monkeypatch.setattr(management.config, "management_web_relay_url", "https://manage.example.com/")
+    await dispatch("/arcade.editor")
+    assert "https://manage.example.com/manage/aliases/" in responses[-1].text
+    assert "/web help" in responses[-1].text
+
+    monkeypatch.setattr(management.config, "management_web_relay_url", "")
+    await dispatch("/arcade.editor")
+    assert "management_web_relay_url" in responses[-1].text
 
 
-@pytest.mark.parametrize("relay_url", ["", "http://127.0.0.1:8765"])
-async def test_editor_registration_never_exposes_alias_http_routes(portal, relay_url):
+async def test_editor_registration_never_exposes_alias_http_routes(portal):
     from src.plugins.chiffon_bot.app import web
     from src.plugins.chiffon_bot.config import Config
+
     server = nonebot.get_app()
     before = list(server.routes)
     commands, registered = [], []
@@ -298,9 +286,9 @@ async def test_editor_registration_never_exposes_alias_http_routes(portal, relay
             registered.append(matcher)
             return matcher
 
-    p = web.register_alias_web(Group(), Config(alias_web_relay_url=relay_url, alias_web_relay_token="t"*32))
+    p = web.register_alias_web(Group(), Config())
     try:
-        assert (p.relay is not None) == bool(relay_url)
+        assert not hasattr(p, "relay")
         assert commands == ["editor"]
         assert server.routes == before
     finally:

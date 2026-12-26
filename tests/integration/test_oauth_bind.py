@@ -38,7 +38,13 @@ async def oauth_db(tmp_path):
     try:
         yield
     finally:
+        from tortoise.connection import connections
+
         await Tortoise.close_connections()
+        await Tortoise._reset_apps()
+        Tortoise._inited = False
+        if connections._db_config:
+            connections._db_config.clear()
 
 
 @pytest.mark.asyncio

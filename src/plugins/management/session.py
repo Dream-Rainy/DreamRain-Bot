@@ -22,6 +22,24 @@ class Identity:
     legacy_qq: str | None = None
 
     subject: str | None = None
+    trusted: bool = False
+
+    @classmethod
+    def from_actor(cls, actor: dict) -> "Identity":
+        platform_id = str(actor.get("platform_id") or "")
+        legacy_qq = actor.get("legacy_qq") or None
+        return cls(
+            key=f"uplink:{actor.get('user_id') or actor.get('subject_uuid') or actor.get('platform_id') or ''}",
+            platform_id=platform_id,
+            adapter=str(actor.get("adapter") or ""),
+            label=str(actor.get("display_name") or actor.get("username") or platform_id)[:128],
+            expires=monotonic() + 300,
+            bot_id=str(actor.get("bot_id") or ""),
+            group_id=None,
+            legacy_qq=str(legacy_qq) if legacy_qq is not None else None,
+            subject=actor.get("subject_uuid") or None,
+            trusted=True,
+        )
 
     async def current_subject(self, db):
         from src.platform_identity import active
@@ -111,10 +129,20 @@ class Sessions:
         return member
 
     def live(self, member):
+        if getattr(member, "trusted", False):
+            return True
         return self.members.get(member.key) is member and member.expires > self.clock()
 
     def admin(self, member):
         allowed = self.superusers()
         if member.adapter == "qq":
-            return self.live(member) and f"qq:{member.bot_id}:{member.platform_id}" in allowed
+            if not self.live(member):
+                return False
+            if f"qq:{member.bot_id}:{member.platform_id}" in allowed:
+                return True
+            legacy_qq = member.legacy_qq
+            return bool(
+                legacy_qq
+                and (legacy_qq in allowed or f"onebot:{legacy_qq}" in allowed)
+            )
         return self.live(member) and (member.platform_id in allowed or f"{member.adapter}:{member.platform_id}" in allowed)

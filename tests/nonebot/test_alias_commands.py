@@ -602,12 +602,19 @@ async def test_official_private_natural_queries_share_the_catalog_and_ignore_con
     # Assert each supported phrase returns its own result and conversation produces no reply.
     assert [p for p, _ in sent] == ["/v2/users/000123/messages"] * 3
     assert [packet["msg_id"] for _, packet in sent] == [f"natural-private-{index}" for index in (1, 2, 3)]
-    assert [packet["content"].splitlines()[0] for _, packet in sent] == [
-        f"《{title}》在 1 个游戏中找到，共 1 条曲目记录：",
-        "[sdvx] 曲师名包含“Last Note.”的歌曲（1 首）：",
+    texts_sent = [
+        packet["markdown"]["content"] if packet.get("msg_type") == 2 else packet["content"]
+        for _, packet in sent
+    ]
+    assert [text.splitlines()[0] for text in texts_sent] == [
+        f"## 《{title}》跨游戏收录（1 条）",
+        "## [sdvx] 曲师「Last Note.」歌曲（1 首）",
         "[sdvx] 曲目详情",
     ]
-    assert f"[sdvx] [{song_id}] {title}" in sent[0][1]["content"]
+    from urllib.parse import unquote
+
+    assert f"/arcade.song sdvx {song_id}" in unquote(texts_sent[0])
+    assert f"[sdvx] [{song_id}] {title}" in texts_sent[0]
 
 
 @pytest.mark.parametrize("deny_keyboard", [False, True], ids=["without-intent", "denied"])

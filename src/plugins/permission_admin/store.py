@@ -5,6 +5,7 @@ import json
 from uuid import UUID
 
 from src.platform_identity import ProviderAlias, ProviderKey, active, register_merge_handler, resolve, serialize_sqlite
+from src.qq_group_members import ObservedGroupMember
 from nonebot_plugin_orm import Model
 from sqlalchemy import BigInteger, ForeignKey, String, delete, literal, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
@@ -35,9 +36,17 @@ class PermissionState(Model):
     source_digest: Mapped[str | None] = mapped_column(String(64))
 
 
-TABLES = (PermissionRule.__table__, MatcherLevel.__table__, PermissionState.__table__)
+TABLES = (
+    PermissionRule.__table__,
+    MatcherLevel.__table__,
+    PermissionState.__table__,
+    ObservedGroupMember.__table__,
+)
 GLOBAL = ("blacklist", "whitelist")
 PLUGIN = ("blocked_users", "blocked_groups")
+CAPABILITY = "capability"
+GROUP_CAPABILITY = "group_cap"
+STANDARD_RULES = (*GLOBAL, *PLUGIN)
 
 
 class StaleSnapshot(ValueError):
@@ -48,6 +57,15 @@ def _name(value):
     if not isinstance(value, str) or not 0 < len(value) <= 255:
         raise ValueError("插件或 handler 名称无效")
     return value
+
+
+def _capability(value):
+    if not isinstance(value, str):
+        raise ValueError("能力名称不能为空")
+    cap = value.strip().lower()
+    if not 0 < len(cap) <= 255:
+        raise ValueError("能力名称不能为空")
+    return cap
 
 
 def _kind(rule, plugin):
@@ -100,10 +118,12 @@ async def is_allowed(session, plugin, *, user=None, group=None):
     await _state(session, write=False)
     denied = []
     if user is not None:
-        owner = await active(session, user, "user", lock=False)
-        denied.append((PermissionRule.subject == owner) & (PermissionRule.rule == "blacklist"))
-        denied.append((PermissionRule.subject == owner) & (PermissionRule.rule == "blocked_users")
-                      & (PermissionRule.plugin == plugin))
+        raw_users = (user,) if isinstance(user, str) else tuple(user)
+        owners = [await active(session, item, "user", lock=False) for item in raw_users if item]
+        if owners:
+            denied.append(PermissionRule.subject.in_(owners) & (PermissionRule.rule == "blacklist"))
+            denied.append(PermissionRule.subject.in_(owners) & (PermissionRule.rule == "blocked_users")
+                          & (PermissionRule.plugin == plugin))
     if group is not None:
         room = await active(session, group, "group", lock=False)
         denied.append((PermissionRule.subject == room) & (PermissionRule.rule == "blocked_groups")
@@ -111,6 +131,104 @@ async def is_allowed(session, plugin, *, user=None, group=None):
     if not denied:
         return True
     return await session.scalar(select(PermissionRule.subject).where(or_(*denied)).limit(1)) is None
+
+
+async def set_capability(session, capability, subject, *, enabled):
+    cap = _capability(capability)
+    owner = await active(session, subject, "user")
+    state = await _state(session, write=True)
+    existing = await session.get(PermissionRule, (owner, CAPABILITY, cap))
+    if (existing is not None) == enabled:
+        return
+    if enabled:
+        session.add(PermissionRule(subject=owner, rule=CAPABILITY, plugin=cap))
+    else:
+        await session.delete(existing)
+    state.revision += 1
+    await session.flush()
+
+
+async def has_capability(session, capability, user):
+    cap = _capability(capability)
+    raw_users = (user,) if isinstance(user, str) else tuple(user)
+    owners = [await active(session, item, "user", lock=False) for item in raw_users if item]
+    if not owners:
+        return False
+    await _state(session, write=False)
+    rows = (
+        await session.scalars(
+            select(PermissionRule.rule).where(
+                PermissionRule.subject.in_(owners),
+                or_(
+                    (PermissionRule.rule == "blacklist") & (PermissionRule.plugin == ""),
+                    (PermissionRule.rule == CAPABILITY) & (PermissionRule.plugin == cap),
+                ),
+            )
+        )
+    ).all()
+    if "blacklist" in rows:
+        return False
+    return CAPABILITY in rows
+
+
+async def list_capabilities(session, capability=None):
+    cap = _capability(capability) if capability is not None else None
+    await _state(session, write=False)
+    query = select(PermissionRule.plugin, PermissionRule.subject).where(
+        PermissionRule.rule == CAPABILITY
+    )
+    if cap is not None:
+        query = query.where(PermissionRule.plugin == cap)
+    rows = (await session.execute(query.order_by(PermissionRule.plugin, PermissionRule.subject))).all()
+    result: dict[str, list[str]] = {}
+    for name, owner in rows:
+        result.setdefault(name, []).append(owner)
+    return result
+
+
+async def set_group_capability(session, capability, group_subject, *, enabled):
+    cap = _capability(capability)
+    room = await active(session, group_subject, "group")
+    state = await _state(session, write=True)
+    existing = await session.get(PermissionRule, (room, GROUP_CAPABILITY, cap))
+    if (existing is not None) == enabled:
+        return
+    if enabled:
+        session.add(PermissionRule(subject=room, rule=GROUP_CAPABILITY, plugin=cap))
+    else:
+        await session.delete(existing)
+    state.revision += 1
+    await session.flush()
+
+
+async def list_group_capabilities(session, capability=None):
+    cap = _capability(capability) if capability is not None else None
+    await _state(session, write=False)
+    query = select(PermissionRule.plugin, PermissionRule.subject).where(
+        PermissionRule.rule == GROUP_CAPABILITY
+    )
+    if cap is not None:
+        query = query.where(PermissionRule.plugin == cap)
+    rows = (await session.execute(query.order_by(PermissionRule.plugin, PermissionRule.subject))).all()
+    result: dict[str, list[str]] = {}
+    for name, room in rows:
+        result.setdefault(name, []).append(room)
+    return result
+
+
+async def blocked_plugins_for_group(session, group) -> set[str]:
+    room = await active(session, group, "group", lock=False)
+    await _state(session, write=False)
+    return set(
+        (
+            await session.scalars(
+                select(PermissionRule.plugin).where(
+                    PermissionRule.subject == room,
+                    PermissionRule.rule == "blocked_groups",
+                )
+            )
+        ).all()
+    )
 
 
 async def event_rules(session, plugin, keys):
@@ -125,6 +243,7 @@ async def event_rules(session, plugin, keys):
             tuple_(alias.kind, alias.provider, alias.scope, alias.external).in_(
                 [(key.kind, key.provider, key.scope, key.external) for key in keys]
             ),
+            rule.rule.in_(STANDARD_RULES),
             rule.plugin.in_(("", plugin)),
         )
     )
@@ -283,6 +402,7 @@ async def snapshot(session):
     global_rules = {rule: [] for rule in GLOBAL}
     plugins = {}
     rows = await session.execute(select(PermissionRule.subject, PermissionRule.rule, PermissionRule.plugin)
+                                 .where(PermissionRule.rule.in_(STANDARD_RULES))
                                  .order_by(PermissionRule.plugin, PermissionRule.rule, PermissionRule.subject))
     for owner, rule, plugin in rows:
         entry = plugins.setdefault(plugin, {}) if plugin else global_rules
@@ -302,7 +422,7 @@ async def reload_v4(session, document):
     state = await _state(session, write=True)
     if state.revision != revision:
         raise StaleSnapshot(f"权限快照修订 {revision} 已过时，当前修订为 {state.revision}")
-    await session.execute(delete(PermissionRule))
+    await session.execute(delete(PermissionRule).where(PermissionRule.rule.in_(STANDARD_RULES)))
     await session.execute(delete(MatcherLevel))
     session.add_all(PermissionRule(subject=owner, rule=rule, plugin=plugin)
                     for owner, rule, plugin in sorted(canonical))

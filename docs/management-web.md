@@ -1,67 +1,124 @@
 # 通用管理后台
 
-后台沿用独立网页/中继：机器人只主动连接中继，不在机器人HTTP端口开放管理API。一个临时会话可进入别名工作台和已授权群的公会战页面。
+后台采用独立 Web 后端 + 独立数据库架构（`src/management_web/`），不依赖 NoneBot 与机器人数据库。机器人仅通过单条常驻出站 WebSocket（`/manage/internal/uplink`）连接管理后端，不在机器人 HTTP 端口暴露管理 API，适合内网/NAT 后部署。
 
-## 启用
+## 启用与部署
 
-1. 初始化 `src/submodule/arcade-helper`，使用包含管理扩展的版本；机器人和独立中继都需更新。只更新机器人无法获得新页面。
-2. 在独立服务器设置 `ARCADE_RELAY_TOKEN`（至少32位随机ASCII密钥）和 `MANAGEMENT_WEB_DOMAIN`，执行 `docker compose -f deploy/management-web/compose.yml up -d --build`。模板提供HTTPS，不连接机器人数据库。
-3. 机器人配置：
+1. 在独立服务器配置环境变量并启动服务（独立管理后台不依赖 `arcade-helper` 子模块与机器人数据库）：
+
+```bash
+export ARCADE_RELAY_TOKEN="<至少32位随机ASCII密钥>"
+export MANAGEMENT_WEB_DOMAIN="manage.example.com"
+# 可选：默认使用容器卷内 SQLite（sqlite+aiosqlite:////data/management-web.db），也可指定 PostgreSQL URL
+# export MANAGEMENT_WEB_DB_URL="postgresql+asyncpg://user:pass@host:5432/management_web"
+docker compose -f deploy/management-web/compose.yml up -d --build
+```
+
+`deploy/management-web/compose.yml` 通过 Caddy 提供 HTTPS，并将账号、会话与绑定数据持久化在 `management_data` 卷（`/data`）中，不访问机器人数据库。
+
+2. 机器人配置（`.env` / `.env.prod`）：
 
 ```dotenv
 management_web_enabled=true
-management_web_relay_url=https://管理域名
+management_web_relay_url=https://manage.example.com
 management_web_relay_token=与ARCADE_RELAY_TOKEN相同的服务密钥
 ```
 
-默认不开启新管理入口；`alias_web_enabled` 控制别名网页功能（包括后台别名模块），`alias_web_relay_url` 和 `alias_web_relay_token` 继续配置原别名专用入口。两个入口可指向同一个管理中继，旧 `/arcade.editor` 链接继续使用。
+默认关闭管理后台入口；`alias_web_enabled` 控制是否在统一管理后台内注册别名工作台模块（`/manage/aliases/`）。
 
-本地开发可先执行 `uv run python scripts/management_relay.py`，将地址设置为 `http://127.0.0.1:8765`；公网必须使用HTTPS。前端无CDN和构建步骤。
+本地开发可直接运行独立后端（默认写入 `data/management-web.db`，可通过 `MANAGEMENT_WEB_DB_URL` 覆盖）：
 
-## 登录与权限
+```bash
+ARCADE_RELAY_TOKEN="dev-token-at-least-32-ascii-chars" uv run python scripts/management_relay.py
+```
 
-私聊机器人发送【管理后台 [群号或群 UUID]】，打开临时链接。链接最长一小时，等同创建者的临时凭证，请勿转发。浏览器读取fragment后立即清除地址栏密钥；刷新、断线、退出或任一端重启后需重新获取链接。不要将链接写进访问日志或截图。
+随后将 `management_web_relay_url` 设为 `http://127.0.0.1:8765`。公网部署必须使用 HTTPS，以便会话 Cookie 启用 `Secure` 标记。前端无外部 CDN 与构建步骤。
 
-- 普通成员：经机器人核验所在群后，可以查看该群会战数据；可以使用原别名提交功能。
-- 群管理员/群主：可以修改本群普通播报和档线订阅开关，不因此获得别名审核权限。
-- OneBot 超级用户可管理经核验机器人所在的群。官方超管需在本应用的好友私聊登录，并核验本人在目标群的成员身份。别名审核继续执行超管检查和禁止自审规则。
+## 账号登录、身份绑定与找回密码
 
-指定群的链接只授权该群。进入纯官方群时，先在群内用 `/openid uuid` 查群 UUID，用 `/openid link` 关联好友私聊和该群成员，再私聊发送 `管理后台 公会战 <群 UUID>`。后台会向该 Bot 核实当前群成员身份和角色。群主撤销管理员后，已打开的页面再次保存会返回 403。会战后台会复查用户和目标群的禁用规则，独立别名编辑器按当前登录用户复查权限。
+管理后台不再下发一次性临时链接；群聊或私聊发送【管理后台】会返回固定入口地址 `/manage/` 与绑定指引。浏览器使用标准 HTTPS + `HttpOnly; SameSite=Lax` 会话 Cookie 维持登录，不再依赖 URL fragment 凭据或浏览器端中继脚本。
 
-## 同域页面入口
+### 首次注册与两步绑定
 
-同一个管理中继提供以下路径，域名只需统一反向代理到该服务：
+1. 打开 `https://<管理域名>/manage/` 注册账号（用户名 + 密码）并登录。未绑定身份前仅可访问「账号中心」（`/manage/account/`）。
+2. 在「账号中心」点击生成 8 位绑定码（有效期 5 分钟）。
+3. 在**任意群聊或私聊**（OneBot 或官方 QQ 通道均可）向机器人发送：
+   ```text
+   /web bind <验证码>
+   ```
+4. 回到网页「账号中心」核对上报的 QQ / OpenID 信息并点击「确认绑定」，完成绑定后立即生效并拉取可访问模块。
 
-| 路径 | 页面 | 私聊指令 |
+### 常用 `/web` 指令
+
+| 指令 | 说明 |
+|---|---|
+| `/web bind <验证码>` | 提交网页端生成的绑定码，进入网页二次确认 |
+| `/web reset <验证码>` | 核验网页端发起的找回密码请求（仅匹配已绑定身份） |
+| `/web status` | 查看当前 QQ / OpenID 的管理后台绑定状态 |
+| `/web unbind` | 解除当前身份与管理后台账号的绑定 |
+| `管理后台` | 获取固定管理后台入口地址与绑定指引 |
+
+### 密码修改与找回
+
+- 已登录用户可在「账号中心」修改密码，修改后自动吊销其他设备的活跃会话。
+- 忘记密码时在登录页切换到「找回密码」，输入用户名获取重置码后在已绑定 QQ / OpenID 会话发送 `/web reset <验证码>`，核验通过即可在网页设置新密码并吊销全部旧会话。
+
+## 严格权限门禁与同域页面入口
+
+所有业务模块默认拒绝（default-deny），未绑定或未获授权的账号访问受限路由时统一返回 403，且无法在模块间越权切换。权限在 Bot 侧实时解析并缓存短时快照；在 QQ 侧执行 `/perm` 或后台修改权限后会主动推送失效通知。Bot 离线时，登录与账号管理仍可用，业务模块接口返回 `503` 并提示机器人离线。
+
+| 路径 | 模块 | 访问条件 |
 |---|---|---|
-| `/manage/` | 统一后台，默认选择可访问模块 | 【管理后台】 |
-| `/manage/clanbattle/` | 公会战 | 【管理后台 公会战 [群号或群 UUID]】 |
-| `/manage/aliases/` | 统一后台内的别名审批 | 【管理后台 别名】 |
-| `/arcade/aliases/` | 原独立别名工作台 | 原 `/arcade.editor` |
+| `/manage/login/` | 登录 / 注册 / 找回密码 | 未登录访问 |
+| `/manage/account/` | 账号中心 | 所有已登录用户 |
+| `/manage/tournament/` | 通用赛事管理工作台 | `SUPERUSER`、`tournament.admin` 能力，或已参与/获授赛内权限的赛事成员 |
+| `/manage/aliases/` | 统一后台内的别名审批 | `SUPERUSER`，或拥有 `aliases.review` / `aliases.manage` 能力 |
+| `/manage/clanbattle/` | 公会战指挥台 | `SUPERUSER`、拥有 `clanbattle.manage` / `clanbattle.view` 能力，或经核验的已有会战群成员/管理员 |
+| `/manage/permissions/` | 权限与账号管理 | 仅 `SUPERUSER` |
 
-模块导航同步更新URL，浏览器前进/后退在当前页面内切换模块，保持同一加密连接。公会战的报表子标签仍在页内切换。URL只选择展示模块，访问范围和操作权限由后端核验；无权访问的模块不会自动转入其他业务。
+页面顶部导航只渲染当前账号有权访问的模块，切换路由同步更新地址栏并支持浏览器前进/后退。写操作接口同时要求同源 `Origin`/`Referer` 与 `X-Requested-With: fetch` 校验。
 
-稳定路径不包含登录凭据。直接打开无凭据地址、刷新或在新页面打开已清理的地址，仍需从机器人获取新的临时链接。临时凭据读取后清除，不进入导航历史或网页缓存；本功能不提供持久登录。
+## 权限与账号管理（超管）
+
+`/manage/permissions/` 仅对 `SUPERUSER` 开放，包含四个标签页：
+
+- **能力授权**：支持按**个人**或按**整个群聊**授予/撤销能力（群聊支持从 Bot 已加入的 OneBot 群与已记录的官方 QQ 群下拉选择；群级能力在用户登录/请求时由 Bot 实时核验群成员身份后继承，黑名单优先拒绝）：
+  - `aliases.submit`：解锁别名页及「检索与提交」子页；`aliases.review`：解锁「审核队列」子页；`aliases.manage`：解锁「作品关系与来源映射」子页与证据管理。
+  - `clanbattle.view`：公会战只读查看；`clanbattle.manage`：公会战群设置、成员关联与出刀修正。
+  - `tournament.view`：赛事总览与榜单只读查看；`tournament.admin`：赛事创建与全局管理（单场赛事内仍可按 5 项权限细分）。
+  - 也可在 QQ 内使用 `/perm cap grant|revoke <能力> <目标>` 或 `/perm cap group grant|revoke <能力> <群标识>` 管理。
+- **插件开关**：按群或按用户封禁/解除封禁指定插件。
+- **全局黑白名单**：维护全局黑名单与白名单。
+- **网页账号**：查看所有后台注册账号与绑定状态，支持启用/禁用账号、强制解绑与强制下线。
 
 ## 公会战
 
-提供状态、今日出刀、成员五日矩阵、刀伤分档、申请/预约/挂树队列和补偿库存。仅读取现有采集数据，不因打开页面登录游戏或触发补采。显示刷新、同步时间和待核验状态；旧快照不作为现场状态，登记人数不作为实际挑战人数。
+提供状态、今日出刀、成员五日矩阵、刀伤分档、申请/预约/挂树队列和补偿库存。仅读取现有采集数据，不因打开页面登录游戏或触发补采。已绑定用户打开页面后可直接从已核验的可访问群下拉列表切换目标群，也可按群号或群 UUID 查询。
 
-统计与QQ共用：05:00换日、第五天23:59:59截止；今日和五日保留折算/星号规则；刀伤分档按起始90秒且实际打满90秒筛选，使用原始刀伤；补偿保守求解并显示范围。大整数不交给浏览器作隐式数值转换。
+- 普通成员：经机器人核验所在群后，可查看该群会战数据及自助登记游戏角色。
+- 群管理员/群主或拥有 `clanbattle.manage` 能力：可修改本群普通播报和档线订阅开关、管理成员关联、清理队列与纠正出刀记录。
+- 超级用户：可管理经核验机器人所在的群。
 
-短时间切回已访问的报表或成员列表时，页面可先显示“上次结果 · 刷新中”，随后读取最新数据。旧结果下管理按钮不可用；刷新失败会保留提示，不能据此执行修改。设置、记录详情和纠正预览/保存始终重新请求，不使用页面结果缓存；保存成功后相关缓存清除。页面缓存仅保留在当前临时会话内，到换日、活动截止、退出或断线时失效。
+统计与 QQ 共用：05:00 换日、第五天 23:59:59 截止；今日和五日保留折算/星号规则；刀伤分档按起始 90 秒且实际打满 90 秒筛选，使用原始刀伤；补偿保守求解并显示范围。大整数不交给浏览器作隐式数值转换。
 
-管理员可修改普通播报和期末档线订阅。页面携带读取时的旧设置，遇到其他入口修改会要求刷新。保存失败不更新内存，超时后先刷新核对，不自动重放。后台不开放游戏密码、任意命令或清空群数据；刀型纠正在下述记录管理页单独处理。
+管理员可修改普通播报和期末档线订阅。页面携带读取时的旧设置，遇到其他入口修改会要求刷新。保存失败不更新内存，超时后先刷新核对，不自动重放。后台不开放游戏密码、任意命令或清空群数据；刀型纠正在记录管理页单独处理。
 
 ## 接入模块
 
-模块向 `src.plugins.management.portal` 的 `Portal.register()` 注册 `Module(id, title, plugin, dispatch, authorize)`。`authorize(identity)` 和 `dispatch(identity, method, path, query, body)` 是异步函数，身份由可信机器人事件建立，不接受浏览器指定actor。`dispatch`必须逐项核验资源范围、方法和输入；不可把RPC转成任意URL/命令调用。模块自己的领域用户ID由服务端换取。
+业务模块向 `src.plugins.management.portal` 的 `Portal.register()` 注册 `Module(id, title, plugin, dispatch, authorize, groups_provider=None)`。`authorize(identity)` 与 `dispatch(identity, method, path, query, body)` 为异步函数，身份由后端在已验证绑定关系的会话上生成 `actor` 并经 Uplink RPC 交由 Bot 侧还原，不接受浏览器伪造。`dispatch` 必须逐项核验资源范围、方法和输入；模块自己的领域用户 ID 由服务端换取。
 
-通用入口只提供me/modules/logout及已注册模块分发，路由只在进程内部ASGI应用中运行。返回分页JSON，单条业务结果上限480000字节；模块提供自己的前端面板，后台不自动生成数据库管理页面。别名面板复用 `mountAliasPortal(root, relay, onLogout)`。
+别名面板已整合为管理后台原生 Ant Design 页面，由前端通过 Cookie `fetch` 统一调用 `/manage/api/aliases/*`（同时保留 `/arcade/aliases/` 独立临时编辑器入口）。
 
-`EditorBridge.open(page_path=None, **identity)`可为单次临时链接选择同源页面入口；省略时使用构造器默认入口。它不改变身份或模块授权，也不会修改其他会话的入口。
+## 前端开发与构建
 
-会话和中继均使用单进程、内存存储；部署多个worker前需先引入共享会话机制。中继负责提供页面和加密帧转发，不保存明文业务数据；网页资源和中继本身仍需可信部署。
+管理后台前端源码位于 `web/management-ui/`（React + TypeScript + Vite + Ant Design v5），构建产物输出至 `web/management/`，由 `scripts/management_relay.py` 与 `deploy/management-web/Dockerfile` 直接托管。
+
+```bash
+cd web/management-ui
+npm install
+npm run build   # 类型检查并构建输出至 web/management/
+npm run dev     # 本地开发（默认代理 /manage/api 到 http://127.0.0.1:8765）
+```
 
 ## 人员管理
 
@@ -73,10 +130,16 @@ management_web_relay_token=与ARCADE_RELAY_TOKEN相同的服务密钥
 
 ## 出刀纠正
 
-【出刀纠正】提供成员、活动日、王号、刀型与待核验筛选。详情分别显示原始刀伤/标记、采集时长、推断结果、有效扣血、人工覆盖、补偿来源和最近20条修正历史。原始字段只读，不补造战绩。
+【出刀纠正】提供成员、活动日、王号、刀型与待核验筛选。详情分别显示原始刀伤/标记、采集时长、推断结果、有效扣血、人工覆盖、补偿来源和最近 20 条修正历史。原始字段只读，不补造战绩。
 
-群管理员/超级用户可修正为完整刀、尾刀、补偿刀，或撤销人工修正。补偿来源按数据库记录ID指定，须为同成员、同一期、同游戏日更早的可用来源；不能重复消费，90秒满补也由整日约束验证。秒数和采集覆盖不足时仍保留待核验，不把人工指定解释为已经确认实际库存。
+群管理员/超级用户可修正为完整刀、尾刀、补偿刀，或撤销人工修正。补偿来源按数据库记录 ID 指定，须为同成员、同一期、同游戏日更早的可用来源；不能重复消费，90 秒满补也由整日约束验证。秒数和采集覆盖不足时仍保留待核验，不把人工指定解释为已经确认实际库存。
 
 填写原因后先【预览整日影响】，核对相关刀型、参考折算和补偿库存，再【确认保存】。影响判断的采集变化或他人修正会使预览失效，须重新预览；仅刷新成功时间推进不会要求重做。改变刀型/来源/理由后也需重新预览。新增人工约束与已知事实冲突会拒绝保存；撤销覆盖可以恢复到仍待核验的自动结果。保存和撤销均在事务内记录操作者、时间、原因、前后值及修订号。后续采集不会覆盖修正，也不会复活已经撤销的旧覆盖。
 
-QQ群【修正出刀 编号 完整刀/尾刀/补偿】同样要求管理员或超级用户，记录操作者并共用校验。编号匹配多条记录时拒绝批量修改，请在后台按稳定记录ID核对；后台提供预览和撤销。
+QQ 群【修正出刀 编号 完整刀/尾刀/补偿】同样要求管理员或超级用户，记录操作者并共用校验。编号匹配多条记录时拒绝批量修改，请在后台按稳定记录 ID 核对；后台提供预览和撤销。
+
+## 赛事管理
+
+已绑定身份且具备赛事权限的用户可直接访问 `/manage/tournament/`。权限遵循两层模型：超级用户或已通过 `/perm cap grant tournament.admin <uid|@成员>`（或在 `/manage/permissions/`）授权的全局赛事管理员可创建赛事；单场赛事内再由所有者授予 `manage_event`、`manage_participants`、`submit_score`、`override_score`、`sync_score` 细粒度权限。
+
+后台提供赛事创建与规则编辑（内置 8 选 3 预选模板与自定义 JSON 校验）、赛内授权管理、选手名册（支持线下先录分后绑定 QQ 身份）、团队管理、手动录分与配额查看、个人/团队榜单与成绩单查看，以及可控外部同步源的预览/应用与定时计划配置。

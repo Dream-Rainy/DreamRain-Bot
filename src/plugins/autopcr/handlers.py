@@ -20,8 +20,9 @@ from src.plugins.platform_adapter import identity
 from src.platform_identity import IdentityConflict, ProviderAlias, active
 from sqlalchemy import select
 from . import operations
-from src.plugins.platform_adapter.sender import send_to_event
+from src.plugins.platform_adapter.sender import send_rendered, send_to_event
 from src.qq_identity import BindingError, OfficialIdentity, legacy_user, official_superuser
+from src.qq_markdown import HelpItem, render_help_markdown
 from nonebot.permission import SUPERUSER
 from nonebot.rule import Rule
 from PIL import Image, ImageDraw, ImageFont
@@ -867,8 +868,51 @@ def require_super_admin(func: Callable[..., Coroutine[Any, Any, dict[str, Any]]]
     return wrapper
 
 
+def _autopcr_help_markdown(*, group: bool) -> str:
+    return render_help_markdown(
+        "自动清日常帮助",
+        [
+            "### 日常执行",
+            HelpItem(f"{prefix}配置日常", "获取账号配置页面（一切的开始）", auto_send=True),
+            HelpItem(f"{prefix}清日常", "清理默认账号日常（可接昵称）", auto_send=True),
+            HelpItem(f"{prefix}清日常所有", "清理名下全部账号日常", auto_send=True),
+            HelpItem(f"{prefix}日常记录", "查看清日常状态", auto_send=True),
+            HelpItem(f"{prefix}日常报告", "查看最近一次清日常报告（可接 0~3）", auto_send=True),
+            HelpItem(f"{prefix}定时日志", "查看定时任务运行状态", auto_send=True),
+            "### 练度与资源查询",
+            HelpItem(f"{prefix}查角色 ", "查询指定角色练度", label=f"{prefix}查角色 <昵称>"),
+            HelpItem(f"{prefix}查缺角色", "查看缺少的限定与常驻角色", auto_send=True),
+            HelpItem(f"{prefix}查装备", "查询缺口装备（可接 rank / fav）", auto_send=True),
+            HelpItem(f"{prefix}刷图推荐", "查询缺口装备刷图推荐", auto_send=True),
+            HelpItem(f"{prefix}查记忆碎片", "查询缺口记忆碎片（可接 可刷取|大师币）", auto_send=True),
+            HelpItem(f"{prefix}查纯净碎片", "查询缺口纯净碎片", auto_send=True),
+            HelpItem(f"{prefix}查心碎", "查询缺口心碎", auto_send=True),
+            HelpItem(f"{prefix}查ex装备", "查看 EX 装备库存（可接 会战）", auto_send=True),
+            HelpItem(f"{prefix}查深域", "查询深域通关情况", auto_send=True),
+            HelpItem(f"{prefix}查公会深域", "查询公会深域通关情况", auto_send=True),
+            "### 编队、卡池与工具",
+            HelpItem(f"{prefix}卡池", "查看当前卡池与 ID", auto_send=True),
+            HelpItem(f"{prefix}半月刊", "查看半月刊", auto_send=True),
+            HelpItem(f"{prefix}公会支援", "查询公会支援角色配置", auto_send=True),
+            HelpItem(f"{prefix}黎明界开局 ", "按公会名刷黎明界开局路线", label=f"{prefix}黎明界开局 <公会名>"),
+            HelpItem(f"{prefix}免费十连 ", "使用指定卡池免费十连", label=f"{prefix}免费十连 <卡池id>"),
+            HelpItem(f"{prefix}来发十连 ", "模拟抽卡（支持 抽到出/单抽/开抽）", label=f"{prefix}来发十连 <卡池id>"),
+        ],
+        group=group,
+        footer=f"通用格式：{prefix}命令 [昵称] [参数]；识图与编队指令支持附带图片或队列文本。",
+    )
+
+
 @sv.on_fullmatch(["帮助自动清日常", f"{prefix}帮助"])
 async def bangzhu_text(botev: BotEvent) -> None:
+    if isinstance(botev, NoneBotEvent) and isinstance(botev.bot, QQBot):
+        await send_rendered(
+            botev.bot,
+            botev.event,
+            plain_text=sv_help,
+            markdown=_autopcr_help_markdown(group=isinstance(botev.event, GroupMessageCreateEvent)),
+        )
+        await botev.matcher.finish()
     await botev.finish(sv_help)
 
 
@@ -968,17 +1012,34 @@ async def query_clan_battle_forbidden(botev: BotEvent) -> None:
         context = await _context(botev)
         members = set()
         if isinstance(botev.event, GroupMessageCreateEvent):
+            from src.qq_group_members import (
+                is_qq_group_api_unavailable,
+                list_observed_group_members,
+            )
+
             cursor = None
-            while True:
-                page = await botev.bot.get_group_members(group_openid=botev.event.group_openid, cursor=cursor)
-                for member in page.members:
-                    if not member.bot:
-                        number = await legacy_user(OfficialIdentity(botev.bot.self_id, member.member_openid, botev.event.group_openid))
-                        if number:
-                            members.add(number)
-                cursor = page.next_cursor
-                if not cursor:
-                    break
+            try:
+                while True:
+                    page = await botev.bot.get_group_members(group_openid=botev.event.group_openid, cursor=cursor)
+                    for member in page.members:
+                        if not member.bot:
+                            number = await legacy_user(OfficialIdentity(botev.bot.self_id, member.member_openid, botev.event.group_openid))
+                            if number:
+                                members.add(number)
+                    cursor = page.next_cursor
+                    if not cursor:
+                        break
+            except Exception as exc:
+                if not is_qq_group_api_unavailable(exc):
+                    raise
+                for member_openid in await list_observed_group_members(
+                    botev.bot.self_id, botev.event.group_openid
+                ):
+                    number = await legacy_user(
+                        OfficialIdentity(botev.bot.self_id, member_openid, botev.event.group_openid)
+                    )
+                    if number:
+                        members.add(number)
         else:
             roster = await botev.bot.get_group_member_list(group_id=int(room))
             members.update(str(member["user_id"]) for member in roster if str(member.get("group_id", room)) == room)

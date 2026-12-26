@@ -221,11 +221,35 @@ async def remove_registration(group_id, period_id, kind, record_id, expected, *,
 
 
 async def battle_group(group_number):
+    from src.plugins.platform_adapter import identity
     from src.plugins.platform_adapter.identity import verified_group
+    from src.qq_identity import OfficialIdentity, store_ready
     from . import ownership, sql
     async with sql.get_session() as session, session.begin():
-        group = (await verified_group(session, number=str(group_number)) if ownership.is_onebot_number(group_number)
-                 else await ownership.active(session, group_number, "group"))
+        if ownership.is_onebot_number(group_number):
+            group = await verified_group(session, number=str(group_number))
+        else:
+            group = await ownership.active(session, group_number, "group")
+            if store_ready():
+                qq_rows = (
+                    await session.execute(
+                        sql.select(
+                            ownership.ProviderAlias.scope,
+                            ownership.ProviderAlias.external,
+                        ).where(
+                            ownership.ProviderAlias.kind == "group",
+                            ownership.ProviderAlias.provider == "qq",
+                            ownership.ProviderAlias.subject == group,
+                        )
+                    )
+                ).all()
+                for scope, external in qq_rows:
+                    app_id = identity._scope_app(scope)
+                    if app_id and external:
+                        group = await verified_group(
+                            session, who=OfficialIdentity(app_id, "", str(external))
+                        )
+                        break
         await ownership.import_subject_history(session, group)
         return group
 

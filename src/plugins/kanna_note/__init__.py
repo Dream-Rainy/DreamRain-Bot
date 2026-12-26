@@ -112,6 +112,32 @@ max_time_line_query = tuple(
 
 @sv.on_fullmatch("环奈笔记帮助", feature="calendar", stateless=True)
 async def help(bot: HoshinoBot, ev: CQEvent):
+    from nonebot.adapters.qq import Bot as QQBot, GroupMessageCreateEvent
+    from src.plugins.platform_adapter import send_rendered
+    from src.qq_markdown import HelpItem, render_help_markdown
+
+    raw_bot = getattr(bot, "_bot", bot)
+    raw_event = getattr(ev, "_event", ev)
+    if isinstance(raw_bot, QQBot):
+        markdown = render_help_markdown(
+            "环奈笔记帮助",
+            [
+                HelpItem("/日程", "查看国服活动日历", auto_send=True),
+                HelpItem("/日日程", "查看日服活动日历", auto_send=True),
+                HelpItem("/台日程", "查看台服活动日历", auto_send=True),
+                HelpItem("/公会战信息", "查询公会战排期与信息", auto_send=True),
+                HelpItem("/满补线", "查询当前会战满补线", auto_send=True),
+                HelpItem("/日程提醒状态", "查看本群定时推送设置", auto_send=True),
+                HelpItem("/日程提醒设置 ", "开启或关闭定时推送（管理员）", label="/日程提醒设置 关闭/08:00"),
+                HelpItem("/简介", "查询角色简介（需 @bot，如 简介环奈）", label="简介<角色名>"),
+                HelpItem("/技能", "查询角色技能（需 @bot，如 技能环奈）", label="技能<角色名>"),
+                HelpItem("/专武", "查询角色专武（需 @bot，如 专武环奈）", label="专武<角色名>"),
+            ],
+            group=isinstance(raw_event, GroupMessageCreateEvent),
+            footer="角色查询支持在前缀加「台」或「日」切换服务器，优先级 国服 > 台服 > 日服。",
+        )
+        await send_rendered(raw_bot, raw_event, plain_text=help_, markdown=markdown)
+        return
     await bot.send(ev, help_)
 
 
