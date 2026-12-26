@@ -199,7 +199,7 @@ def attach_management(
     db_url: str,
     static_dir: Path | None = None,
     session_ttl_seconds: int = 7 * 86400,
-    permission_cache_ttl: int = 60,
+    permission_cache_ttl: int = 180,
     offline_permission_max_age: int = 86400,
     uplink_hub: UplinkHub | None = None,
 ) -> FastAPI:
@@ -1610,7 +1610,7 @@ def create_management_app(
     db_url: str,
     static_dir: Path | None = None,
     session_ttl_seconds: int = 7 * 86400,
-    permission_cache_ttl: int = 60,
+    permission_cache_ttl: int = 180,
     offline_permission_max_age: int = 86400,
     uplink_hub: UplinkHub | None = None,
 ) -> FastAPI:

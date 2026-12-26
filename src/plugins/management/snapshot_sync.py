@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 
 from nonebot import logger
@@ -28,6 +28,8 @@ class SnapshotSync:
         self._periodic_interval = periodic_interval
         self._providers: dict[str, SnapshotProvider] = {}
         self._periodic_modules: set[str] = set()
+        self._periodic_intervals: dict[str, float] = {}
+        self._last_periodic_run: dict[str, float] = {}
         self._pending: dict[tuple[str, str | None], asyncio.Task] = {}
         self._periodic_task: asyncio.Task | None = None
         self._closed = False
@@ -38,10 +40,19 @@ class SnapshotSync:
         provider: SnapshotProvider,
         *,
         periodic: bool = False,
+        periodic_interval: float | None = None,
     ) -> None:
         self._providers[module] = provider
         if periodic:
             self._periodic_modules.add(module)
+            self._periodic_intervals[module] = max(
+                1.0,
+                float(
+                    periodic_interval
+                    if periodic_interval is not None
+                    else self._periodic_interval
+                ),
+            )
 
     def start_periodic(self) -> None:
         self._closed = False
@@ -54,17 +65,38 @@ class SnapshotSync:
             name="management-snapshot-periodic",
         )
 
+    async def run_due_periodic(self, *, now: float | None = None) -> list[str]:
+        uplink = self._get_uplink()
+        if uplink is None or not uplink.connected:
+            return []
+        current = monotonic() if now is None else float(now)
+        ran: list[str] = []
+        for module in sorted(self._periodic_modules):
+            interval = self._periodic_intervals.get(module, self._periodic_interval)
+            last = self._last_periodic_run.get(module, 0.0)
+            if current - last < interval:
+                continue
+            self._last_periodic_run[module] = current
+            await self.push_now(module)
+            ran.append(module)
+        return ran
+
     async def _periodic_loop(self) -> None:
         try:
             while not self._closed:
-                await asyncio.sleep(self._periodic_interval)
+                intervals = [
+                    self._periodic_intervals.get(m, self._periodic_interval)
+                    for m in self._periodic_modules
+                ]
+                tick = min(
+                    [self._periodic_interval, 60.0, *intervals]
+                    if intervals
+                    else [self._periodic_interval]
+                )
+                await asyncio.sleep(max(1.0, tick))
                 if self._closed:
                     return
-                uplink = self._get_uplink()
-                if uplink is None or not uplink.connected:
-                    continue
-                for module in sorted(self._periodic_modules):
-                    await self.push_now(module)
+                await self.run_due_periodic()
         except asyncio.CancelledError:
             raise
 

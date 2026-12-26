@@ -214,3 +214,28 @@ async def test_ops_runtime_probe_endpoint_returns_structured_summary(app):
     assert len(payload["recent_events"]) == 1
     assert payload["recent_events"][0]["kind"] == "rpc_slow"
     assert payload["recent_events"][0]["action"] == "auth.resolve_permissions"
+
+
+def test_recent_stalls_are_not_evicted_by_other_probe_events():
+    from src import request_timing
+
+    # Arrange
+    request_timing.reset_runtime_probe_state()
+    request_timing.record_probe_event(
+        "loop_stall",
+        {"blocked_ms": 1614.6, "stack": "catalog_store.py:171:import_records"},
+    )
+    for idx in range(250):
+        request_timing.record_probe_event(
+            "snapshot_slow",
+            {"module": "clanbattle", "scope": f"g{idx}", "build_ms": 1200.0, "push_ms": 50.0, "total_ms": 1250.0, "items": 14},
+        )
+
+    # Act
+    summary = request_timing.get_runtime_probe_summary(limit=20)
+
+    # Assert: recent_events was evicted by 250 snapshot_slow events, but recent_stalls preserves the stall stack
+    assert all(ev["kind"] == "snapshot_slow" for ev in summary["recent_events"])
+    assert len(summary["recent_stalls"]) == 1
+    assert summary["recent_stalls"][0]["blocked_ms"] == 1614.6
+    assert "import_records" in summary["recent_stalls"][0]["stack"]

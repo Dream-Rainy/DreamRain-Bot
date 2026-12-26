@@ -40,6 +40,7 @@ _THREADPOOL_LAG_SECONDS = 0.5
 _SNAPSHOT_SLOW_SECONDS = 1.0
 _RPC_SLOW_SECONDS = 3.0
 _PROBE_HISTORY_LIMIT = 200
+_PROBE_STALL_LIMIT = 20
 _PROBE_FILE_MAX_BYTES = 5 * 1024 * 1024
 _SLOWEST_CANDIDATES = 3
 
@@ -61,6 +62,7 @@ _probe_peaks: dict[str, float] = {
     "max_rpc_ms": 0.0,
 }
 _probe_events: deque[dict[str, Any]] = deque(maxlen=_PROBE_HISTORY_LIMIT)
+_probe_stalls: deque[dict[str, Any]] = deque(maxlen=_PROBE_STALL_LIMIT)
 _probe_file_queue: deque[str] = deque(maxlen=1000)
 
 
@@ -79,6 +81,7 @@ def reset_runtime_probe_state() -> None:
         for key in _probe_peaks:
             _probe_peaks[key] = 0.0
         _probe_events.clear()
+        _probe_stalls.clear()
         _probe_file_queue.clear()
 
 
@@ -98,6 +101,7 @@ def record_probe_event(kind: str, data: dict[str, Any]) -> dict[str, Any]:
         elif kind == "loop_stall":
             val = float(data.get("blocked_ms") or 0.0)
             _probe_peaks["max_stall_ms"] = max(_probe_peaks["max_stall_ms"], val)
+            _probe_stalls.append(entry)
         elif kind == "threadpool_lag":
             val = float(data.get("queue_ms") or 0.0)
             _probe_peaks["max_threadpool_queue_ms"] = max(_probe_peaks["max_threadpool_queue_ms"], val)
@@ -199,6 +203,7 @@ def get_runtime_probe_summary(*, limit: int = 100) -> dict[str, Any]:
         counters = dict(_probe_counters)
         peaks = {k: round(v, 1) for k, v in _probe_peaks.items()}
         recent = list(reversed(_probe_events))[:clamped]
+        stalls = list(reversed(_probe_stalls))
     return {
         "started_at": started_at,
         "uptime_seconds": uptime,
@@ -214,6 +219,7 @@ def get_runtime_probe_summary(*, limit: int = 100) -> dict[str, Any]:
         "current_tasks_total": tasks_total,
         "top_tasks": top_tasks,
         "log_file": str(log_path) if log_path is not None else None,
+        "recent_stalls": stalls,
         "recent_events": recent,
     }
 

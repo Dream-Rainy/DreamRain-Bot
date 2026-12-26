@@ -225,6 +225,7 @@ async def _load_database_state():
 
 
 async def _list_bot_groups() -> list[dict[str, Any]]:
+    import asyncio
     import nonebot
     from nonebot.adapters.onebot.v11 import Bot as OneBot
     from nonebot.adapters.qq import Bot as QQBot
@@ -232,12 +233,12 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
     groups: dict[str, dict[str, Any]] = {}
     bots = list(nonebot.get_bots().values())
 
-    # 1. Real-time OneBot group list via get_group_list().
+    # 1. Real-time OneBot group list via get_group_list() with bounded timeout.
     for bot in bots:
         if not isinstance(bot, OneBot):
             continue
         try:
-            raw_groups = await bot.get_group_list()
+            raw_groups = await asyncio.wait_for(bot.get_group_list(), timeout=3.0)
         except Exception as exc:
             logger.debug(f"OneBot get_group_list failed: {type(exc).__name__}")
             continue
@@ -346,6 +347,7 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
 
     from src.qq_group_members import fetch_qq_group_info
 
+    pending_qq: list[tuple[str, str, dict[str, Any]]] = []
     for (app_id, group_openid), info in known_qq.items():
         legacy = info.get("legacy_group")
         existing = groups.get(f"onebot:{legacy}") if legacy else None
@@ -354,25 +356,43 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
             if info.get("subject_uuid"):
                 existing["subject_uuid"] = info["subject_uuid"]
             continue
-        name = ""
-        member_count = None
-        bot = qq_bots.get(app_id)
-        if bot is not None:
-            ginfo = await fetch_qq_group_info(bot, group_openid)
-            if ginfo is not None:
-                name = str(ginfo.get("group_name") or "").strip()
-                member_count = ginfo.get("member_count")
-        target_id = legacy or group_openid
-        groups[f"qq:{app_id}:{group_openid}"] = {
-            "id": target_id,
-            "name": name or (f"QQ 群 {legacy}" if legacy else f"官方群 {group_openid[:10]}…"),
-            "adapter": "qq",
-            "bot_id": app_id or None,
-            "member_count": member_count,
-            "group_openid": group_openid,
-            "legacy_group": legacy,
-            "subject_uuid": info.get("subject_uuid"),
-        }
+        pending_qq.append((app_id, group_openid, info))
+
+    if pending_qq:
+        sem = asyncio.Semaphore(5)
+
+        async def _resolve_qq_group(
+            app_id: str, group_openid: str, info: dict[str, Any]
+        ) -> tuple[str, dict[str, Any]]:
+            name = ""
+            member_count = None
+            bot = qq_bots.get(app_id)
+            if bot is not None:
+                async with sem:
+                    ginfo = await fetch_qq_group_info(bot, group_openid)
+                if ginfo is not None:
+                    name = str(ginfo.get("group_name") or "").strip()
+                    member_count = ginfo.get("member_count")
+            legacy = info.get("legacy_group")
+            target_id = legacy or group_openid
+            return (
+                f"qq:{app_id}:{group_openid}",
+                {
+                    "id": target_id,
+                    "name": name or (f"QQ 群 {legacy}" if legacy else f"官方群 {group_openid[:10]}…"),
+                    "adapter": "qq",
+                    "bot_id": app_id or None,
+                    "member_count": member_count,
+                    "group_openid": group_openid,
+                    "legacy_group": legacy,
+                    "subject_uuid": info.get("subject_uuid"),
+                },
+            )
+
+        for key, entry in await asyncio.gather(
+            *(_resolve_qq_group(app_id, group_openid, info) for app_id, group_openid, info in pending_qq)
+        ):
+            groups[key] = entry
 
     return sorted(
         groups.values(),
@@ -380,14 +400,15 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
     )
 
 
-async def _overview() -> dict[str, Any]:
+async def _overview(bot_groups: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     from src.plugins.permission_admin.core import get_permission_manager
 
     manager = get_permission_manager()
     snapshot, capabilities, group_capabilities, aliases, stored_plugins = (
         await _load_database_state()
     )
-    bot_groups = await _list_bot_groups()
+    if bot_groups is None:
+        bot_groups = await _list_bot_groups()
     group_names: dict[str, str] = {}
     for g in bot_groups:
         for k in (g.get("id"), g.get("group_openid"), g.get("legacy_group"), g.get("subject_uuid")):
@@ -856,7 +877,7 @@ async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
                 {
                     "module": "permissions",
                     "resource_key": "overview",
-                    "payload": await _overview(),
+                    "payload": await _overview(bot_groups=cached_groups),
                 }
             )
         except Exception as exc:
@@ -878,7 +899,9 @@ async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
 def register() -> None:
     from src.plugins.management import portal, snapshot_sync
 
-    snapshot_sync.register_provider("permissions", build_snapshots, periodic=True)
+    snapshot_sync.register_provider(
+        "permissions", build_snapshots, periodic=True, periodic_interval=300.0
+    )
     if "permissions" in portal.modules:
         return
     portal.register(

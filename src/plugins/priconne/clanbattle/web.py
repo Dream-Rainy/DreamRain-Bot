@@ -1,4 +1,5 @@
 """Clan battle management adapter; all group privileges are checked on the bot."""
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -187,7 +188,7 @@ async def _onebot_group_names(member) -> dict[str, str]:
         if not hasattr(bot, "get_group_list"):
             continue
         try:
-            raw_groups = await bot.get_group_list()
+            raw_groups = await asyncio.wait_for(bot.get_group_list(), timeout=3.0)
         except Exception:
             continue
         for item in raw_groups or ():
@@ -957,33 +958,29 @@ async def accessible_groups(member) -> list[dict]:
             existing_ids.add(legacy)
         candidates.append((gid, openid, legacy))
 
-    groups: list[dict] = []
-    seen_keys: set[str] = set()
-    for group_id, group_openid, legacy_group in candidates:
-        try:
-            bot, admin = await group_access(member, group_id)
-        except HTTPException:
-            continue
-        onebot_gid, _, resolved_room = await _resolve_group_transports(
-            group_id,
-            preferred_app=member.bot_id if member.adapter == "qq" else None,
-        )
-        room = group_openid or resolved_room or (
-            getattr(bot, "group_openid", None)
-            if isinstance(bot, OfficialGroupMembers)
-            else None
-        )
-        resolved_legacy = legacy_group or (str(onebot_gid) if onebot_gid is not None else None)
-        dedup_tokens = {f"id:{group_id}"}
-        if room:
-            dedup_tokens.add(f"qq:{room}")
-        if resolved_legacy:
-            dedup_tokens.add(f"legacy:{resolved_legacy}")
-        if dedup_tokens & seen_keys:
-            continue
-        seen_keys.update(dedup_tokens)
-        groups.append(
-            await _build_group_entry(
+    sem = asyncio.Semaphore(5)
+
+    async def _probe_candidate(
+        group_id: int | str,
+        group_openid: str | None,
+        legacy_group: str | None,
+    ):
+        async with sem:
+            try:
+                bot, admin = await group_access(member, group_id)
+            except HTTPException:
+                return None
+            onebot_gid, _, resolved_room = await _resolve_group_transports(
+                group_id,
+                preferred_app=member.bot_id if member.adapter == "qq" else None,
+            )
+            room = group_openid or resolved_room or (
+                getattr(bot, "group_openid", None)
+                if isinstance(bot, OfficialGroupMembers)
+                else None
+            )
+            resolved_legacy = legacy_group or (str(onebot_gid) if onebot_gid is not None else None)
+            entry = await _build_group_entry(
                 member,
                 bot,
                 group_id,
@@ -992,7 +989,26 @@ async def accessible_groups(member) -> list[dict]:
                 legacy_group=resolved_legacy,
                 onebot_names=onebot_names,
             )
-        )
+            return group_id, room, resolved_legacy, entry
+
+    probed = await asyncio.gather(
+        *(_probe_candidate(gid, openid, legacy) for gid, openid, legacy in candidates)
+    )
+    groups: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in probed:
+        if item is None:
+            continue
+        group_id, room, resolved_legacy, entry = item
+        dedup_tokens = {f"id:{group_id}"}
+        if room:
+            dedup_tokens.add(f"qq:{room}")
+        if resolved_legacy:
+            dedup_tokens.add(f"legacy:{resolved_legacy}")
+        if dedup_tokens & seen_keys:
+            continue
+        seen_keys.update(dedup_tokens)
+        groups.append(entry)
     return groups
 
 
@@ -1284,7 +1300,7 @@ async def build_snapshots(scope: str | None = None) -> list[dict]:
         if resolved_battle_gid is None:
             continue
 
-        for report_kind in _CLANBATTLE_SNAPSHOT_REPORTS:
+        async def _build_report(report_kind: str):
             try:
                 data = await query_report(
                     bot_for_group,
@@ -1293,7 +1309,7 @@ async def build_snapshots(scope: str | None = None) -> list[dict]:
                     group_number=group_number,
                 )
             except Exception:
-                continue
+                return None
             if isinstance(data, str):
                 data = dict(title="会战报表", metadata="", cards=[], sections=[], note=data)
             cache_info = data.pop("freshness", None)
@@ -1304,6 +1320,14 @@ async def build_snapshots(scope: str | None = None) -> list[dict]:
             }
             if raw_items is not None:
                 payload["items"] = wire_data(raw_items)
+            return report_kind, payload
+
+        for built in await asyncio.gather(
+            *(_build_report(report_kind) for report_kind in _CLANBATTLE_SNAPSHOT_REPORTS)
+        ):
+            if built is None:
+                continue
+            report_kind, payload = built
             for rid in resource_ids:
                 items.append(
                     {

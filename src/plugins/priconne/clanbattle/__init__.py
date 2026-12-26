@@ -431,6 +431,29 @@ def _invalidate_monitor_loop(group_id):
         clan_info.loop_check = False
 
 
+_MONITOR_SNAPSHOT_BUSINESS_KEYS = (
+    "rank",
+    "boss",
+    "bosses",
+    "clan_battle_id",
+    "battle_start",
+    "battle_end",
+    "records_synced_at",
+    "record_sync_ok",
+    "monitor_owner_uuid",
+    "monitor_name",
+    "monitor_qq_id",
+)
+_MONITOR_HEARTBEAT_SYNC_INTERVAL_SECONDS = 60.0
+_last_monitor_snapshot_sync_at: dict[str, float] = {}
+
+
+def _monitor_snapshot_changed(previous: dict | None, current: dict | None) -> bool:
+    prev = previous if isinstance(previous, dict) else {}
+    curr = current if isinstance(current, dict) else {}
+    return any(prev.get(key) != curr.get(key) for key in _MONITOR_SNAPSHOT_BUSINESS_KEYS)
+
+
 def _set_monitor_snapshot(group_id, snapshot):
     """保存最近状态；只为当前或曾经登记过的群创建快照。"""
     info = run_group.get(group_id)
@@ -687,32 +710,47 @@ async def _monitor_loop(bot, ev, group_id, qq_id, self_id, loop_num):
                 )
 
                 # 保存最新状态快照，供离线「状态」命令展示
-                if _set_monitor_snapshot(
-                    group_id,
-                    {
-                        "time": state_updated_at,
-                        "rank": clan_info.rank,
-                        "rank_at": clan_info.rank_at,
-                        "boss": clan_info.general_boss(),
-                        "bosses": bosses,
-                        "clan_battle_id": clan_battle_top.get("clan_battle_id", getattr(clan_info, "clan_battle_id", 0)),
-                        "battle_start": clan_info.event.start,
-                        "battle_end": clan_info.event.end - 1,
-                        "records_synced_at": records_synced_at,
-                        "record_sync_ok": record_sync_ok is True,
-                        **({"monitor_owner_uuid": lease.owner, "monitor_name": clan_info.user_name}
-                           if lease else {"monitor_qq_id": qq_id}),
-                    },
-                ):
+                previous_monitor_snapshot = (
+                    run_group.get(group_id, {}).get("snapshot")
+                    if isinstance(run_group.get(group_id), dict)
+                    else None
+                )
+                next_monitor_snapshot = {
+                    "time": state_updated_at,
+                    "rank": clan_info.rank,
+                    "rank_at": clan_info.rank_at,
+                    "boss": clan_info.general_boss(),
+                    "bosses": bosses,
+                    "clan_battle_id": clan_battle_top.get("clan_battle_id", getattr(clan_info, "clan_battle_id", 0)),
+                    "battle_start": clan_info.event.start,
+                    "battle_end": clan_info.event.end - 1,
+                    "records_synced_at": records_synced_at,
+                    "record_sync_ok": record_sync_ok is True,
+                    **({"monitor_owner_uuid": lease.owner, "monitor_name": clan_info.user_name}
+                       if lease else {"monitor_qq_id": qq_id}),
+                }
+                if _set_monitor_snapshot(group_id, next_monitor_snapshot):
                     await _save_run_group()
                     try:
-                        from src.plugins.management import schedule_snapshot_sync
-
-                        schedule_snapshot_sync(
-                            "clanbattle",
-                            str(lease.room if lease else group_id),
-                            delay=1.5,
+                        room_key = str(lease.room if lease else group_id)
+                        now_mono = time.monotonic()
+                        changed = _monitor_snapshot_changed(
+                            previous_monitor_snapshot,
+                            run_group.get(group_id, {}).get("snapshot"),
                         )
+                        last_sync = _last_monitor_snapshot_sync_at.get(room_key, 0.0)
+                        if (
+                            changed
+                            or (now_mono - last_sync) >= _MONITOR_HEARTBEAT_SYNC_INTERVAL_SECONDS
+                        ):
+                            _last_monitor_snapshot_sync_at[room_key] = now_mono
+                            from src.plugins.management import schedule_snapshot_sync
+
+                            schedule_snapshot_sync(
+                                "clanbattle",
+                                room_key,
+                                delay=2.0 if changed else 5.0,
+                            )
                     except Exception:
                         pass
 

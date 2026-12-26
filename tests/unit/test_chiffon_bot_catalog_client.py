@@ -817,3 +817,103 @@ async def test_rebuild_search_embeddings_uses_arcade_catalog_for_generic_game(
         "path": "test",
         "model": "test-model",
     }
+
+
+@pytest.mark.asyncio
+async def test_refresh_song_data_defers_remote_sync_when_local_available(
+    loaded_chiffon_bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Arrange
+    catalog = _catalog(loaded_chiffon_bot)
+    bg_calls: list[str] = []
+
+    async def fake_load_available() -> tuple[bool, str]:
+        return True, "local ready"
+
+    async def fake_load_empty() -> tuple[bool, str]:
+        return False, "local empty"
+
+    monkeypatch.setattr(catalog, "start_background_refresh", lambda: bg_calls.append("bg") or True)
+    monkeypatch.setattr(catalog, "_cache_refresh_loop", lambda *a, **kw: asyncio.sleep(0))
+
+    # Act 1: Local DB already populated + defer_if_local_available=True -> skips immediate remote sync
+    monkeypatch.setattr(catalog, "load_song_data_from_db", fake_load_available)
+    ok1, msg1 = await catalog.refresh_song_data(defer_if_local_available=True)
+
+    # Assert 1
+    assert ok1 is True
+    assert bg_calls == []
+    assert "延后" in msg1 or "定时" in msg1
+
+    # Act 2: Local DB empty -> still starts immediate remote sync even with defer flag
+    monkeypatch.setattr(catalog, "load_song_data_from_db", fake_load_empty)
+    ok2, _ = await catalog.refresh_song_data(defer_if_local_available=True)
+
+    # Assert 2
+    assert ok2 is False
+    assert bg_calls == ["bg"]
+    if catalog._cache_task is not None:
+        await catalog._cache_task
+
+
+@pytest.mark.asyncio
+async def test_sync_song_data_from_remote_paces_games_serially(
+    loaded_chiffon_bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Arrange
+    from src.plugins.chiffon_bot.integrations.lxns import catalog as catalog_module
+
+    catalog = _catalog(loaded_chiffon_bot)
+    catalog.sync_pacing_seconds = 0.01
+    events: list[str] = []
+    sleeps: list[float] = []
+
+    async def fake_sync_adapter(adapter):
+        events.append(f"start:{adapter.game_code}")
+        await asyncio.sleep(0)
+        events.append(f"end:{adapter.game_code}")
+        return True
+
+    async def fake_sites(*, force_refresh: bool = False):
+        return [
+            {"gameCode": "maimai", "isHidden": False},
+            {"gameCode": "sdvx", "isHidden": False},
+            {"gameCode": "ongeki", "isHidden": False},
+            {"gameCode": "hidden_game", "isHidden": True},
+        ]
+
+    async def fake_prepare(game_codes=None, *, force_refresh: bool = False):
+        assert isinstance(game_codes, list) and len(game_codes) == 1
+        code = game_codes[0]
+        events.append(f"generic:{code}")
+        if code == "sdvx":
+            raise RuntimeError("upstream blip")
+        return {code: {"outcome": "complete"}}
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float):
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(catalog, "_sync_adapter_from_remote", fake_sync_adapter)
+    monkeypatch.setattr(type(catalog), "aliases_enabled", property(lambda self: True))
+    monkeypatch.setattr(catalog.service.arcade_songs, "sites", fake_sites)
+    monkeypatch.setattr(catalog.service, "prepare_catalogs", fake_prepare)
+    monkeypatch.setattr(catalog_module.asyncio, "sleep", fake_sleep)
+
+    # Act
+    summary = await catalog.sync_song_data_from_remote()
+
+    # Assert: strictly serial maimai -> chunithm -> sdvx -> ongeki, with pacing sleeps between games
+    assert events == [
+        "start:maimai",
+        "end:maimai",
+        "start:chunithm",
+        "end:chunithm",
+        "generic:sdvx",
+        "generic:ongeki",
+    ]
+    assert len(sleeps) >= 3
+    assert "ongeki" in summary
+    assert "sdvx" in summary

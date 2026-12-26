@@ -704,6 +704,6 @@ async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
 def register() -> None:
     from . import portal, snapshot_sync
 
-    snapshot_sync.register_provider("ops", build_snapshots, periodic=True)
+    snapshot_sync.register_provider("ops", build_snapshots, periodic=True, periodic_interval=300.0)
     if "ops" not in portal.modules:
         portal.register(Module("ops", "运维中心", "management", dispatch, authorize))
