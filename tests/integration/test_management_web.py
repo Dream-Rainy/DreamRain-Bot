@@ -410,8 +410,7 @@ async def test_management_relay_serves_only_static_assets_and_no_bot_api():
             assert ('text/css' if path.endswith('.css') else 'javascript') in response.headers['content-type']
             if path.startswith("/manage/assets/"):
                 assert "immutable" in response.headers.get("cache-control", "")
-        assert (await c.get('/arcade/aliases/')).status_code == 200
-        assert (await c.get("/arcade/aliases/alias-view.html")).headers["content-type"].startswith("text/html")
+        assert (await c.get('/arcade/aliases/')).status_code == 404
         assert (await c.get('/manage/api/me')).status_code == 401
         for path in ('/manage/unknown/', '/manage/clanbattle/people/', '/manage/clanbattle/app.js'):
             assert (await c.get(path)).status_code == 404

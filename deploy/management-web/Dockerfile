@@ -1,9 +1,7 @@
 FROM python:3.12-slim
 WORKDIR /app
 ENV PYTHONPATH=/app
-COPY src/submodule/arcade-helper /tmp/arcade-helper
-RUN pip install --no-cache-dir '/tmp/arcade-helper[web]' 'sqlalchemy[asyncio]>=2.0,<3' 'aiosqlite>=0.20,<1' 'asyncpg>=0.30,<1' 'greenlet>=3.0' \
-    && rm -rf /tmp/arcade-helper \
+RUN pip install --no-cache-dir 'fastapi>=0.115,<1' 'uvicorn[standard]>=0.32,<1' 'sqlalchemy[asyncio]>=2.0,<3' 'aiosqlite>=0.20,<1' 'asyncpg>=0.30,<1' 'greenlet>=3.0' \
     && useradd --uid 10001 --create-home editor \
     && mkdir -p /data \
     && chown editor:editor /data

@@ -4,8 +4,7 @@
 
 ## 启用与部署
 
-1. 初始化 `src/submodule/arcade-helper`；机器人和独立管理后端需同步更新。
-2. 在独立服务器配置环境变量并启动服务：
+1. 在独立服务器配置环境变量并启动服务（独立管理后台不依赖 `arcade-helper` 子模块与机器人数据库）：
 
 ```bash
 export ARCADE_RELAY_TOKEN="<至少32位随机ASCII密钥>"
@@ -17,7 +16,7 @@ docker compose -f deploy/management-web/compose.yml up -d --build
 
 `deploy/management-web/compose.yml` 通过 Caddy 提供 HTTPS，并将账号、会话与绑定数据持久化在 `management_data` 卷（`/data`）中，不访问机器人数据库。
 
-3. 机器人配置（`.env` / `.env.prod`）：
+2. 机器人配置（`.env` / `.env.prod`）：
 
 ```dotenv
 management_web_enabled=true

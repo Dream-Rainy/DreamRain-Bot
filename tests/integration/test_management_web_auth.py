@@ -789,7 +789,7 @@ def test_superuser_account_management_and_offline_module_dispatch(management_cli
         bot.close(app)
 
 
-def test_management_relay_keeps_arcade_channels_and_exposes_management_auth(tmp_path: Path):
+def test_management_relay_serves_management_only_without_legacy_arcade_channels(tmp_path: Path):
     from scripts.management_relay import create_app
 
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'relay.db'}"
@@ -800,15 +800,14 @@ def test_management_relay_keeps_arcade_channels_and_exposes_management_auth(tmp_
         assert me.json()["detail"] == "请先登录"
 
         assert _api(client, "GET", "/manage/clanbattle/").status_code == 200
-        assert _api(client, "GET", "/arcade/aliases/").status_code == 200
-
-        channel = client.post(
-            "/arcade/aliases/api/channels",
-            headers={"x-relay-token": TOKEN},
+        assert _api(client, "GET", "/arcade/aliases/").status_code == 404
+        assert (
+            client.post(
+                "/arcade/aliases/api/channels",
+                headers={"x-relay-token": TOKEN},
+            ).status_code
+            == 404
         )
-        assert channel.status_code == 201, channel.text
-        channel_id = channel.json()["id"]
-        assert channel_id in app.state.channels
 
 
 def test_uplink_rejects_invalid_token(management_client):

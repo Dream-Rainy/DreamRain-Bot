@@ -19,12 +19,11 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_HTTP_TIMEOUT=120 \
     UV_LINK_MODE=copy
 
-COPY src/submodule/arcade-helper/pyproject.toml src/submodule/arcade-helper/README.md ./src/submodule/arcade-helper/
-COPY src/submodule/arcade-helper/src ./src/submodule/arcade-helper/src
 RUN --mount=type=cache,target=/app/.cache/uv \
     uv venv /app/.venv && \
     uv pip install --python /app/.venv/bin/python \
-        "./src/submodule/arcade-helper[web]" \
+        "fastapi>=0.115,<1" \
+        "uvicorn[standard]>=0.32,<1" \
         "sqlalchemy[asyncio]>=2.0,<3" \
         "aiosqlite>=0.20,<1" \
         "asyncpg>=0.30,<1" \
