@@ -209,12 +209,14 @@ export const AliasesPage: React.FC = () => {
   );
 
   const loadRequests = useCallback(
-    async (kind: "my" | "review", more = false, forceRefresh = false) => {
+    async (kind: "my" | "review", more = false, forceRefresh = false, silent = false) => {
       const isMy = kind === "my";
       const statusVal = isMy ? myStatus : reviewStatus;
       const afterVal = more ? (isMy ? myCursor : reviewCursor) : 0;
-      if (isMy) setMyLoading(true);
-      else setReviewLoading(true);
+      if (!silent) {
+        if (isMy) setMyLoading(true);
+        else setReviewLoading(true);
+      }
       try {
         const data = await aliasApi<any>(
           `requests?${new URLSearchParams({
@@ -235,18 +237,20 @@ export const AliasesPage: React.FC = () => {
           setReviewHasMore(Boolean(data.has_more));
         }
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        if (isMy) setMyLoading(false);
-        else setReviewLoading(false);
+        if (!silent) {
+          if (isMy) setMyLoading(false);
+          else setReviewLoading(false);
+        }
       }
     },
     [aliasApi, myStatus, reviewStatus, myCursor, reviewCursor, message],
   );
 
   const loadCandidates = useCallback(
-    async (more = false, forceRefresh = false) => {
-      setCandidateLoading(true);
+    async (more = false, forceRefresh = false, silent = false) => {
+      if (!silent) setCandidateLoading(true);
       try {
         const data = await aliasApi<any>(
           `candidates?after=${more ? candidateCursor : 0}`,
@@ -257,16 +261,16 @@ export const AliasesPage: React.FC = () => {
         setCandidateCursor(data.next_cursor || 0);
         setCandidateHasMore(Boolean(data.has_more));
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setCandidateLoading(false);
+        if (!silent) setCandidateLoading(false);
       }
     },
     [aliasApi, candidateCursor, message],
   );
 
   const loadImports = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, silent = false) => {
       try {
         const rows = await aliasApi<any[]>("imports", undefined, {
           forceRefresh,
@@ -274,7 +278,7 @@ export const AliasesPage: React.FC = () => {
         });
         setImports(Array.isArray(rows) ? rows : []);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       }
     },
     [aliasApi, message],
@@ -284,9 +288,11 @@ export const AliasesPage: React.FC = () => {
     () =>
       onManagementEvent("snapshot", (ev) => {
         if (!ev.modules.includes("aliases")) return;
-        if (activeTab === "review") loadRequests("review", false, false);
-        else if (activeTab === "candidates") loadCandidates(false, false);
-        else if (activeTab === "imports") loadImports(false);
+        if (activeTab === "review") loadRequests("review", false, false, true);
+        else if (activeTab === "match") {
+          loadCandidates(false, false, true);
+          loadImports(false, true);
+        }
       }),
     [activeTab, loadRequests, loadCandidates, loadImports],
   );
@@ -1056,7 +1062,7 @@ export const AliasesPage: React.FC = () => {
                             }
                           >
                             <List
-                              loading={reviewLoading}
+                              loading={reviewLoading && !reviewList.length}
                               dataSource={reviewList}
                               locale={{ emptyText: "队列为空" }}
                               renderItem={(r) => {
@@ -1150,7 +1156,7 @@ export const AliasesPage: React.FC = () => {
                             </Space>
                           }
                         >
-                          <Spin spinning={candidateLoading}>
+                          <Spin delay={180} spinning={candidateLoading && !candidates.length}>
                             {!candidates.length ? (
                               <Empty description="暂无待确认的音乐关联候选" />
                             ) : (

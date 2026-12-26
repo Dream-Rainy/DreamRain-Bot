@@ -162,8 +162,8 @@ export const TournamentPage: React.FC = () => {
   }, [rulesSchema, schemaLoading, tourApi]);
 
   const loadList = useCallback(
-    async (preferredId?: number | null, forceRefresh = false) => {
-      setLoading(true);
+    async (preferredId?: number | null, forceRefresh = false, silent = false) => {
+      if (!silent) setLoading(true);
       try {
         const res = await tourApi<any>("list", undefined, {
           forceRefresh,
@@ -180,9 +180,9 @@ export const TournamentPage: React.FC = () => {
         setCurrentId(chosen);
         if (chosen === null) setDetail(null);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [tourApi, currentId, message],
@@ -321,7 +321,7 @@ export const TournamentPage: React.FC = () => {
   }, [detail, scoreStage, scorePage, logPage, scoreParticipantId, tourApi, message]);
 
   const loadRanking = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, silent = false) => {
       if (!detail || !rankingId) return;
       try {
         const res = await tourApi<any>(
@@ -334,7 +334,7 @@ export const TournamentPage: React.FC = () => {
         );
         setRankingData(res);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       }
     },
     [detail, rankingId, tourApi, message],
@@ -344,9 +344,9 @@ export const TournamentPage: React.FC = () => {
     () =>
       onManagementEvent("snapshot", (ev) => {
         if (!ev.modules.includes("tournament")) return;
-        loadList(undefined, false);
+        loadList(undefined, false, true);
         if (activeTab === "rankings") {
-          loadRanking(false);
+          loadRanking(false, true);
         }
       }),
     [activeTab, loadList, loadRanking],

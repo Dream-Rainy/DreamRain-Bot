@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   App as AntdApp,
@@ -202,18 +202,25 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
     [groupId, offset],
   );
 
+  const loadSeqRef = useRef(0);
+
   const load = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, silent = false) => {
       if (!groupId.trim()) return;
-      setLoading(true);
-      setError("");
+      const reqId = ++loadSeqRef.current;
+      if (!silent) {
+        setLoading(true);
+        setError("");
+      }
       try {
         const activeFilters = view === "people" || view === "records" ? filters : undefined;
         const res = await apiRequest<any>(buildQuery(view, activeFilters), undefined, {
           forceRefresh,
           onMeta: setSnapshotMeta,
         });
+        if (reqId !== loadSeqRef.current) return;
         setData(res);
+        setError("");
         if (view === "settings" && res.settings) {
           setSettingsDraft({
             broadcast: Boolean(res.settings.broadcast),
@@ -227,9 +234,14 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           }),
         );
       } catch (err: any) {
-        setError(err.message || "加载失败");
+        if (reqId !== loadSeqRef.current) return;
+        if (!silent) {
+          setError(err.message || "加载失败");
+        }
       } finally {
-        setLoading(false);
+        if (!silent && reqId === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [groupId, view, filters, buildQuery],
@@ -248,7 +260,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
           view !== "people" &&
           view !== "records"
         ) {
-          load(false);
+          load(false, true);
         }
       }),
     [load, view],
@@ -1217,7 +1229,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
             <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} />
           ) : null}
 
-          <Spin spinning={loading}>
+          <Spin delay={180} spinning={loading && !data}>
             {view === "settings"
               ? renderSettingsView()
               : view === "people"

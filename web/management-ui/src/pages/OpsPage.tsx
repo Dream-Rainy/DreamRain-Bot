@@ -81,8 +81,8 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
   const [removePreview, setRemovePreview] = useState<any>(null);
 
   const loadOpenId = useCallback(
-    async (forceRefresh = false) => {
-      setOpenIdLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setOpenIdLoading(true);
       try {
         const data = await apiRequest<any>("ops/openid/overview", undefined, {
           forceRefresh,
@@ -90,17 +90,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
         });
         setOpenIdOps(data);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setOpenIdLoading(false);
+        if (!silent) setOpenIdLoading(false);
       }
     },
     [message],
   );
 
   const loadMaint = useCallback(
-    async (forceRefresh = false) => {
-      setMaintLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setMaintLoading(true);
       try {
         const data = await apiRequest<any>("ops/maintenance/status", undefined, {
           forceRefresh,
@@ -108,17 +108,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
         });
         setMaintData(data);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setMaintLoading(false);
+        if (!silent) setMaintLoading(false);
       }
     },
     [message],
   );
 
   const loadPriconne = useCallback(
-    async (forceRefresh = false) => {
-      setPcrLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setPcrLoading(true);
       try {
         const data = await apiRequest<any>("ops/priconne/status", undefined, {
           forceRefresh,
@@ -126,17 +126,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
         });
         setPcrStatus(data);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setPcrLoading(false);
+        if (!silent) setPcrLoading(false);
       }
     },
     [message],
   );
 
   const loadArena = useCallback(
-    async (forceRefresh = false) => {
-      setArenaLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setArenaLoading(true);
       try {
         const data = await apiRequest<any>("ops/arena/status", undefined, {
           forceRefresh,
@@ -144,9 +144,9 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
         });
         setArenaStatus(data);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setArenaLoading(false);
+        if (!silent) setArenaLoading(false);
       }
     },
     [message],
@@ -163,10 +163,10 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
     () =>
       onManagementEvent("snapshot", (ev) => {
         if (!ev.modules.includes("ops")) return;
-        if (activeTab === "openid") loadOpenId(false);
-        else if (activeTab === "maintenance") loadMaint(false);
-        else if (activeTab === "priconne") loadPriconne(false);
-        else if (activeTab === "arena") loadArena(false);
+        if (activeTab === "openid") loadOpenId(false, true);
+        else if (activeTab === "maintenance") loadMaint(false, true);
+        else if (activeTab === "priconne") loadPriconne(false, true);
+        else if (activeTab === "arena") loadArena(false, true);
       }),
     [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena],
   );
@@ -236,7 +236,7 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                   <Table
                     rowKey="id"
                     size="small"
-                    loading={openIdLoading}
+                    loading={openIdLoading && !openIdOps}
                     pagination={{ pageSize: 10 }}
                     scroll={{ x: "max-content" }}
                     dataSource={openIdOps?.routes || []}

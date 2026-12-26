@@ -70,8 +70,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
   const [whiteForm] = Form.useForm();
 
   const loadOverview = useCallback(
-    async (forceRefresh = false) => {
-      setLoading(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setLoading(true);
       try {
         const data = await apiRequest<any>("permissions/overview", undefined, {
           forceRefresh,
@@ -79,9 +79,9 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
         });
         setOverview(data);
       } catch (err: any) {
-        message.error(err.message);
+        if (!silent) message.error(err.message);
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [message],
@@ -108,7 +108,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
     () =>
       onManagementEvent("snapshot", (ev) => {
         if (ev.modules.includes("permissions") && activeTab !== "users") {
-          loadOverview(false);
+          loadOverview(false, true);
         }
       }),
     [activeTab, loadOverview],
