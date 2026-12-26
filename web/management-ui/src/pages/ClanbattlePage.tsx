@@ -16,6 +16,7 @@ import {
   Popconfirm,
   Progress,
   Row,
+  Segmented,
   Select,
   Space,
   Spin,
@@ -25,9 +26,11 @@ import {
   Tabs,
   Tag,
   Timeline,
+  Tooltip,
   Typography,
 } from "antd";
 import {
+  CopyOutlined,
   ReloadOutlined,
   SearchOutlined,
   SettingOutlined,
@@ -91,6 +94,57 @@ const STATE_LABELS: Record<string, { text: string; color: string }> = {
 const KIND_TEXT = (value: any): string =>
   value === 0 ? "完整刀" : value === 1 ? "尾刀" : value === 0.5 ? "补偿刀" : "待核验";
 
+const BOSS_TAG_COLORS: Record<number, string> = {
+  1: "blue",
+  2: "cyan",
+  3: "purple",
+  4: "magenta",
+  5: "volcano",
+};
+
+const formatDamageWan = (value: number): string => {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 10000) {
+    const wan = value / 10000;
+    return `${wan >= 100 ? Math.round(wan) : wan.toFixed(1)}万`;
+  }
+  return formatNumber(value);
+};
+
+interface DailyAttack {
+  id?: number | null;
+  boss: number | null;
+  lap: number;
+  flag: number | null;
+  damage: number;
+  effective_damage?: number | null;
+  killed?: boolean;
+  remain_time?: number | null;
+  time: number;
+  time_text: string;
+  pending?: boolean;
+}
+
+interface DailyPlayer {
+  pcrid: string;
+  name: string;
+  in_roster: boolean;
+  knife: number;
+  knife_bounds?: [number, number] | null;
+  knife_label: string;
+  remaining: number;
+  status_group: string;
+  full: number;
+  tail: number;
+  comp: number;
+  pending: number;
+  knife_pending: boolean;
+  bosses: number[];
+  total_damage: number;
+  attacks: DailyAttack[];
+  notes: string[];
+}
+
 const SOURCE_TEXT = (row: any): string =>
   row?.carry_source_id
     ? `#${row.carry_source_id}`
@@ -148,6 +202,14 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const [corrPreview, setCorrPreview] = useState<any>(null);
   const [corrPreviewing, setCorrPreviewing] = useState(false);
   const [corrSaving, setCorrSaving] = useState(false);
+
+  // Daily scheduling filters (client-side, preserved across silent SSE refreshes)
+  const [dailyMode, setDailyMode] = useState<"detail" | "summary">("detail");
+  const [dailyProgress, setDailyProgress] = useState<string>("all");
+  const [dailyBosses, setDailyBosses] = useState<number[]>([]);
+  const [dailyBossMatch, setDailyBossMatch] = useState<"hit" | "miss">("hit");
+  const [dailyKind, setDailyKind] = useState<string>("");
+  const [dailySearch, setDailySearch] = useState<string>("");
 
   const loadGroups = useCallback(
     async (forceRefresh = false) => {
@@ -499,6 +561,463 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
       );
     }
     return String(value);
+  };
+
+  const renderDailyView = () => {
+    const report = data?.report;
+    const players: DailyPlayer[] | null = Array.isArray(report?.players) ? report.players : null;
+    if (!report || !players) return renderReportView();
+
+    const rosterPlayers = players.filter((p) => p.in_roster);
+    const totalQuota = rosterPlayers.length * 3;
+    const totalKnives = Math.round(
+      rosterPlayers.reduce((acc, p) => acc + (Number.isFinite(p.knife) ? p.knife : 0), 0) * 10,
+    ) / 10;
+    const fullTotal = players.reduce((acc, p) => acc + (p.full || 0), 0);
+    const tailTotal = players.reduce((acc, p) => acc + (p.tail || 0), 0);
+    const compTotal = players.reduce((acc, p) => acc + (p.comp || 0), 0);
+    const zeroCount = rosterPlayers.filter((p) => p.attacks.length === 0).length;
+    const doneCount = rosterPlayers.filter((p) => p.status_group === "3刀").length;
+    const unfinishedCount = rosterPlayers.filter(
+      (p) => p.attacks.length === 0 || p.remaining > 0 || (p.knife < 3 && p.status_group !== "待核验"),
+    ).length;
+
+    const bossAttackCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    for (const p of players) {
+      for (const a of p.attacks) {
+        if (a.boss && bossAttackCounts[a.boss] !== undefined) {
+          bossAttackCounts[a.boss] += 1;
+        }
+      }
+    }
+
+    const needle = dailySearch.trim().toLowerCase();
+    const filtered = players.filter((p) => {
+      if (needle && !`${p.name} ${p.pcrid}`.toLowerCase().includes(needle)) {
+        return false;
+      }
+      if (dailyProgress === "unfinished") {
+        const isUnfinished =
+          p.attacks.length === 0 || p.remaining > 0 || (p.knife < 3 && p.status_group !== "待核验");
+        if (!isUnfinished) return false;
+      } else if (dailyProgress === "zero") {
+        if (p.attacks.length > 0) return false;
+      } else if (dailyProgress === "partial") {
+        if (p.attacks.length === 0 || p.status_group === "3刀" || p.status_group === "待核验") {
+          return false;
+        }
+      } else if (dailyProgress === "done") {
+        if (p.status_group !== "3刀") return false;
+      } else if (dailyProgress === "pending") {
+        if (!(p.pending > 0 || p.knife_pending || p.status_group === "待核验")) return false;
+      }
+
+      if (dailyBosses.length > 0) {
+        if (dailyBossMatch === "hit") {
+          if (!dailyBosses.some((b) => p.bosses.includes(b))) return false;
+        } else if (!dailyBosses.every((b) => !p.bosses.includes(b))) {
+          return false;
+        }
+      }
+
+      if (dailyKind === "full" && p.full <= 0) return false;
+      if (dailyKind === "tail" && p.tail <= 0) return false;
+      if (dailyKind === "comp" && p.comp <= 0) return false;
+
+      return true;
+    });
+
+    const toggleQuickBoss = (boss: number) => {
+      setDailyBossMatch("hit");
+      setDailyBosses((prev) =>
+        prev.length === 1 && prev[0] === boss ? [] : [boss],
+      );
+      if (dailyMode !== "detail") setDailyMode("detail");
+    };
+
+    const handleCopyFiltered = async () => {
+      if (!filtered.length) {
+        message.info("当前筛选结果为空");
+        return;
+      }
+      const lines = filtered.map((p) => {
+        const remText =
+          p.attacks.length === 0
+            ? "未出刀"
+            : p.remaining > 0
+              ? `剩${p.remaining}刀`
+              : p.knife_label;
+        const bossText = p.bosses.length ? ` [${p.bosses.map((b) => `${b}王`).join("/")}]` : "";
+        return `${p.name}（${remText}${bossText}）`;
+      });
+      const text = `今日出刀筛选（${filtered.length}人）：${lines.join("、")}`;
+      try {
+        await navigator.clipboard.writeText(text);
+        message.success(`已复制 ${filtered.length} 人名单`);
+      } catch {
+        message.warning("浏览器禁止自动复制，请手动选择复制");
+      }
+    };
+
+    const hasActiveFilters =
+      dailyProgress !== "all" ||
+      dailyBosses.length > 0 ||
+      Boolean(dailyKind) ||
+      Boolean(needle);
+
+    const knifeTagColor = (p: DailyPlayer) => {
+      if (p.status_group === "3刀") return "success";
+      if (p.status_group === "待核验" || p.knife_pending) return "warning";
+      if (p.attacks.length === 0) return "default";
+      if (p.knife >= 2) return "cyan";
+      if (p.knife >= 1) return "orange";
+      return "magenta";
+    };
+
+    return (
+      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        {report.metadata ? (
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {report.metadata}
+          </Text>
+        ) : null}
+
+        <Row gutter={[12, 12]}>
+          <Col xs={12} sm={8} lg={6}>
+            <Card size="small">
+              <Statistic
+                title="今日出刀进度"
+                value={totalKnives}
+                suffix={totalQuota > 0 ? `/ ${totalQuota} 刀` : "刀"}
+              />
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                完整 {fullTotal} · 尾刀 {tailTotal} · 补偿 {compTotal}
+              </Text>
+            </Card>
+          </Col>
+          <Col xs={12} sm={8} lg={6}>
+            <Card
+              size="small"
+              hoverable
+              onClick={() => {
+                setDailyProgress((cur) => (cur === "unfinished" ? "all" : "unfinished"));
+                setDailyMode("detail");
+              }}
+            >
+              <Statistic
+                title="未出满人数"
+                value={unfinishedCount}
+                suffix="人"
+                valueStyle={unfinishedCount > 0 ? { color: "#fa8c16" } : undefined}
+              />
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                其中 0 刀未出 {zeroCount} 人（点击筛选）
+              </Text>
+            </Card>
+          </Col>
+          <Col xs={12} sm={8} lg={4}>
+            <Card
+              size="small"
+              hoverable
+              onClick={() => {
+                setDailyProgress((cur) => (cur === "done" ? "all" : "done"));
+                setDailyMode("detail");
+              }}
+            >
+              <Statistic
+                title="已满 3 刀"
+                value={doneCount}
+                suffix="人"
+                valueStyle={{ color: "#10a976" }}
+              />
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                名册共 {rosterPlayers.length} 人
+              </Text>
+            </Card>
+          </Col>
+          <Col xs={24} lg={8}>
+            <Card size="small" style={{ height: "100%" }}>
+              <div style={{ marginBottom: 8 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  各王今日出刀数（点击快捷筛选）
+                </Text>
+              </div>
+              <Space wrap size={[6, 6]}>
+                {[1, 2, 3, 4, 5].map((b) => {
+                  const selected = dailyBossMatch === "hit" && dailyBosses.includes(b);
+                  return (
+                    <Tag
+                      key={b}
+                      color={selected ? BOSS_TAG_COLORS[b] : undefined}
+                      style={{ cursor: "pointer", marginInlineEnd: 0 }}
+                      onClick={() => toggleQuickBoss(b)}
+                    >
+                      {b}王 · {bossAttackCounts[b]}刀
+                    </Tag>
+                  );
+                })}
+              </Space>
+            </Card>
+          </Col>
+        </Row>
+
+        {report.note ? <Alert type="info" showIcon message={report.note} /> : null}
+
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+          }}
+        >
+          <Segmented
+            value={dailyMode}
+            onChange={(v) => setDailyMode(v as "detail" | "summary")}
+            options={[
+              { label: `排刀明细（${filtered.length}/${players.length}）`, value: "detail" },
+              { label: "刀数分布总览", value: "summary" },
+            ]}
+          />
+
+          {dailyMode === "detail" ? (
+            <Space wrap size={8}>
+              <Button size="small" icon={<CopyOutlined />} onClick={handleCopyFiltered}>
+                复制当前名单
+              </Button>
+              {hasActiveFilters ? (
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setDailyProgress("all");
+                    setDailyBosses([]);
+                    setDailyBossMatch("hit");
+                    setDailyKind("");
+                    setDailySearch("");
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : null}
+            </Space>
+          ) : null}
+        </div>
+
+        {dailyMode === "summary" ? (
+          renderReportView()
+        ) : (
+          <Space direction="vertical" size={12} style={{ width: "100%" }}>
+            <Space wrap size={[8, 8]} style={{ width: "100%" }}>
+              <Select
+                style={{ width: 170 }}
+                value={dailyProgress}
+                onChange={setDailyProgress}
+                options={[
+                  { value: "all", label: "全部出刀进度" },
+                  { value: "unfinished", label: `未出满（${unfinishedCount}人）` },
+                  { value: "zero", label: `今日未出刀（${zeroCount}人）` },
+                  { value: "partial", label: "部分出刀（0.5~2.5刀）" },
+                  { value: "done", label: `已出满 3 刀（${doneCount}人）` },
+                  { value: "pending", label: "存在待核验" },
+                ]}
+              />
+              <Space.Compact>
+                <Select
+                  style={{ width: 112 }}
+                  value={dailyBossMatch}
+                  onChange={(v) => setDailyBossMatch(v)}
+                  options={[
+                    { value: "hit", label: "出过所选王" },
+                    { value: "miss", label: "未出所选王" },
+                  ]}
+                />
+                <Select
+                  mode="multiple"
+                  allowClear
+                  style={{ minWidth: 180, maxWidth: 280 }}
+                  placeholder="按 Boss 筛选（1~5王）"
+                  value={dailyBosses}
+                  onChange={setDailyBosses}
+                  options={[1, 2, 3, 4, 5].map((b) => ({
+                    value: b,
+                    label: `${b}王 (${bossAttackCounts[b]}刀)`,
+                  }))}
+                />
+              </Space.Compact>
+              <Select
+                allowClear
+                style={{ width: 130 }}
+                placeholder="全部刀型"
+                value={dailyKind || undefined}
+                onChange={(v) => setDailyKind(v || "")}
+                options={[
+                  { value: "full", label: "含完整刀" },
+                  { value: "tail", label: "含尾刀" },
+                  { value: "comp", label: "含补偿刀" },
+                ]}
+              />
+              <Input
+                allowClear
+                style={{ width: 200 }}
+                prefix={<SearchOutlined />}
+                placeholder="搜成员名 / 游戏ID"
+                value={dailySearch}
+                onChange={(e) => setDailySearch(e.target.value)}
+              />
+            </Space>
+
+            <Table<DailyPlayer>
+              size="small"
+              rowKey="pcrid"
+              pagination={false}
+              scroll={{ x: "max-content" }}
+              dataSource={filtered}
+              locale={{ emptyText: "没有符合筛选条件的成员" }}
+              columns={[
+                {
+                  title: "成员",
+                  key: "name",
+                  width: 170,
+                  render: (_, p) => (
+                    <div>
+                      <Space size={4} wrap>
+                        <Text strong>{p.name}</Text>
+                        {!p.in_roster ? <Tag color="default">名册外</Tag> : null}
+                        {p.pending > 0 || p.knife_pending ? <Tag color="warning">待核验</Tag> : null}
+                      </Space>
+                      <div>
+                        <Text type="secondary" className="dr-mono" style={{ fontSize: 11 }}>
+                          {p.pcrid}
+                        </Text>
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  title: "今日刀数",
+                  key: "knife",
+                  width: 120,
+                  sorter: (a, b) => a.knife - b.knife,
+                  render: (_, p) => (
+                    <Space direction="vertical" size={2}>
+                      <Tag color={knifeTagColor(p)} style={{ marginInlineEnd: 0 }}>
+                        {p.knife_label}
+                      </Tag>
+                      {p.remaining > 0 ? (
+                        <Text type="secondary" style={{ fontSize: 11 }}>
+                          剩 {p.remaining} 刀
+                        </Text>
+                      ) : null}
+                    </Space>
+                  ),
+                },
+                {
+                  title: "已出 Boss",
+                  key: "bosses",
+                  width: 140,
+                  render: (_, p) =>
+                    p.bosses.length ? (
+                      <Space wrap size={[4, 4]}>
+                        {p.bosses.map((b) => (
+                          <Tag
+                            key={b}
+                            color={BOSS_TAG_COLORS[b] || "default"}
+                            style={{ marginInlineEnd: 0, cursor: "pointer" }}
+                            onClick={() => toggleQuickBoss(b)}
+                          >
+                            {b}王
+                          </Tag>
+                        ))}
+                      </Space>
+                    ) : (
+                      <Text type="secondary">未出刀</Text>
+                    ),
+                },
+                {
+                  title: "今日出刀明细（按时间）",
+                  key: "attacks",
+                  render: (_, p) =>
+                    p.attacks.length ? (
+                      <Space wrap size={[6, 6]}>
+                        {p.attacks.map((a, idx) => {
+                          const flagColor =
+                            a.flag === 0
+                              ? "green"
+                              : a.flag === 1
+                                ? "orange"
+                                : a.flag === 0.5
+                                  ? "purple"
+                                  : "default";
+                          const flagShort =
+                            a.flag === 0
+                              ? "完整"
+                              : a.flag === 1
+                                ? "尾刀"
+                                : a.flag === 0.5
+                                  ? "补偿"
+                                  : "待核";
+                          const dmgText = formatDamageWan(a.damage);
+                          const tip = [
+                            a.lap ? `${a.lap}周目` : "",
+                            a.boss ? `${a.boss}王` : "",
+                            KIND_TEXT(a.flag),
+                            `伤害 ${formatNumber(a.damage)}`,
+                            a.killed ? "击杀" : "",
+                            a.remain_time ? `余${a.remain_time}s` : "",
+                            a.time_text ? `时间 ${a.time_text}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return (
+                            <Tooltip key={`${a.id ?? idx}-${a.time}`} title={tip}>
+                              <Tag color={flagColor} style={{ marginInlineEnd: 0 }}>
+                                {a.lap ? `${a.lap}周 ` : ""}
+                                {a.boss ? `${a.boss}王` : "?王"} · {flagShort}
+                                {a.killed ? "(杀)" : ""} · {dmgText}
+                                {a.time_text ? ` · ${a.time_text}` : ""}
+                              </Tag>
+                            </Tooltip>
+                          );
+                        })}
+                      </Space>
+                    ) : (
+                      <Text type="secondary">今日暂无出刀记录</Text>
+                    ),
+                },
+                {
+                  title: "今日总伤",
+                  dataIndex: "total_damage",
+                  width: 110,
+                  sorter: (a, b) => a.total_damage - b.total_damage,
+                  render: (v: number) =>
+                    v > 0 ? (
+                      <Tooltip title={formatNumber(v)}>
+                        <Text strong>{formatDamageWan(v)}</Text>
+                      </Tooltip>
+                    ) : (
+                      <Text type="secondary">—</Text>
+                    ),
+                },
+                {
+                  title: "备注",
+                  key: "notes",
+                  width: 160,
+                  render: (_, p) =>
+                    p.notes.length ? (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {p.notes.join("；")}
+                      </Text>
+                    ) : (
+                      "—"
+                    ),
+                },
+              ]}
+            />
+          </Space>
+        )}
+      </Space>
+    );
   };
 
   const renderReportView = () => {
@@ -1236,7 +1755,9 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
                 ? renderPeopleView()
                 : view === "records"
                   ? renderRecordsView()
-                  : renderReportView()}
+                  : view === "daily"
+                    ? renderDailyView()
+                    : renderReportView()}
           </Spin>
 
           {(view === "people" || view === "records") && data?.total > 30 ? (
