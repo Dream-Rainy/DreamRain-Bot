@@ -1196,3 +1196,189 @@ async def test_me_keeps_bot_online_true_with_permissions_stale_on_504_timeout(tm
             assert body["permissions_stale"] is True
         finally:
             await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_fetch_qq_group_info_falls_back_to_raw_v2_endpoint_on_validation_error():
+    from pydantic import ValidationError
+    from src import qq_group_members
+
+    # Arrange: bot.get_group_info raises Pydantic ValidationError when QQ omits optional fields
+    qq_group_members.clear_cache()
+
+    class _FakeBase:
+        def joinpath(self, *parts: str) -> str:
+            return "https://api.sgroup.qq.com/" + "/".join(parts)
+
+    class _FakeAdapter:
+        def get_api_base(self):
+            return _FakeBase()
+
+    class _FakeQQBot:
+        self_id = "app-qq-1"
+        adapter = _FakeAdapter()
+
+        def __init__(self):
+            self.raw_requests: list[tuple[str, str]] = []
+
+        async def get_group_info(self, *, group_id: str):
+            from nonebot.adapters.qq.models.qq import GroupInfoReturn
+
+            GroupInfoReturn.model_validate({"group_openid": group_id, "group_name": "星尘公会"})
+
+        async def _request(self, request):
+            self.raw_requests.append((request.method, str(request.url)))
+            return {
+                "group_openid": "OPENID_ABC",
+                "group_name": "星尘公会",
+                "group_member_num": 28,
+            }
+
+    bot = _FakeQQBot()
+
+    # Act
+    info = await qq_group_members.fetch_qq_group_info(bot, "OPENID_ABC")
+    cached = await qq_group_members.fetch_qq_group_info(bot, "OPENID_ABC")
+
+    # Assert
+    assert info == {"group_name": "星尘公会", "member_count": 28}
+    assert cached == info
+    assert bot.raw_requests == [("GET", "https://api.sgroup.qq.com/v2/groups/OPENID_ABC/info")]
+
+
+@pytest.mark.asyncio
+async def test_directory_persists_names_without_placeholder_overwrite_and_merges_web_users(tmp_path):
+    # Arrange
+    group_uuid = "d0264df8-785d-4d18-90a9-abc889da9a16"
+    harness = _ScriptedBotHub(tmp_path)
+    harness.permissions_by_subject["subj-dir-admin"] = {
+        "is_superuser": True,
+        "blocked": False,
+        "capabilities": [],
+        "modules": ["permissions", "clanbattle", "tournament", "ops"],
+        "clanbattle_groups": [
+            {
+                "id": group_uuid,
+                "label": "星尘会战群",
+                "name": "星尘会战群",
+                "editable": True,
+                "group_openid": "QQ_OPENID_1",
+                "legacy_group": "123456",
+            }
+        ],
+    }
+    harness.permissions_by_subject["subj-dir-user"] = {
+        "is_superuser": False,
+        "blocked": False,
+        "capabilities": ["clanbattle.view"],
+        "modules": ["clanbattle"],
+        "clanbattle_groups": [
+            {
+                "id": group_uuid,
+                "label": "星尘会战群",
+                "name": "星尘会战群",
+                "editable": False,
+                "group_openid": "QQ_OPENID_1",
+                "legacy_group": "123456",
+            }
+        ],
+    }
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(harness.app.router.lifespan_context(harness.app))
+        await harness.start()
+        try:
+            admin_client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            user_client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            await _register_and_bind(harness, admin_client, "dir_admin", "subj-dir-admin")
+            await _register_and_bind(harness, user_client, "dir_member", "subj-dir-user")
+
+            # Push real group & user directory via snapshots, then push a degraded placeholder name
+            await harness.send_event(
+                "snapshot.upsert",
+                {
+                    "items": [
+                        {
+                            "module": "permissions",
+                            "resource_key": "groups",
+                            "payload": {
+                                "groups": [
+                                    {
+                                        "id": "123456",
+                                        "name": "星尘会战群",
+                                        "adapter": "qq",
+                                        "group_openid": "QQ_OPENID_1",
+                                        "legacy_group": "123456",
+                                        "subject_uuid": group_uuid,
+                                    },
+                                    {
+                                        "id": "999888",
+                                        "name": "内部管理群",
+                                        "adapter": "onebot",
+                                        "legacy_group": "999888",
+                                        "subject_uuid": "secret-group-uuid",
+                                    },
+                                ]
+                            },
+                        },
+                        {
+                            "module": "permissions",
+                            "resource_key": "directory",
+                            "payload": {
+                                "groups": {},
+                                "users": {"obs-user-uuid": "被动观测昵称"},
+                            },
+                        },
+                    ]
+                },
+            )
+            await harness.send_event(
+                "snapshot.upsert",
+                {
+                    "items": [
+                        {
+                            "module": "permissions",
+                            "resource_key": "groups",
+                            "payload": {
+                                "groups": [
+                                    {
+                                        "id": "123456",
+                                        "name": "QQ 群 123456",
+                                        "adapter": "qq",
+                                        "group_openid": "QQ_OPENID_1",
+                                        "legacy_group": "123456",
+                                        "subject_uuid": group_uuid,
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+
+            # Act
+            admin_dir = await admin_client.get("/manage/api/directory")
+            user_dir = await user_client.get("/manage/api/directory")
+
+            # Assert: superuser sees persisted real group names (not overwritten by placeholder) + web users + observed users
+            assert admin_dir.status_code == 200, admin_dir.text
+            adata = admin_dir.json()
+            assert adata["groups"][group_uuid] == "星尘会战群"
+            assert adata["groups"]["123456"] == "星尘会战群"
+            assert adata["groups"]["QQ_OPENID_1"] == "星尘会战群"
+            assert adata["groups"]["secret-group-uuid"] == "内部管理群"
+            assert adata["users"]["subj-dir-user"] == "dir_member"
+            assert adata["users"]["obs-user-uuid"] == "被动观测昵称"
+
+            # Assert: non-superuser only sees groups in their authorized scope, not unrelated internal groups
+            assert user_dir.status_code == 200, user_dir.text
+            udata = user_dir.json()
+            assert udata["groups"][group_uuid] == "星尘会战群"
+            assert "secret-group-uuid" not in udata["groups"]
+            assert "999888" not in udata["groups"]
+        finally:
+            await harness.close()

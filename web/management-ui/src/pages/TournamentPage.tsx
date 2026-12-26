@@ -35,6 +35,7 @@ import {
   TrophyOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta, safeImageUrl, splitList } from "../api/client";
+import { isPlaceholderGroupName, useDirectory } from "../api/directory";
 import { onManagementEvent } from "../api/events";
 import { RuleSchemaEditor } from "../components/RuleSchemaEditor";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
@@ -62,6 +63,7 @@ const ALL_PERMS = [
 
 export const TournamentPage: React.FC = () => {
   const { message } = AntdApp.useApp();
+  const directory = useDirectory();
   const tourApi = useCallback(
     <T = any,>(
       path: string,
@@ -411,17 +413,66 @@ export const TournamentPage: React.FC = () => {
       ? Array.from(new Set(value.map((x) => String(x || "").trim()).filter(Boolean)))
       : splitList(String(value || ""));
 
-  const botGroupOptions = (listData?.groups || []).map((g: any) => {
-    const display = g.name ? `${g.name} (${g.id})` : String(g.id);
-    return {
-      value: String(g.id),
-      label: display,
-      name: g.name || String(g.id),
-      adapter: g.adapter,
-      memberCount: g.member_count,
-      searchText: `${g.name || ""} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`.toLowerCase(),
-    };
-  });
+  const botGroupOptions = (() => {
+    const options: any[] = [];
+    const seen = new Set<string>();
+    for (const g of listData?.groups || []) {
+      const gid = String(g.id);
+      seen.add(gid);
+      const bestName =
+        (!isPlaceholderGroupName(g.name, gid) ? g.name : "") ||
+        directory.groupName(g.subject_uuid, gid, g.legacy_group, g.group_openid) ||
+        g.name ||
+        gid;
+      const display = bestName && bestName !== gid ? `${bestName} (${gid})` : gid;
+      options.push({
+        value: gid,
+        label: display,
+        name: bestName,
+        adapter: g.adapter,
+        memberCount: g.member_count,
+        searchText: `${bestName} ${gid} ${g.subject_uuid || ""} ${g.group_openid || ""} ${g.legacy_group || ""}`.toLowerCase(),
+      });
+    }
+    for (const rawId of detail?.allowed_group_ids || []) {
+      const gid = String(rawId || "").trim();
+      if (!gid || seen.has(gid)) continue;
+      seen.add(gid);
+      const resolved = directory.groupName(gid);
+      if (resolved) {
+        options.push({
+          value: gid,
+          label: `${resolved} (${gid})`,
+          name: resolved,
+          searchText: `${resolved} ${gid}`.toLowerCase(),
+        });
+      }
+    }
+    return options;
+  })();
+
+  const renderUserLabel = (rawId?: string | null) => {
+    const clean = String(rawId || "").trim();
+    if (!clean) return <Text type="secondary">—</Text>;
+    const nick = directory.userName(clean);
+    if (!nick || nick === clean) {
+      return (
+        <Text className="dr-mono" style={{ wordBreak: "break-all" }}>
+          {clean}
+        </Text>
+      );
+    }
+    return (
+      <div>
+        <Text strong>{nick}</Text>
+        <div>
+          <Text type="secondary" className="dr-mono" style={{ fontSize: 11, wordBreak: "break-all" }}>
+            {clean}
+          </Text>
+        </div>
+      </div>
+    );
+  };
 
   const renderGroupOption = (option: any) => (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -706,7 +757,9 @@ export const TournamentPage: React.FC = () => {
                             <Descriptions.Item label="规则版本">
                               v{detail.rule_version}
                             </Descriptions.Item>
-                            <Descriptions.Item label="创建者">{detail.created_by}</Descriptions.Item>
+                            <Descriptions.Item label="创建者">
+                              {renderUserLabel(detail.created_by)}
+                            </Descriptions.Item>
                             <Descriptions.Item label="更新时间">
                               {detail.updated_at || "—"}
                             </Descriptions.Item>
@@ -963,11 +1016,7 @@ export const TournamentPage: React.FC = () => {
                         {
                           title: "用户",
                           dataIndex: "user_id",
-                          render: (v: string) => (
-                            <Text className="dr-mono" style={{ wordBreak: "break-all" }}>
-                              {v}
-                            </Text>
-                          ),
+                          render: (v: string) => renderUserLabel(v),
                         },
                         {
                           title: "角色预设",
@@ -990,11 +1039,7 @@ export const TournamentPage: React.FC = () => {
                         {
                           title: "授权人",
                           dataIndex: "granted_by",
-                          render: (v: string) => (
-                            <Text className="dr-mono" type="secondary" style={{ wordBreak: "break-all" }}>
-                              {v || "—"}
-                            </Text>
-                          ),
+                          render: (v: string) => renderUserLabel(v),
                         },
                         {
                           title: "操作",

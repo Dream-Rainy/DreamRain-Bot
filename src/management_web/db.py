@@ -116,6 +116,16 @@ class WebDataSnapshot(Base):
     stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
+class WebDirectoryEntry(Base):
+    __tablename__ = "web_directory_entries"
+
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    identifier: Mapped[str] = mapped_column(String(160), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="bot_group")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")

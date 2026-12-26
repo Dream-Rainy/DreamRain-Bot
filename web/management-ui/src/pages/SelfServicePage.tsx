@@ -35,6 +35,7 @@ import {
   TeamOutlined,
 } from "@ant-design/icons";
 import { apiRequest, copyText, shortUuid } from "../api/client";
+import { isPlaceholderGroupName, useDirectory } from "../api/directory";
 import type { Profile } from "../types";
 
 const { Text, Paragraph } = Typography;
@@ -145,6 +146,7 @@ export const SelfServicePage: React.FC<SelfServicePageProps> = ({
   onReloadProfile,
 }) => {
   const { message } = AntdApp.useApp();
+  const directory = useDirectory();
   const [activeTab, setActiveTab] = useState(() => {
     const param = new URLSearchParams(window.location.search).get("tab");
     return param === "priconne" || param === "openid" || param === "lxns"
@@ -1110,11 +1112,18 @@ export const SelfServicePage: React.FC<SelfServicePageProps> = ({
                         <Descriptions.Item label="已关联官方群">
                           {(openIdData?.linked_groups?.length || 0) > 0 ? (
                             <Space wrap size={[6, 6]}>
-                              {(openIdData?.linked_groups || []).map((g) => (
-                                <Tag key={`${g.app_id}:${g.group_openid}`} color="cyan">
-                                  {g.label}（{g.effective_delivery}）
-                                </Tag>
-                              ))}
+                              {(openIdData?.linked_groups || []).map((g) => {
+                                const dirName = directory.groupName(g.group_openid, g.legacy_group);
+                                const label =
+                                  dirName && isPlaceholderGroupName(g.label, g.group_openid)
+                                    ? dirName
+                                    : g.label;
+                                return (
+                                  <Tag key={`${g.app_id}:${g.group_openid}`} color="cyan">
+                                    {label}（{g.effective_delivery}）
+                                  </Tag>
+                                );
+                              })}
                             </Space>
                           ) : (
                             <Text type="secondary">暂未关联官方群身份</Text>
@@ -1186,11 +1195,18 @@ export const SelfServicePage: React.FC<SelfServicePageProps> = ({
                             placeholder="选择目标官方群"
                             value={selectedGroupKey}
                             onChange={setSelectedGroupKey}
-                            options={(openIdData?.candidate_groups || []).map((g) => ({
-                              value: `${g.app_id}:${g.group_openid}`,
-                              disabled: !g.bot_online,
-                              label: `${g.label}${g.already_linked ? "（已关联）" : ""}${!g.bot_online ? "（Bot 离线）" : ""}`,
-                            }))}
+                            options={(openIdData?.candidate_groups || []).map((g) => {
+                              const dirName = directory.groupName(g.group_openid, g.legacy_group);
+                              const label =
+                                dirName && isPlaceholderGroupName(g.label, g.group_openid)
+                                  ? dirName
+                                  : g.label;
+                              return {
+                                value: `${g.app_id}:${g.group_openid}`,
+                                disabled: !g.bot_online,
+                                label: `${label}${g.already_linked ? "（已关联）" : ""}${!g.bot_online ? "（Bot 离线）" : ""}`,
+                              };
+                            })}
                           />
                           <Button
                             type="primary"

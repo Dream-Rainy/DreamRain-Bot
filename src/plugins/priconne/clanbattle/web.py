@@ -214,22 +214,13 @@ async def _fetch_group_name(
     if isinstance(bot, OfficialGroupMembers):
         real_bot = getattr(bot, "bot", None)
         room = getattr(bot, "group_openid", None)
-        if real_bot is not None and room and hasattr(real_bot, "get_group_info"):
-            try:
-                info = await real_bot.get_group_info(group_id=room)
-                name = (
-                    str(info.get("group_name") or info.get("name") or "").strip()
-                    if isinstance(info, dict)
-                    else str(
-                        getattr(info, "group_name", None)
-                        or getattr(info, "name", None)
-                        or ""
-                    ).strip()
-                )
-                if name:
-                    return name
-            except Exception:
-                pass
+        if real_bot is not None and room:
+            from src.qq_group_members import fetch_qq_group_info
+
+            ginfo = await fetch_qq_group_info(real_bot, str(room))
+            name = str(ginfo.get("group_name") or "").strip() if ginfo else ""
+            if name:
+                return name
         # Cross-adapter fallback: if bound to a OneBot numeric group, query online OneBot info.
         if legacy_group and str(legacy_group).isdecimal():
             int_legacy = int(legacy_group)

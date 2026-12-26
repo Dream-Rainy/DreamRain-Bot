@@ -28,6 +28,11 @@ from .db import (
     _as_utc,
     utcnow,
 )
+from .directory import (
+    ingest_clanbattle_groups,
+    ingest_snapshot_directory,
+    read_directory,
+)
 from .events import EventBroker
 from .snapshots import (
     get_snapshot,
@@ -450,6 +455,9 @@ def attach_management(
                 row.refreshed_at = refreshed_at
                 row.stale = False
             await session.commit()
+        cb_groups = snapshot.get("clanbattle_groups")
+        if isinstance(cb_groups, list) and cb_groups:
+            await ingest_clanbattle_groups(db, cb_groups)
         return snapshot, False, True
 
     async def _profile_for(
@@ -522,6 +530,68 @@ def attach_management(
             "bot_online": hub.connected,
             "uplink": hub.diagnostics(),
         }
+
+    @app.get("/manage/api/directory")
+    async def get_directory(request: Request):
+        user, _ = await _authenticate(request)
+        async with db.session() as session:
+            binding = await _find_binding(session, user.id)
+        if binding is None:
+            return {"groups": {}, "users": {}}
+
+        permissions, _, _ = await _resolve_permissions(
+            binding,
+            allow_offline_fallback=True,
+            max_offline_age=offline_permission_max_age,
+        )
+        if permissions["blocked"]:
+            raise HTTPException(403, "后台访问已被禁用")
+
+        is_superuser = bool(permissions.get("is_superuser"))
+        modules = set(permissions.get("modules") or ())
+        own_user_keys = {
+            k
+            for k in (binding.subject_uuid, binding.legacy_qq, binding.platform_id)
+            if isinstance(k, str) and k.strip()
+        }
+        allowed_group_ids: set[str] = set()
+        if not is_superuser:
+            for g in permissions.get("clanbattle_groups") or ():
+                if not isinstance(g, dict):
+                    continue
+                for field in ("id", "group_id", "subject_uuid", "legacy_group", "group_openid"):
+                    val = g.get(field)
+                    if val is not None and str(val).strip():
+                        allowed_group_ids.add(str(val).strip())
+            tour_access = permissions.get("tournament_access")
+            if isinstance(tour_access, dict):
+                events_map = tour_access.get("events")
+                if isinstance(events_map, dict) and events_map:
+                    list_snap = await get_snapshot(db, "tournament", "list")
+                    if list_snap is not None and isinstance(list_snap.payload, dict):
+                        for item in list_snap.payload.get("items") or ():
+                            if isinstance(item, dict) and str(item.get("id")) in events_map:
+                                for gid in item.get("allowed_group_ids") or ():
+                                    if gid is not None and str(gid).strip():
+                                        allowed_group_ids.add(str(gid).strip())
+                        for g in list_snap.payload.get("groups") or ():
+                            if not isinstance(g, dict):
+                                continue
+                            keys = [
+                                str(g.get(f)).strip()
+                                for f in ("id", "group_id", "subject_uuid", "legacy_group", "group_openid")
+                                if g.get(f) is not None and str(g.get(f)).strip()
+                            ]
+                            if any(k in allowed_group_ids for k in keys):
+                                allowed_group_ids.update(keys)
+
+        return await read_directory(
+            db,
+            is_superuser=is_superuser,
+            allowed_group_ids=allowed_group_ids,
+            own_user_keys=own_user_keys,
+            include_all_users="tournament" in modules,
+        )
 
     @app.get("/manage/api/events/stream")
     async def events_stream(request: Request):
@@ -1163,6 +1233,7 @@ def attach_management(
         if not isinstance(items, list):
             return {"ok": False, "detail": "快照列表格式不正确"}
         written = await upsert_snapshots(db, items)
+        await ingest_snapshot_directory(db, items)
         if written > 0:
             modules: list[str] = []
             resource_keys: list[str] = []

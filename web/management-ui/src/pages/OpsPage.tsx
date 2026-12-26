@@ -42,6 +42,7 @@ import {
   formatDateTime,
   shortUuid,
 } from "../api/client";
+import { useDirectory } from "../api/directory";
 import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
@@ -108,6 +109,7 @@ interface OpsPageProps {
 
 export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
   const { message } = AntdApp.useApp();
+  const directory = useDirectory();
   const [activeTab, setActiveTab] = useState("openid");
   const [busyKey, setBusyKey] = useState("");
   const [snapshotMeta, setSnapshotMeta] = useState<Record<string, DataSourceMeta | null>>({});
@@ -346,10 +348,30 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                     dataSource={openIdOps?.routes || []}
                     columns={[
                       {
-                        title: "旧 QQ 群号",
+                        title: "群名称 / 旧 QQ 群号",
                         dataIndex: "legacy_group",
-                        render: (v: string | null) =>
-                          v ? <Text strong className="dr-mono">{v}</Text> : <Text type="secondary">未关联</Text>,
+                        render: (v: string | null, row: any) => {
+                          const gName = directory.groupName(row.group_openid, v);
+                          return (
+                            <div>
+                              {gName ? <Text strong>{gName}</Text> : null}
+                              <div>
+                                {v ? (
+                                  <Text
+                                    strong={!gName}
+                                    type={gName ? "secondary" : undefined}
+                                    className="dr-mono"
+                                    style={gName ? { fontSize: 12 } : undefined}
+                                  >
+                                    {v}
+                                  </Text>
+                                ) : (
+                                  <Text type="secondary">未关联旧群</Text>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        },
                       },
                       {
                         title: "官方 AppID",
@@ -797,11 +819,14 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                             description={
                               unrestoredPreview.count > 0 ? (
                                 <Space direction="vertical" size={8} style={{ width: "100%", marginTop: 6 }}>
-                                  {(unrestoredPreview.items || []).map((item: any) => (
-                                    <Text key={item.room} className="dr-mono">
-                                      • 群 {shortUuid(item.room)}（期数 {item.period}）
-                                    </Text>
-                                  ))}
+                                  {(unrestoredPreview.items || []).map((item: any) => {
+                                    const gName = directory.groupName(item.room);
+                                    return (
+                                      <Text key={item.room} className="dr-mono">
+                                        • {gName ? `${gName} (${shortUuid(item.room)})` : `群 ${shortUuid(item.room)}`}（期数 {item.period}）
+                                      </Text>
+                                    );
+                                  })}
                                   <Button
                                     danger
                                     type="primary"

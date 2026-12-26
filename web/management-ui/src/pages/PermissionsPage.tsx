@@ -27,6 +27,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta, formatDateTime, shortUuid } from "../api/client";
+import { isPlaceholderGroupName, useDirectory } from "../api/directory";
 import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
@@ -55,6 +56,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
   onReloadProfile,
 }) => {
   const { message } = AntdApp.useApp();
+  const directory = useDirectory();
   const [activeTab, setActiveTab] = useState("capabilities");
   const [capScope, setCapScope] = useState<"user" | "group">("group");
   const [overview, setOverview] = useState<any>(null);
@@ -216,14 +218,33 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
     searchText: `${g.name || ""} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`.toLowerCase(),
   }));
 
-  const groupNameById: Record<string, string> = {};
+  const groupNameById: Record<string, string> = { ...directory.groups };
   for (const g of overview?.groups || []) {
     const gName = g.name || "";
-    if (!gName) continue;
+    if (!gName || isPlaceholderGroupName(gName, g.id)) continue;
     for (const k of [g.id, g.group_openid, g.legacy_group, g.subject_uuid]) {
       if (k) groupNameById[String(k)] = gName;
     }
   }
+
+  const resolveTargetGroupName = (target: any): string => {
+    const direct = target?.name;
+    if (direct && !isPlaceholderGroupName(direct, targetId(target))) return direct;
+    return (
+      directory.groupName(
+        target?.subject_uuid,
+        target?.id,
+        target?.legacy_group,
+        target?.group_openid,
+      ) ||
+      groupNameById[targetId(target)] ||
+      direct ||
+      ""
+    );
+  };
+
+  const resolveTargetUserName = (target: any): string =>
+    directory.userName(target?.subject_uuid, target?.legacy_qq, target?.id);
 
   const pluginOptions = (overview?.plugins || []).map((p: any) => ({ value: p.id }));
 
@@ -416,19 +437,22 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                         },
                         {
                           title: "目标群聊",
-                          render: (_, row) => (
-                            <div>
-                              <Text strong>{row.target?.name || targetId(row.target) || "—"}</Text>
+                          render: (_, row) => {
+                            const gName = resolveTargetGroupName(row.target);
+                            return (
                               <div>
-                                <Text type="secondary" className="dr-mono" style={{ fontSize: 12 }}>
-                                  {targetId(row.target)}
-                                  {row.target?.subject_uuid
-                                    ? ` · UUID ${shortUuid(row.target.subject_uuid)}`
-                                    : ""}
-                                </Text>
+                                <Text strong>{gName || targetId(row.target) || "—"}</Text>
+                                <div>
+                                  <Text type="secondary" className="dr-mono" style={{ fontSize: 12 }}>
+                                    {targetId(row.target)}
+                                    {row.target?.subject_uuid
+                                      ? ` · UUID ${shortUuid(row.target.subject_uuid)}`
+                                      : ""}
+                                  </Text>
+                                </div>
                               </div>
-                            </div>
-                          ),
+                            );
+                          },
                         },
                         {
                           title: "操作",
@@ -482,11 +506,24 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                         },
                         {
                           title: "授权目标",
-                          render: (_, row) => (
-                            <Text strong className="dr-mono">
-                              {targetId(row.target) || "—"}
-                            </Text>
-                          ),
+                          render: (_, row) => {
+                            const nick = resolveTargetUserName(row.target);
+                            const idText = targetId(row.target) || "—";
+                            return nick ? (
+                              <div>
+                                <Text strong>{nick}</Text>
+                                <div>
+                                  <Text type="secondary" className="dr-mono" style={{ fontSize: 12 }}>
+                                    {idText}
+                                  </Text>
+                                </div>
+                              </div>
+                            ) : (
+                              <Text strong className="dr-mono">
+                                {idText}
+                              </Text>
+                            );
+                          },
                         },
                         {
                           title: "身份信息",
@@ -729,7 +766,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                                     );
                                   }}
                                 >
-                                  {u}
+                                  {directory.userName(u) ? `${directory.userName(u)} (${u})` : u}
                                 </Tag>
                               ))}
                             </Space>
@@ -807,16 +844,25 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                               columns={[
                                 {
                                   title: "目标",
-                                  render: (_, t) => (
-                                    <div>
-                                      <Tag color={color}>{targetId(t) || "—"}</Tag>
+                                  render: (_, t) => {
+                                    const nick = resolveTargetUserName(t);
+                                    const idText = targetId(t) || "—";
+                                    return (
                                       <div>
-                                        <Text type="secondary" style={{ fontSize: 12 }}>
-                                          {targetDetails(t)}
-                                        </Text>
+                                        <Space size={6} wrap>
+                                          {nick ? <Text strong>{nick}</Text> : null}
+                                          <Tag color={color} style={{ marginInlineEnd: 0 }}>
+                                            {idText}
+                                          </Tag>
+                                        </Space>
+                                        <div>
+                                          <Text type="secondary" style={{ fontSize: 12 }}>
+                                            {targetDetails(t)}
+                                          </Text>
+                                        </div>
                                       </div>
-                                    </div>
-                                  ),
+                                    );
+                                  },
                                 },
                                 {
                                   title: "操作",

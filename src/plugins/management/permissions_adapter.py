@@ -315,6 +315,15 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
                 for subj, prov, _, ext in alias_rows
                 if prov == "onebot"
             }
+            subj_by_onebot = {
+                str(ext): subj
+                for subj, prov, _, ext in alias_rows
+                if prov == "onebot"
+            }
+            for gid_str, subj in subj_by_onebot.items():
+                existing_ob = groups.get(f"onebot:{gid_str}")
+                if existing_ob is not None and not existing_ob.get("subject_uuid"):
+                    existing_ob["subject_uuid"] = subj
             for subj, prov, scope_json, ext in alias_rows:
                 if prov != "qq":
                     continue
@@ -335,6 +344,8 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
         except Exception as exc:
             logger.debug(f"ProviderAlias group list failed: {type(exc).__name__}")
 
+    from src.qq_group_members import fetch_qq_group_info
+
     for (app_id, group_openid), info in known_qq.items():
         legacy = info.get("legacy_group")
         existing = groups.get(f"onebot:{legacy}") if legacy else None
@@ -344,24 +355,20 @@ async def _list_bot_groups() -> list[dict[str, Any]]:
                 existing["subject_uuid"] = info["subject_uuid"]
             continue
         name = ""
+        member_count = None
         bot = qq_bots.get(app_id)
         if bot is not None:
-            try:
-                ginfo = await bot.get_group_info(group_id=group_openid)
-                name = str(
-                    getattr(ginfo, "group_name", None)
-                    or getattr(ginfo, "name", None)
-                    or ""
-                ).strip()
-            except Exception:
-                name = ""
+            ginfo = await fetch_qq_group_info(bot, group_openid)
+            if ginfo is not None:
+                name = str(ginfo.get("group_name") or "").strip()
+                member_count = ginfo.get("member_count")
         target_id = legacy or group_openid
         groups[f"qq:{app_id}:{group_openid}"] = {
             "id": target_id,
             "name": name or (f"QQ 群 {legacy}" if legacy else f"官方群 {group_openid[:10]}…"),
             "adapter": "qq",
             "bot_id": app_id or None,
-            "member_count": None,
+            "member_count": member_count,
             "group_openid": group_openid,
             "legacy_group": legacy,
             "subject_uuid": info.get("subject_uuid"),
@@ -752,17 +759,95 @@ async def dispatch(
     return {"ok": True}
 
 
+def _is_placeholder_group_name(name: str) -> bool:
+    clean = name.strip()
+    return (
+        not clean
+        or clean.startswith("QQ 群 ")
+        or clean.startswith("官方群 ")
+    )
+
+
+async def _build_directory_payload(
+    bot_groups: list[dict[str, Any]] | None = None,
+) -> dict[str, dict[str, str]]:
+    groups_map: dict[str, str] = {}
+    users_map: dict[str, str] = {}
+
+    group_list = bot_groups if bot_groups is not None else await _list_bot_groups()
+    for g in group_list:
+        name = str(g.get("name") or "").strip()
+        if _is_placeholder_group_name(name):
+            continue
+        for key in (g.get("id"), g.get("subject_uuid"), g.get("legacy_group"), g.get("group_openid")):
+            if key and str(key).strip():
+                groups_map[str(key).strip()] = name
+
+    try:
+        from src.qq_group_members import list_observed_user_nicknames
+
+        observed = await list_observed_user_nicknames()
+        for (_, openid), nick in observed.items():
+            users_map[openid] = nick
+        if observed and store_ready():
+            openids = sorted({openid for _, openid in observed})
+            async with identity.get_session() as db:
+                qq_rows = (
+                    await db.execute(
+                        select(
+                            ProviderAlias.subject,
+                            ProviderAlias.scope,
+                            ProviderAlias.external,
+                        ).where(
+                            ProviderAlias.kind == "user",
+                            ProviderAlias.provider == "qq",
+                            ProviderAlias.external.in_(openids),
+                        )
+                    )
+                ).all()
+                subjects = {str(subj) for subj, _, _ in qq_rows if subj}
+                onebot_by_subj: dict[str, str] = {}
+                if subjects:
+                    ob_rows = (
+                        await db.execute(
+                            select(ProviderAlias.subject, ProviderAlias.external).where(
+                                ProviderAlias.kind == "user",
+                                ProviderAlias.provider == "onebot",
+                                ProviderAlias.scope == "",
+                                ProviderAlias.subject.in_(sorted(subjects)),
+                            )
+                        )
+                    ).all()
+                    onebot_by_subj = {str(s): str(e) for s, e in ob_rows if s and e}
+            for subj, scope_json, ext in qq_rows:
+                app_id = identity._scope_app(scope_json) or ""
+                nick = observed.get((app_id, str(ext))) or users_map.get(str(ext))
+                if not nick:
+                    continue
+                if subj:
+                    users_map[str(subj)] = nick
+                    if str(subj) in onebot_by_subj:
+                        users_map[onebot_by_subj[str(subj)]] = nick
+    except Exception as exc:
+        logger.debug(f"Permissions directory user lookup skipped: {type(exc).__name__}")
+
+    return {"groups": groups_map, "users": users_map}
+
+
 async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    if scope in {None, "groups"}:
+    cached_groups: list[dict[str, Any]] | None = None
+    if scope in {None, "groups", "directory"}:
         try:
-            items.append(
-                {
-                    "module": "permissions",
-                    "resource_key": "groups",
-                    "payload": {"groups": await _list_bot_groups()},
-                }
-            )
+            cached_groups = await _list_bot_groups()
+            if scope in {None, "groups"}:
+                items.append(
+                    {
+                        "module": "permissions",
+                        "resource_key": "groups",
+                        "payload": {"groups": cached_groups},
+                    }
+                )
         except Exception as exc:
             logger.debug(f"Permissions groups snapshot build skipped: {type(exc).__name__}")
     if scope in {None, "overview"}:
@@ -776,6 +861,17 @@ async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
             )
         except Exception as exc:
             logger.debug(f"Permissions overview snapshot build skipped: {type(exc).__name__}")
+    if scope in {None, "directory"}:
+        try:
+            items.append(
+                {
+                    "module": "permissions",
+                    "resource_key": "directory",
+                    "payload": await _build_directory_payload(cached_groups),
+                }
+            )
+        except Exception as exc:
+            logger.debug(f"Permissions directory snapshot build skipped: {type(exc).__name__}")
     return items
 
 

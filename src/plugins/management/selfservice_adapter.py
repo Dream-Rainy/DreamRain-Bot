@@ -710,24 +710,40 @@ async def _openid_status(member) -> dict[str, Any]:
 
     all_group_keys = sorted(linked_group_ids | set(candidate_pairs.keys()))
     group_routes: dict[tuple[str, str], GroupBinding] = {}
+    group_names: dict[tuple[str, str], str] = {}
     if store_ready() and all_group_keys:
         for app_id, group_openid in all_group_keys:
             route = await group_for(OfficialIdentity(app_id, "", group_openid))
             if route is not None:
                 group_routes[(app_id, group_openid)] = route
 
+    if all_group_keys:
+        from src.qq_group_members import fetch_qq_group_info
+
+        for app_id, group_openid in all_group_keys:
+            qq_bot = online_qq.get(app_id)
+            if qq_bot is None:
+                continue
+            ginfo = await fetch_qq_group_info(qq_bot, group_openid)
+            gname = str(ginfo.get("group_name") or "").strip() if ginfo else ""
+            if gname:
+                group_names[(app_id, group_openid)] = gname
+
     def _group_entry(app_id: str, group_openid: str) -> dict[str, Any]:
         route = group_routes.get((app_id, group_openid))
         legacy_group = str(route.legacy_group) if route and route.legacy_group else None
+        gname = group_names.get((app_id, group_openid)) or ""
         return {
             "app_id": app_id,
             "group_openid": group_openid,
             "legacy_group": legacy_group,
+            "group_name": gname or None,
             "effective_delivery": route.effective_delivery if route else "qq",
             "official_present": route.official_present if route else True,
             "already_linked": (app_id, group_openid) in linked_group_ids,
             "bot_online": app_id in online_qq,
-            "label": f"QQ 群 {legacy_group}" if legacy_group else f"官方群 {group_openid[:12]}",
+            "label": gname
+            or (f"QQ 群 {legacy_group}" if legacy_group else f"官方群 {group_openid[:12]}"),
         }
 
     linked_groups = [_group_entry(app_id, gid) for app_id, gid in sorted(linked_group_ids)]

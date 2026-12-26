@@ -37,6 +37,7 @@ import {
   TeamOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta, formatDateTime, formatNumber } from "../api/client";
+import { isPlaceholderGroupName, useDirectory } from "../api/directory";
 import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import { useThemeMode } from "../theme";
@@ -158,6 +159,7 @@ interface ClanbattlePageProps {
 
 export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const { message } = AntdApp.useApp();
+  const directory = useDirectory();
   const { isDark } = useThemeMode();
   const initialGroups = profile.clanbattle_groups || profile.groups || [];
   const [groups, setGroups] = useState<GroupEntry[]>(initialGroups);
@@ -1634,12 +1636,15 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
                 handleGroupSwitch(String(val));
               }}
               options={groups.map((g) => {
-                const display = g.label || g.name || String(g.id);
+                const rawDisplay = g.label || g.name || String(g.id);
+                const dirName = directory.groupName(g.id, g.legacy_group, g.group_openid);
+                const display =
+                  dirName && isPlaceholderGroupName(rawDisplay, g.id) ? dirName : rawDisplay;
                 const sub = formatGroupSubtext(g);
                 return {
                   value: String(g.id),
                   label: display,
-                  searchText: `${display} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`,
+                  searchText: `${display} ${dirName} ${g.id} ${g.group_openid || ""} ${g.legacy_group || ""}`,
                   sub,
                   adapter: g.adapter,
                   editable: g.editable,
