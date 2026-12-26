@@ -119,7 +119,7 @@ export const PARTICIPATION_MODE_OPTIONS: LabeledOption[] = [
 ];
 
 export const FIELD_TYPE_OPTIONS: LabeledOption[] = [
-  { value: "enum", label: "下拉枚举（如难度/评级）" },
+  { value: "enum", label: "下拉枚举（如难度 Basic/Master、评级）" },
   { value: "number", label: "小数/浮点（如达成率 100.5%）" },
   { value: "integer", label: "整数（如得分 1007500 / DX分）" },
   { value: "boolean", label: "是/否开关（如是否全连 FC）" },
@@ -128,8 +128,8 @@ export const FIELD_TYPE_OPTIONS: LabeledOption[] = [
 export const COMPONENT_KIND_OPTIONS: LabeledOption[] = [
   {
     value: "lookup",
-    label: "查表映射（按枚举选项给分）",
-    description: "适合难度/评级等离散选项，例如 难度 1→1分、4→4分",
+    label: "查表映射（按录入选项给 pt 分）",
+    description: "左列填上方枚举字段允许录入的值、右列填对应得分 pt，例如 Master→4分",
   },
   {
     value: "range_table",

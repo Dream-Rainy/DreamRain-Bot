@@ -983,3 +983,413 @@ async def test_tour_list_hides_group_restricted_and_draft_tournaments_in_unrelat
     assert "秘密草稿杯" in views[-1].plain_text
 
 
+async def test_should_score_tasks_and_games_with_spaces_in_id_or_title(
+    app, command_harness, monkeypatch
+):
+    # Arrange: tournament with space-containing game name, task_id, task title, and prefix-overlapping task
+    scoring = ScoringSpec(
+        components=[
+            ScoreComponentSpec(
+                key="diff_pt",
+                label="难度底分",
+                kind="lookup",
+                source_field="difficulty",
+                mapping={"1": 1.0, "2": 2.0, "3": 3.0, "4": 4.0},
+            ),
+            ScoreComponentSpec(
+                key="score_pt",
+                label="分数底分",
+                kind="range_table",
+                source_field="score",
+                rules=[
+                    RangeRuleSpec(min=1008000, value=5.0),
+                    RangeRuleSpec(min=1000000, value=3.0),
+                    RangeRuleSpec(min=0, value=0.0),
+                ],
+            ),
+        ],
+        tie_metrics={"score": "score"},
+    )
+    rule = RuleSpec(
+        games=[
+            GameSpec(
+                game_id="ogk",
+                name="ONGEKI bright",
+                input_fields=[
+                    InputFieldSpec(
+                        key="difficulty",
+                        label="难度",
+                        field_type="enum",
+                        options=["1", "2", "3", "4"],
+                    ),
+                    InputFieldSpec(key="score", label="分数", field_type="number"),
+                ],
+                scoring=scoring,
+            )
+        ],
+        tracks=[TrackSpec(track_id="default", name="默认赛道")],
+        stages=[
+            StageSpec(
+                stage_id="qual",
+                name="预选",
+                order=1,
+                status="active",
+                game_selection=GameSelectionSpec(min_games=1, max_games=1),
+                submission_policy=SubmissionPolicySpec(
+                    quota_mode="unlimited",
+                    quota_scope="participant_total",
+                ),
+                track_pools={
+                    "default": {
+                        "ogk": [
+                            TaskSpec(task_id="Trinity", title="Trinity"),
+                            TaskSpec(
+                                task_id="Trinity Departure",
+                                title="Trinity Departure",
+                            ),
+                            TaskSpec(
+                                task_id="t_space",
+                                title="Don't Fight The Music",
+                            ),
+                        ]
+                    }
+                },
+            )
+        ],
+    )
+    event = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="STC2027",
+        name="STC 2027",
+        rule_spec=rule,
+    )
+    await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        event.id,
+        expected_version=event.rule_version,
+        status="active",
+    )
+    participant = await command_harness.runtime.participants.register_participant(
+        command_harness.admin,
+        event.id,
+        display_name="Pro Player",
+        user_id="2002",
+    )
+    await command_harness.runtime.participants.set_stage_selection(
+        command_harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        selected_games=["ogk"],
+    )
+    views = _capture(monkeypatch)
+
+    # Act 1: Exact unquoted multi-word task_id (must beat shorter "Trinity" prefix)
+    await _dispatch(
+        app,
+        f"/tour score STC2027 {participant.id} ogk Trinity Departure 4 1008246",
+        70,
+    )
+    # Act 2: Multi-word participant nickname + multi-word game name + multi-word task title
+    await _dispatch(
+        app,
+        "/tour score STC2027 Pro Player ONGEKI bright Don't Fight The Music 3 1005000",
+        71,
+    )
+    # Act 3: Double-quoted multi-word task_id
+    await _dispatch(
+        app,
+        f'/tour score STC2027 {participant.id} ogk "Trinity Departure" 4 1009000',
+        72,
+    )
+    # Act 4: Partial command stopping at multi-word task_id renders task score guide
+    await _dispatch(
+        app,
+        f"/tour score STC2027 {participant.id} ogk Trinity Departure",
+        73,
+    )
+
+    # Assert
+    assert "Trinity Departure" in views[0].plain_text
+    assert "单曲总分：9" in views[0].plain_text
+    assert "Don't Fight The Music" in views[1].plain_text
+    assert "单曲总分：6" in views[1].plain_text
+    assert "Trinity Departure" in views[2].plain_text
+    assert "单曲总分：9" in views[2].plain_text
+    assert "请补全成绩参数" in views[3].plain_text
+    assert "Trinity Departure" in views[3].plain_text
+
+
+async def test_should_resolve_mentioned_participant_on_onebot_and_official_qq(
+    app, command_harness, uuid_storage, qq_transport, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Message as OBMessage, MessageSegment as OBSegment
+    from nonebot.adapters.qq import Message as QQMessage, MessageSegment as QQSegment
+    from nonebot.adapters.qq.models.qq import GroupMentionUser
+    from src.plugins.tournament.commands.handlers import tour_command
+    from src.qq_identity import GroupBinding, UserBinding
+    from tests.fixtures.qq import qq_message
+
+    # Arrange: player bound to legacy QQ 2002 and official OpenID member-B in group-007
+    bot, sent = qq_transport
+    await UserBinding.create(
+        app_id=bot.self_id,
+        room="group-007",
+        openid="member-A",
+        qq="1001",
+        source="manual",
+    )
+    await UserBinding.create(
+        app_id=bot.self_id,
+        room="group-007",
+        openid="member-B",
+        qq="2002",
+        source="manual",
+    )
+    participant = await command_harness.runtime.participants.register_participant(
+        command_harness.admin,
+        command_harness.tournament_id,
+        display_name="被艾特选手",
+        user_id="2002",
+    )
+    await command_harness.runtime.participants.set_stage_selection(
+        command_harness.admin,
+        command_harness.tournament_id,
+        "qual",
+        participant_id=participant.id,
+        selected_games=["g1"],
+    )
+
+    # Act 1: OneBot native @mention (both registered user and unregistered user)
+    with monkeypatch.context() as scoped:
+        views = _capture(scoped)
+        ob_score_msg = (
+            OBMessage("/tour score star-cup ")
+            + OBSegment.at(2002)
+            + OBMessage(" g1 t1 2 100")
+        )
+        ob_unknown_msg = (
+            OBMessage("/tour score star-cup ")
+            + OBSegment.at(9999)
+            + OBMessage(" g1 t1 2 100")
+        )
+        await _dispatch_message(app, ob_score_msg, 80)
+        await _dispatch_message(app, ob_unknown_msg, 81)
+
+        assert "被艾特选手" in views[0].plain_text
+        assert "单曲总分：3" in views[0].plain_text
+        assert "尚未报名" in views[1].plain_text
+
+    # Switch group 456 delivery to official QQ for QQ transport verification
+    await GroupBinding.create(
+        app_id=bot.self_id,
+        group_openid="group-007",
+        legacy_group="456",
+        delivery="qq",
+    )
+
+    # Act 2: Official QQ inline mention_user segment resolving bound OpenID -> legacy QQ 2002
+    inline_event = qq_message(True, "/tour score star-cup").model_copy(
+        update={"id": "msg-qq-score-inline"}
+    )
+    inline_event.message = (
+        QQMessage("/tour score star-cup ")
+        + QQSegment.mention_user("member-B")
+        + QQMessage(" g1 t1 3 100")
+    )
+
+    # Act 3: Official QQ out-of-band event.mentions (content stripped of @mention by QQ)
+    oob_event = qq_message(True, "/tour score star-cup g1 t1 4 100").model_copy(
+        update={"id": "msg-qq-score-oob"}
+    )
+    oob_event.mentions = [
+        GroupMentionUser(
+            scope="single",
+            bot=True,
+            is_you=True,
+            id=bot.self_info.id,
+            member_openid=bot.self_info.id,
+            username="Bot",
+        ),
+        GroupMentionUser(
+            scope="single",
+            bot=False,
+            is_you=False,
+            id="member-B",
+            member_openid="member-B",
+            username="被艾特选手",
+        ),
+    ]
+
+    async with app.test_matcher(tour_command) as ctx:
+        ctx.receive_event(bot, inline_event)
+        ctx.receive_event(bot, oob_event)
+
+    assert len(sent) == 2
+    assert "被艾特选手" in sent[0][1]["markdown"]["content"]
+    assert "单曲总分：**4**" in sent[0][1]["markdown"]["content"]
+    assert "被艾特选手" in sent[1][1]["markdown"]["content"]
+    assert "单曲总分：**5**" in sent[1][1]["markdown"]["content"]
+
+
+async def test_should_show_score_entry_on_tour_me_for_group_and_private_scorers(
+    app, command_harness, monkeypatch
+):
+    from urllib.parse import unquote
+    from nonebot.adapters.onebot.v11 import Adapter, Bot, Message, PrivateMessageEvent
+    from src.plugins.tournament.commands.handlers import tour_command
+
+    # Arrange: both admin (1001, has SUBMIT_SCORE) and regular player (2002, no SUBMIT_SCORE) join & pick g1
+    views = _capture(monkeypatch)
+    await _dispatch(app, "/tour join star-cup", 90, user_id=1001)
+    await _dispatch(app, "/tour pick star-cup g1", 91, user_id=1001)
+    await _dispatch(app, "/tour join star-cup", 92, user_id=2002)
+    await _dispatch(app, "/tour pick star-cup g1", 93, user_id=2002)
+
+    parts = await command_harness.runtime.participants.list_participants(
+        command_harness.admin, command_harness.tournament_id
+    )
+    admin_pid = next(item.participant_id for item in parts if item.user_id == "1001")
+    player_pid = next(item.participant_id for item in parts if item.user_id == "2002")
+
+    async def send_private_me(user_id: int, msg_id: int):
+        async with app.test_matcher(tour_command) as ctx:
+            bot = ctx.create_bot(
+                base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000"
+            )
+            event = PrivateMessageEvent(
+                time=1,
+                self_id=10000,
+                post_type="message",
+                sub_type="friend",
+                user_id=user_id,
+                message_type="private",
+                message_id=msg_id,
+                message=Message("/tour me star-cup"),
+                raw_message="/tour me star-cup",
+                font=0,
+                sender={"user_id": user_id, "nickname": f"user{user_id}"},
+            )
+            ctx.receive_event(bot, event)
+
+    # Act 1: Group /tour me for regular player -> shows score entry so referees in group can one-click score
+    await _dispatch(app, "/tour me star-cup", 94, user_id=2002)
+    group_player_view = views[-1]
+
+    # Act 2: Private /tour me for regular player -> hides score entry (no SUBMIT_SCORE permission)
+    await send_private_me(2002, 95)
+    private_player_view = views[-1]
+
+    # Act 3: Private /tour me for admin -> shows score entry (has SUBMIT_SCORE permission)
+    await send_private_me(1001, 96)
+    private_admin_view = views[-1]
+
+    # Assert
+    assert f"/tour score star-cup {player_pid} g1" in unquote(group_player_view.markdown)
+    assert f"/tour score star-cup {player_pid}" in group_player_view.plain_text
+    assert "/tour score" not in unquote(private_player_view.markdown)
+    assert "/tour score" not in private_player_view.plain_text
+    assert f"/tour score star-cup {admin_pid} g1" in unquote(private_admin_view.markdown)
+    assert f"/tour score star-cup {admin_pid}" in private_admin_view.plain_text
+
+
+async def test_should_match_enum_input_case_insensitively_when_scoring(
+    app, command_harness, monkeypatch
+):
+    # Arrange: game with named difficulty enum mapped to pt
+    scoring = ScoringSpec(
+        components=[
+            ScoreComponentSpec(
+                key="diff_pt",
+                label="难度底分",
+                kind="lookup",
+                source_field="difficulty",
+                mapping={"Basic": 1.0, "Adv": 2.0, "Exp": 3.0, "Master": 4.0},
+            ),
+            ScoreComponentSpec(
+                key="score_pt",
+                label="分数底分",
+                kind="range_table",
+                source_field="score",
+                rules=[
+                    RangeRuleSpec(min=100.5, value=2.0),
+                    RangeRuleSpec(min=0, value=0.0),
+                ],
+            ),
+        ],
+        tie_metrics={"score": "score"},
+    )
+    rule = RuleSpec(
+        games=[
+            GameSpec(
+                game_id="mai",
+                name="maimai DX",
+                input_fields=[
+                    InputFieldSpec(
+                        key="difficulty",
+                        label="难度",
+                        field_type="enum",
+                        options=["Basic", "Adv", "Exp", "Master"],
+                    ),
+                    InputFieldSpec(key="score", label="达成率", field_type="number"),
+                ],
+                scoring=scoring,
+            )
+        ],
+        tracks=[TrackSpec(track_id="default", name="默认赛道")],
+        stages=[
+            StageSpec(
+                stage_id="qual",
+                name="预选",
+                order=1,
+                status="active",
+                game_selection=GameSelectionSpec(min_games=1, max_games=1),
+                submission_policy=SubmissionPolicySpec(
+                    quota_mode="unlimited",
+                    quota_scope="participant_total",
+                ),
+                track_pools={"default": {"mai": [TaskSpec(task_id="eq2", title="eq2")]}},
+            )
+        ],
+    )
+    event = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="enum-cup",
+        name="枚举杯",
+        rule_spec=rule,
+    )
+    await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        event.id,
+        expected_version=event.rule_version,
+        status="active",
+    )
+    participant = await command_harness.runtime.participants.register_participant(
+        command_harness.admin,
+        event.id,
+        display_name="枚举选手",
+        user_id="2005",
+    )
+    await command_harness.runtime.participants.set_stage_selection(
+        command_harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        selected_games=["mai"],
+    )
+    views = _capture(monkeypatch)
+
+    # Act: submit lowercase "master" for option "Master"
+    await _dispatch(
+        app,
+        f"/tour score enum-cup {participant.id} mai eq2 master 100.6666",
+        101,
+    )
+
+    # Assert: accepted and normalized to "Master" (4 + 2 = 6)
+    assert "单曲总分：6" in views[0].plain_text
+    assert "diff_pt 4" in views[0].plain_text
+
+
+
+

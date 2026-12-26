@@ -705,6 +705,9 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               <Divider orientation="left" style={{ margin: "4px 0" }}>
                 ① 录分输入字段（裁判或自动拉分提交哪些原始数据）
               </Divider>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                下拉枚举的「选项」即录分时允许输入的原始值（如 Basic、Adv、Exp、Master；QQ 命令录分不区分大小写）。在输入框中键入选项后按逗号或回车即可添加。
+              </Text>
 
               <Table<any>
                 size="small"
@@ -769,18 +772,28 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   },
                   {
                     title: "选项 / 取值范围",
+                    width: 260,
                     render: (_, f, idx) =>
                       f.field_type === "enum" ? (
-                        <Input
+                        <Select
+                          mode="tags"
                           size="small"
-                          placeholder="逗号分隔，如 1, 2, 3, 4"
-                          value={(f.options || []).join(", ")}
-                          onChange={(e) =>
+                          style={{ width: "100%", minWidth: 200 }}
+                          open={false}
+                          suffixIcon={null}
+                          tokenSeparators={[",", "，"]}
+                          placeholder="输入选项按逗号或回车，如 Basic, Adv, Exp, Master"
+                          value={Array.isArray(f.options) ? f.options : []}
+                          onChange={(vals: string[]) =>
                             updateActiveGame((g) => {
-                              g.input_fields[idx].options = e.target.value
-                                .split(/[,，]+/)
-                                .map((s) => s.trim())
-                                .filter(Boolean);
+                              const cleaned = Array.from(
+                                new Set(
+                                  (vals || [])
+                                    .map((s) => String(s).trim())
+                                    .filter(Boolean),
+                                ),
+                              );
+                              g.input_fields[idx].options = cleaned;
                             })
                           }
                         />
@@ -1000,100 +1013,163 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                         ) : null}
                       </Row>
 
-                      {comp.kind === "lookup" ? (
-                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                          <Space wrap>
-                            <Text type="secondary" style={{ fontSize: 12 }}>
-                              按枚举值查表给分：
-                            </Text>
-                            {srcField?.options?.length ? (
+                      {comp.kind === "lookup" ? (() => {
+                        const mappingKeys = Object.keys(comp.mapping || {});
+                        const srcOptions: string[] =
+                          srcField?.field_type === "enum" && Array.isArray(srcField.options)
+                            ? srcField.options
+                            : [];
+                        const optionSet = new Set(srcOptions);
+                        const mappingKeySet = new Set(mappingKeys);
+                        const extraInMapping =
+                          srcField?.field_type === "enum"
+                            ? mappingKeys.filter((k) => !optionSet.has(k))
+                            : [];
+                        const missingInMapping =
+                          srcField?.field_type === "enum" && comp.default == null
+                            ? srcOptions.filter((o) => !mappingKeySet.has(o))
+                            : [];
+                        const hasMismatch =
+                          extraInMapping.length > 0 || missingInMapping.length > 0;
+                        return (
+                          <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                            <Space wrap>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                按枚举值查表给分（左侧须与上方「录入字段」选项一致，右侧为对应得分 pt）：
+                              </Text>
+                              {srcOptions.length ? (
+                                <Button
+                                  size="small"
+                                  icon={<ThunderboltOutlined />}
+                                  onClick={() =>
+                                    updateActiveGame((g) => {
+                                      const current = g.scoring.components[cIdx].mapping || {};
+                                      g.scoring.components[cIdx].mapping = Object.fromEntries(
+                                        srcOptions.map((o: string, i: number) => [
+                                          o,
+                                          current[o] ?? i + 1,
+                                        ]),
+                                      );
+                                    })
+                                  }
+                                >
+                                  从「{srcField?.label || srcField?.key}」同步选项到此表
+                                </Button>
+                              ) : null}
+                              {srcField?.field_type === "enum" && mappingKeys.length ? (
+                                <Button
+                                  size="small"
+                                  icon={<ThunderboltOutlined />}
+                                  onClick={() =>
+                                    updateActiveGame((g) => {
+                                      const targetField = g.input_fields.find(
+                                        (item: any) => item.key === comp.source_field,
+                                      );
+                                      if (targetField) {
+                                        targetField.options = [...mappingKeys];
+                                      }
+                                    })
+                                  }
+                                >
+                                  将此表选项同步回「{srcField.label || srcField.key}」
+                                </Button>
+                              ) : null}
                               <Button
                                 size="small"
-                                icon={<ThunderboltOutlined />}
+                                type="dashed"
+                                icon={<PlusOutlined />}
                                 onClick={() =>
                                   updateActiveGame((g) => {
-                                    const current = g.scoring.components[cIdx].mapping || {};
-                                    g.scoring.components[cIdx].mapping = Object.fromEntries(
-                                      srcField.options.map((o: string, i: number) => [
-                                        o,
-                                        current[o] ?? i + 1,
-                                      ]),
-                                    );
+                                    const m = { ...(g.scoring.components[cIdx].mapping || {}) };
+                                    m[`opt_${Object.keys(m).length + 1}`] = 1;
+                                    g.scoring.components[cIdx].mapping = m;
                                   })
                                 }
                               >
-                                同步「{srcField.label}」全部枚举选项
+                                添加选项分值
                               </Button>
+                            </Space>
+                            {hasMismatch ? (
+                              <Alert
+                                type="warning"
+                                showIcon
+                                message="查表选项与上方录入字段的允许选项不一致"
+                                description={
+                                  <Space direction="vertical" size={4}>
+                                    {extraInMapping.length ? (
+                                      <span>
+                                        查表中存在未在「{srcField?.label || srcField?.key}」声明的选项：
+                                        <strong>{extraInMapping.join("、")}</strong>
+                                        （直接输入这些值会被录入校验拦截；可点上方「将此表选项同步回录入字段」一键对齐）。
+                                      </span>
+                                    ) : null}
+                                    {missingInMapping.length ? (
+                                      <span>
+                                        录入字段中的选项 <strong>{missingInMapping.join("、")}</strong>{" "}
+                                        尚未配置查表得分（输入这些值会因未命中查表而报错）。
+                                      </span>
+                                    ) : null}
+                                  </Space>
+                                }
+                              />
                             ) : null}
-                            <Button
-                              size="small"
-                              type="dashed"
-                              icon={<PlusOutlined />}
-                              onClick={() =>
-                                updateActiveGame((g) => {
-                                  const m = { ...(g.scoring.components[cIdx].mapping || {}) };
-                                  m[`opt_${Object.keys(m).length + 1}`] = 1;
-                                  g.scoring.components[cIdx].mapping = m;
-                                })
-                              }
-                            >
-                              添加选项分值
-                            </Button>
+                            <Row gutter={[8, 8]}>
+                              {Object.entries<number>(comp.mapping || {}).map(([k, v], mIdx) => (
+                                <Col xs={24} sm={12} md={8} key={mIdx}>
+                                  <Space.Compact style={{ width: "100%" }}>
+                                    <Input
+                                      size="small"
+                                      style={{ flex: 1, minWidth: 0 }}
+                                      value={k}
+                                      placeholder="录入选项值"
+                                      onChange={(e) =>
+                                        updateActiveGame((g) => {
+                                          const entries = Object.entries(
+                                            g.scoring.components[cIdx].mapping || {},
+                                          );
+                                          entries[mIdx] = [e.target.value, v];
+                                          g.scoring.components[cIdx].mapping = Object.fromEntries(
+                                            entries.filter(([ek]) => ek),
+                                          );
+                                        })
+                                      }
+                                    />
+                                    <InputNumber
+                                      size="small"
+                                      style={{ flex: 1, minWidth: 0 }}
+                                      value={v}
+                                      placeholder="对应得分(pt)"
+                                      onChange={(nv) =>
+                                        updateActiveGame((g) => {
+                                          g.scoring.components[cIdx].mapping = {
+                                            ...(g.scoring.components[cIdx].mapping || {}),
+                                            [k]: Number(nv ?? 0),
+                                          };
+                                        })
+                                      }
+                                    />
+                                    <Button
+                                      size="small"
+                                      danger
+                                      style={{ flex: "none" }}
+                                      icon={<DeleteOutlined />}
+                                      onClick={() =>
+                                        updateActiveGame((g) => {
+                                          const copy = {
+                                            ...(g.scoring.components[cIdx].mapping || {}),
+                                          };
+                                          delete copy[k];
+                                          g.scoring.components[cIdx].mapping = copy;
+                                        })
+                                      }
+                                    />
+                                  </Space.Compact>
+                                </Col>
+                              ))}
+                            </Row>
                           </Space>
-                          <Row gutter={[8, 8]}>
-                            {Object.entries<number>(comp.mapping || {}).map(([k, v], mIdx) => (
-                              <Col xs={24} sm={12} md={8} key={mIdx}>
-                                <Space.Compact style={{ width: "100%" }}>
-                                  <Input
-                                    size="small"
-                                    style={{ flex: 1, minWidth: 0 }}
-                                    value={k}
-                                    placeholder="选项"
-                                    onChange={(e) =>
-                                      updateActiveGame((g) => {
-                                        const entries = Object.entries(
-                                          g.scoring.components[cIdx].mapping || {},
-                                        );
-                                        entries[mIdx] = [e.target.value, v];
-                                        g.scoring.components[cIdx].mapping = Object.fromEntries(
-                                          entries.filter(([ek]) => ek),
-                                        );
-                                      })
-                                    }
-                                  />
-                                  <InputNumber
-                                    size="small"
-                                    style={{ flex: 1, minWidth: 0 }}
-                                    value={v}
-                                    placeholder="得分"
-                                    onChange={(nv) =>
-                                      updateActiveGame((g) => {
-                                        g.scoring.components[cIdx].mapping = {
-                                          ...(g.scoring.components[cIdx].mapping || {}),
-                                          [k]: Number(nv ?? 0),
-                                        };
-                                      })
-                                    }
-                                  />
-                                  <Button
-                                    size="small"
-                                    danger
-                                    style={{ flex: "none" }}
-                                    icon={<DeleteOutlined />}
-                                    onClick={() =>
-                                      updateActiveGame((g) => {
-                                        const copy = { ...(g.scoring.components[cIdx].mapping || {}) };
-                                        delete copy[k];
-                                        g.scoring.components[cIdx].mapping = copy;
-                                      })
-                                    }
-                                  />
-                                </Space.Compact>
-                              </Col>
-                            ))}
-                          </Row>
-                        </Space>
-                      ) : null}
+                        );
+                      })() : null}
 
                       {comp.kind === "range_table" ? (
                         <Space direction="vertical" size={8} style={{ width: "100%" }}>

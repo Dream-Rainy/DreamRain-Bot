@@ -160,10 +160,15 @@ def _track_display_name(rule: RuleSpec, track_id: str) -> str:
         return track_id
 
 
-def _platform_name(context: PlatformContext) -> str:
-    name = context.platform
+def _platform_name(context: PlatformContext, event: Any = None) -> str:
+    name = (context.platform or "").lower()
     if "onebot" in name or name.startswith("qq"):
         return "qq"
+    if event is not None:
+        if isinstance(event, QQEvent):
+            return "qq"
+        if "onebot" in event.__class__.__module__.split("."):
+            return "qq"
     return name or "qq"
 
 
@@ -222,7 +227,7 @@ async def _actor(bot: Any, event: Any, context: PlatformContext) -> ActorContext
     )
     return ActorContext(
         user_id=user_id,
-        platform=_platform_name(context),
+        platform=_platform_name(context, event),
         is_superuser=is_superuser,
         group_id=group_id,
         subjects=subjects,
@@ -232,19 +237,88 @@ async def _actor(bot: Any, event: Any, context: PlatformContext) -> ActorContext
     )
 
 
-def _tokens(message: Message) -> list[_Token]:
+def _event_mention_maps(
+    bot: Any, event: Any
+) -> tuple[set[str], dict[str, str]]:
+    bot_ids: set[str] = set()
+    self_id = getattr(bot, "self_id", None)
+    if self_id is not None:
+        bot_ids.add(str(self_id))
+    self_info = getattr(bot, "self_info", None)
+    self_info_id = getattr(self_info, "id", None)
+    if self_info_id is not None:
+        bot_ids.add(str(self_info_id))
+
+    mention_map: dict[str, str] = {}
+    if isinstance(event, GroupMessageCreateEvent):
+        for item in getattr(event, "mentions", None) or ():
+            scope = getattr(item, "scope", None)
+            item_id = getattr(item, "id", None)
+            member_openid = getattr(item, "member_openid", None)
+            if scope == "single" and (
+                getattr(item, "is_you", False) or getattr(item, "bot", False)
+            ):
+                if item_id:
+                    bot_ids.add(str(item_id))
+                if member_openid:
+                    bot_ids.add(str(member_openid))
+                continue
+            if scope == "single" and member_openid:
+                resolved = str(member_openid)
+                mention_map[resolved] = resolved
+                if item_id:
+                    mention_map[str(item_id)] = resolved
+    return bot_ids, mention_map
+
+
+def _tokens(
+    message: Message, *, bot: Any = None, event: Any = None
+) -> list[_Token]:
+    bot_ids, mention_map = _event_mention_maps(bot, event)
     tokens: list[_Token] = []
     for segment in message:
         segment_type = getattr(segment, "type", None)
         data = getattr(segment, "data", None) or {}
+        if segment_type == "mention_everyone":
+            tokens.append(_Token("@all", mention="all"))
+            continue
         if segment_type in {"at", "mention_user"}:
             user_id = data.get("qq") or data.get("user_id")
-            if user_id is not None:
-                tokens.append(_Token(str(user_id), mention=str(user_id)))
+            if user_id is None:
+                continue
+            raw_id = str(user_id)
+            if raw_id in bot_ids:
+                continue
+            resolved = mention_map.get(raw_id, raw_id)
+            tokens.append(_Token(resolved, mention=resolved))
             continue
         text = data.get("text", "") if segment_type == "text" else str(segment)
         tokens.extend(_Token(part) for part in str(text).split() if part)
     return tokens
+
+
+def _extract_oob_mentions(
+    bot: Any, event: Any, tokens: list[_Token]
+) -> list[str]:
+    if not isinstance(event, GroupMessageCreateEvent):
+        return []
+    inline = {token.mention for token in tokens if token.mention}
+    result: list[str] = []
+    for item in getattr(event, "mentions", None) or ():
+        scope = getattr(item, "scope", None)
+        if scope == "single" and (
+            getattr(item, "is_you", False) or getattr(item, "bot", False)
+        ):
+            continue
+        if scope != "single":
+            return ["all"]
+        target = getattr(item, "member_openid", None) or getattr(item, "id", None)
+        if target is None:
+            continue
+        resolved = str(target)
+        if resolved not in inline and resolved not in result:
+            result.append(resolved)
+    return result
 
 
 def _display_name(event: Any, context: PlatformContext) -> str:
@@ -303,6 +377,240 @@ async def _list_participants(
         return await TournamentRepository(session).list_participants(tournament_id)
 
 
+def _extract_quoted_prefix(tokens: list[_Token]) -> tuple[str, int] | None:
+    if not tokens or tokens[0].mention is not None:
+        return None
+    first = tokens[0].text
+    closing = {'"': '"', "“": "”"}.get(first[:1])
+    if closing is None:
+        return None
+    if len(first) >= 2 and first.endswith(closing):
+        return first[1:-1], 1
+    parts = [first[1:]]
+    for idx in range(1, len(tokens)):
+        if tokens[idx].mention is not None:
+            return None
+        part = tokens[idx].text
+        if part.endswith(closing):
+            parts.append(part[:-1])
+            return " ".join(piece for piece in parts if piece), idx + 1
+        parts.append(part)
+    return None
+
+
+def _match_prefix_entity(
+    tokens: list[_Token],
+    items: list[Any],
+    *,
+    primary_key: Callable[[Any], str],
+    secondary_key: Callable[[Any], str] | None = None,
+    ambiguous_error: TournamentError,
+) -> tuple[Any, list[_Token]] | None:
+    if not tokens or not items:
+        return None
+
+    def _dedupe(found: list[Any]) -> list[Any]:
+        seen: set[int] = set()
+        unique: list[Any] = []
+        for item in found:
+            marker = id(item)
+            if marker not in seen:
+                seen.add(marker)
+                unique.append(item)
+        return unique
+
+    quoted = _extract_quoted_prefix(tokens)
+    if quoted is not None:
+        text, consumed = quoted
+        norm = " ".join(text.split())
+        norm_lower = norm.casefold()
+        for selector, casefold in (
+            (primary_key, False),
+            (primary_key, True),
+            (secondary_key, False),
+            (secondary_key, True),
+        ):
+            if selector is None:
+                continue
+            matched: list[Any] = []
+            for item in items:
+                raw = " ".join((selector(item) or "").split())
+                if not raw:
+                    continue
+                if (raw.casefold() == norm_lower) if casefold else (raw == norm):
+                    matched.append(item)
+            unique = _dedupe(matched)
+            if len(unique) == 1:
+                return unique[0], tokens[consumed:]
+            if len(unique) > 1:
+                raise ambiguous_error
+
+    max_plain = 0
+    for token in tokens:
+        if token.mention is not None:
+            break
+        max_plain += 1
+    if max_plain == 0:
+        return None
+
+    candidates: list[tuple[Any, list[str], bool]] = []
+    for item in items:
+        p_parts = (primary_key(item) or "").split()
+        if p_parts and len(p_parts) <= max_plain:
+            candidates.append((item, p_parts, True))
+        if secondary_key is not None:
+            s_parts = (secondary_key(item) or "").split()
+            if s_parts and len(s_parts) <= max_plain:
+                candidates.append((item, s_parts, False))
+
+    lengths = sorted({len(parts) for _, parts, _ in candidates}, reverse=True)
+    for length in lengths:
+        prefix = [token.text for token in tokens[:length]]
+        prefix_lower = [part.casefold() for part in prefix]
+        tier_checks = (
+            (True, False),
+            (True, True),
+            (False, False),
+            (False, True),
+        )
+        for want_primary, casefold in tier_checks:
+            matched = []
+            for item, parts, is_primary in candidates:
+                if is_primary != want_primary or len(parts) != length:
+                    continue
+                if casefold:
+                    if [p.casefold() for p in parts] == prefix_lower:
+                        matched.append(item)
+                elif parts == prefix:
+                    matched.append(item)
+            unique = _dedupe(matched)
+            if len(unique) == 1:
+                return unique[0], tokens[length:]
+            if len(unique) > 1:
+                raise ambiguous_error
+    return None
+
+
+async def _resolve_mention_identity_ids(
+    bot: Any, event: Any, mention_id: str
+) -> tuple[str, ...]:
+    candidates: list[str] = [mention_id]
+    is_official = isinstance(event, QQEvent)
+    app_id = str(bot.self_id) if is_official else None
+    group_openid = getattr(event, "group_openid", None) if is_official else None
+    legacy_qq: str | None = None
+
+    if is_official and store_ready():
+        rooms = (group_openid, None) if group_openid is not None else (None,)
+        for room in rooms:
+            try:
+                bound = await legacy_user(
+                    OfficialIdentity(app_id or "", mention_id, room)
+                )
+                if bound:
+                    legacy_qq = str(bound)
+                    candidates.append(legacy_qq)
+            except Exception:
+                pass
+    elif not is_official and mention_id.isdigit() and store_ready():
+        try:
+            from src.qq_identity import UserBinding
+
+            openids = await UserBinding.filter(qq=mention_id).values_list(
+                "openid", flat=True
+            )
+            candidates.extend(str(item) for item in openids if item)
+        except Exception:
+            pass
+
+    if store_ready() or is_official:
+        try:
+            from sqlalchemy import select
+            from src.platform_identity import ProviderAlias
+
+            async with identity.get_session() as db:
+                found_subjects: set[str] = set()
+                if is_official:
+                    rows = (
+                        await db.execute(
+                            select(ProviderAlias.subject, ProviderAlias.scope).where(
+                                ProviderAlias.kind == "user",
+                                ProviderAlias.provider == "qq",
+                                ProviderAlias.external == mention_id,
+                            )
+                        )
+                    ).all()
+                    for subj, scope in rows:
+                        if app_id and identity._scope_app(scope) != app_id:
+                            continue
+                        found_subjects.update(
+                            await identity.same_user_subjects(
+                                db, subj, app_id=app_id, openid=mention_id
+                            )
+                        )
+                elif mention_id.isdigit():
+                    rows = (
+                        await db.scalars(
+                            select(ProviderAlias.subject).where(
+                                ProviderAlias.kind == "user",
+                                ProviderAlias.provider == "onebot",
+                                ProviderAlias.external == mention_id,
+                            )
+                        )
+                    ).all()
+                    for subj in rows:
+                        found_subjects.update(
+                            await identity.same_user_subjects(db, subj)
+                        )
+                if legacy_qq:
+                    rows = (
+                        await db.scalars(
+                            select(ProviderAlias.subject).where(
+                                ProviderAlias.kind == "user",
+                                ProviderAlias.provider == "onebot",
+                                ProviderAlias.external == legacy_qq,
+                            )
+                        )
+                    ).all()
+                    for subj in rows:
+                        found_subjects.update(
+                            await identity.same_user_subjects(db, subj)
+                        )
+                if found_subjects:
+                    candidates.extend(await identity.user_aliases(db, found_subjects))
+        except Exception:
+            pass
+
+    return tuple(dict.fromkeys(item for item in candidates if item))
+
+
+async def _resolve_participant_by_mention(
+    runtime: TourRuntime,
+    tournament_id: int,
+    bot: Any,
+    event: Any,
+    platform: str,
+    mention_id: str,
+) -> TournamentParticipant:
+    if mention_id == "all":
+        raise ParticipantError("每次只能 @ 一名选手，不能 @ 全体成员")
+    candidate_ids = await _resolve_mention_identity_ids(bot, event, mention_id)
+    participants = await _list_participants(runtime, tournament_id)
+    matches = [
+        participant
+        for participant in participants
+        if participant.platform == platform and participant.user_id in candidate_ids
+    ]
+    if len(matches) > 1:
+        active = [item for item in matches if item.status == "active"]
+        if len(active) == 1:
+            return active[0]
+        raise ParticipantError("该账号关联了多个选手，请改用选手 ID")
+    if len(matches) == 1:
+        return matches[0]
+    raise ParticipantError("被 @ 的用户尚未报名该赛事或未绑定选手身份")
+
+
 async def _resolve_participant(
     runtime: TourRuntime, tournament_id: int, reference: str
 ) -> TournamentParticipant:
@@ -311,6 +619,9 @@ async def _resolve_participant(
         for participant in participants:
             if participant.id == int(reference):
                 return participant
+        by_user_id = [p for p in participants if p.user_id == reference]
+        if len(by_user_id) == 1:
+            return by_user_id[0]
     matches = [
         participant
         for participant in participants
@@ -320,7 +631,60 @@ async def _resolve_participant(
         return matches[0]
     if len(matches) > 1:
         raise ParticipantError("昵称对应多个选手，请改用选手 ID")
+    by_identity = [
+        p
+        for p in participants
+        if p.user_id == reference or (p.external_code and p.external_code == reference)
+    ]
+    if len(by_identity) == 1:
+        return by_identity[0]
     raise ParticipantError(f"选手不存在: {reference}")
+
+
+async def _try_resolve_participant_from_tokens(
+    runtime: TourRuntime,
+    tournament_id: int,
+    tokens: list[_Token],
+) -> tuple[TournamentParticipant, list[_Token]] | None:
+    if not tokens:
+        return None
+    participants = await _list_participants(runtime, tournament_id)
+    first = tokens[0].text
+    if tokens[0].mention is None:
+        if first.isdigit():
+            for participant in participants:
+                if participant.id == int(first):
+                    return participant, tokens[1:]
+            by_uid = [p for p in participants if p.user_id == first]
+            if len(by_uid) == 1:
+                return by_uid[0], tokens[1:]
+        by_exact_id = [
+            p
+            for p in participants
+            if p.user_id == first or (p.external_code and p.external_code == first)
+        ]
+        if len(by_exact_id) == 1:
+            return by_exact_id[0], tokens[1:]
+
+    matched = _match_prefix_entity(
+        tokens,
+        participants,
+        primary_key=lambda item: item.display_name,
+        ambiguous_error=ParticipantError("昵称对应多个选手，请改用选手 ID"),
+    )
+    if matched is not None:
+        return matched
+    if tokens[0].mention is None and first.startswith("@") and len(first) > 1:
+        stripped = [_Token(first[1:]), *tokens[1:]]
+        matched = _match_prefix_entity(
+            stripped,
+            participants,
+            primary_key=lambda item: item.display_name,
+            ambiguous_error=ParticipantError("昵称对应多个选手，请改用选手 ID"),
+        )
+        if matched is not None:
+            return matched
+    return None
 
 
 def _try_resolve_stage(rule: RuleSpec, reference: str) -> StageSpec | None:
@@ -337,6 +701,18 @@ def _try_resolve_game(rule: RuleSpec, reference: str) -> Any | None:
     return None
 
 
+def _match_game_from_tokens(
+    rule: RuleSpec, tokens: list[_Token]
+) -> tuple[Any, list[_Token]] | None:
+    return _match_prefix_entity(
+        tokens,
+        list(rule.games),
+        primary_key=lambda item: item.game_id,
+        secondary_key=lambda item: item.name,
+        ambiguous_error=InvalidStateError("游戏名称存在歧义，请改用游戏 ID"),
+    )
+
+
 def _resolve_game(rule: RuleSpec, reference: str) -> Any:
     game = _try_resolve_game(rule, reference)
     if game is not None:
@@ -344,13 +720,29 @@ def _resolve_game(rule: RuleSpec, reference: str) -> Any:
     raise InvalidStateError(f"游戏不存在: {reference}")
 
 
-def _resolve_task(
-    rule: RuleSpec, stage: StageSpec, track_id: str, game_id: str, reference: str
-) -> Any:
-    for task in stage.track_pools.get(track_id, {}).get(game_id, []):
-        if task.task_id == reference or task.title == reference:
-            return task
-    raise InvalidStateError(f"课题不存在: {reference}")
+def _resolve_game_from_tokens(
+    rule: RuleSpec, tokens: list[_Token]
+) -> tuple[Any, list[_Token]]:
+    matched = _match_game_from_tokens(rule, tokens)
+    if matched is not None:
+        return matched
+    raise InvalidStateError(f"游戏不存在: {tokens[0].text}")
+
+
+def _resolve_task_from_tokens(
+    stage: StageSpec, track_id: str, game_id: str, tokens: list[_Token]
+) -> tuple[Any, list[_Token]]:
+    tasks = list(stage.track_pools.get(track_id, {}).get(game_id, []))
+    matched = _match_prefix_entity(
+        tokens,
+        tasks,
+        primary_key=lambda item: item.task_id,
+        secondary_key=lambda item: item.title or "",
+        ambiguous_error=InvalidStateError("课题名称对应多个课题，请改用课题 ID"),
+    )
+    if matched is not None:
+        return matched
+    raise InvalidStateError(f"课题不存在: {tokens[0].text}")
 
 
 _USER_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -397,11 +789,15 @@ async def _resolve_mention_target(bot: Any, event: Any, token: _Token) -> str | 
 
 def _parse_payload_value(field: Any, text: str) -> Any:
     if field.field_type == "enum":
-        if text not in (field.options or []):
-            raise ScoreValidationError(
-                f"字段 {field.key} 必须是 {', '.join(field.options or [])} 之一"
-            )
-        return text
+        options = list(field.options or [])
+        if text in options:
+            return text
+        lowered_matches = [opt for opt in options if opt.casefold() == text.casefold()]
+        if len(lowered_matches) == 1:
+            return lowered_matches[0]
+        raise ScoreValidationError(
+            f"字段 {field.key} 必须是 {', '.join(options)} 之一"
+        )
     if field.field_type == "integer":
         try:
             return int(text)
@@ -639,6 +1035,9 @@ async def _handle_me(
         used_updates = await TournamentRepository(session).count_quota_logs(
             tournament.id, stage.stage_id, participant.id
         )
+        member_perms = await runtime.permission_service.get_member_permissions(
+            session, actor, tournament.id
+        )
     policy = stage.submission_policy
     remaining_updates = (
         None
@@ -652,6 +1051,9 @@ async def _handle_me(
         summary=summary,
         used_updates=used_updates,
         remaining_updates=remaining_updates,
+        can_submit_score=TournamentPerm.SUBMIT_SCORE in member_perms,
+        stage_option=stage_id,
+        group=actor.group_id is not None,
     )
 
 
@@ -726,28 +1128,34 @@ async def _dispatch(
         extra = rest[1:]
         stage_id: str | None = stage_option
         game_id: str | None = None
-        if len(extra) == 1:
+        if extra:
             if stage_id is not None:
-                game_id = _resolve_game(rule, extra[0].text).game_id
+                matched_game = _match_game_from_tokens(rule, extra)
+                if matched_game is None or matched_game[1]:
+                    raise InvalidStateError(
+                        f"游戏不存在: {' '.join(t.text for t in extra)}"
+                    )
+                game_id = matched_game[0].game_id
             else:
-                matched_stage = _try_resolve_stage(rule, extra[0].text)
-                if matched_stage is not None:
-                    stage_id = matched_stage.stage_id
+                matched_game = _match_game_from_tokens(rule, extra)
+                if matched_game is not None and not matched_game[1]:
+                    game_id = matched_game[0].game_id
                 else:
-                    matched_game = _try_resolve_game(rule, extra[0].text)
-                    if matched_game is None:
-                        raise InvalidStateError(f"未找到阶段或游戏: {extra[0].text}")
-                    game_id = matched_game.game_id
-        elif len(extra) == 2:
-            if stage_id is not None:
-                raise InvalidStateError("info 参数过多")
-            matched_stage = _try_resolve_stage(rule, extra[0].text)
-            if matched_stage is None:
-                raise InvalidStateError(f"阶段不存在: {extra[0].text}")
-            stage_id = matched_stage.stage_id
-            game_id = _resolve_game(rule, extra[1].text).game_id
-        elif len(extra) > 2:
-            raise InvalidStateError("info 参数过多")
+                    matched_stage = _try_resolve_stage(rule, extra[0].text)
+                    if matched_stage is None:
+                        if len(extra) == 1:
+                            raise InvalidStateError(
+                                f"未找到阶段或游戏: {extra[0].text}"
+                            )
+                        raise InvalidStateError(f"阶段不存在: {extra[0].text}")
+                    stage_id = matched_stage.stage_id
+                    if len(extra) > 1:
+                        matched_after = _match_game_from_tokens(rule, extra[1:])
+                        if matched_after is None or matched_after[1]:
+                            raise InvalidStateError(
+                                f"游戏不存在: {' '.join(t.text for t in extra[1:])}"
+                            )
+                        game_id = matched_after[0].game_id
 
         if stage_id is not None:
             _resolve_stage(rule, stage_id)
@@ -1043,16 +1451,27 @@ async def _dispatch(
         )
 
     if subcommand == "bind":
-        if len(rest) < 3:
+        oob_mentions = _extract_oob_mentions(bot, event, tokens)
+        if len(rest) < 2 or (len(rest) < 3 and not oob_mentions):
             raise InvalidStateError("用法：/tour bind <赛事> <选手ID或昵称> <@|QQ/OpenID/UUID>")
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         await _require_perm(
             runtime, actor, tournament.id, TournamentPerm.MANAGE_PARTICIPANTS
         )
-        participant = await _resolve_participant(
-            runtime, tournament.id, rest[1].text
-        )
-        user_id = await _resolve_mention_target(bot, event, rest[2])
+        if len(rest) == 2:
+            if len(oob_mentions) > 1 or "all" in oob_mentions:
+                raise InvalidStateError("每次只能 @ 一名成员，不能 @ 全体成员")
+            participant = await _resolve_participant(
+                runtime, tournament.id, rest[1].text
+            )
+            user_id = await _resolve_mention_target(
+                bot, event, _Token(oob_mentions[0], mention=oob_mentions[0])
+            )
+        else:
+            participant = await _resolve_participant(
+                runtime, tournament.id, rest[1].text
+            )
+            user_id = await _resolve_mention_target(bot, event, rest[2])
         if user_id is None:
             raise InvalidStateError("必须提供要绑定的用户标识")
         bound = await runtime.participants.bind_participant_identity(
@@ -1075,8 +1494,17 @@ async def _dispatch(
         rule = RuleSpec.model_validate(tournament.rule_spec)
         stage = _resolve_stage(rule, stage_option)
         is_group = actor.group_id is not None
+        oob_mentions = _extract_oob_mentions(bot, event, tokens)
+        after_tournament = rest[1:]
+        inline_mentions = [
+            token.mention for token in after_tournament if token.mention is not None
+        ]
+        non_mention_tokens = [
+            token for token in after_tournament if token.mention is None
+        ]
+        all_mentions = list(dict.fromkeys([*inline_mentions, *oob_mentions]))
 
-        if len(rest) == 1:
+        if not after_tournament and not all_mentions:
             participants = [
                 item
                 for item in await _list_participants(runtime, tournament.id)
@@ -1091,7 +1519,37 @@ async def _dispatch(
                 group=is_group,
             )
 
-        participant = await _resolve_participant(runtime, tournament.id, rest[1].text)
+        if all_mentions:
+            if len(all_mentions) > 1 or "all" in all_mentions:
+                raise ParticipantError("每次只能 @ 一名选手，不能 @ 全体成员")
+            participant = await _resolve_participant_by_mention(
+                runtime,
+                tournament.id,
+                bot,
+                event,
+                actor.platform,
+                all_mentions[0],
+            )
+            remaining = non_mention_tokens
+            if (
+                remaining
+                and remaining[0].text.startswith("@")
+                and _match_game_from_tokens(rule, remaining) is None
+            ):
+                remaining = remaining[1:]
+        else:
+            resolved_participant = await _try_resolve_participant_from_tokens(
+                runtime, tournament.id, after_tournament
+            )
+            if resolved_participant is None:
+                first_text = after_tournament[0].text
+                if first_text.startswith("@"):
+                    raise ParticipantError(
+                        "未能识别被 @ 的选手，请使用群内真实 @ 选择器，或改用选手 ID / 昵称"
+                    )
+                raise ParticipantError(f"选手不存在: {first_text}")
+            participant, remaining = resolved_participant
+
         async with runtime.session_factory() as session:
             entry = await TournamentRepository(session).get_stage_entry(
                 tournament.id, stage.stage_id, participant.id
@@ -1099,7 +1557,7 @@ async def _dispatch(
         if entry is None:
             raise ParticipantError("选手尚未进入该阶段")
 
-        if len(rest) == 2:
+        if not remaining:
             return render_score_guide(
                 tournament,
                 rule,
@@ -1110,8 +1568,8 @@ async def _dispatch(
                 group=is_group,
             )
 
-        game = _resolve_game(rule, rest[2].text)
-        if len(rest) == 3:
+        game, after_game = _resolve_game_from_tokens(rule, remaining)
+        if not after_game:
             return render_score_guide(
                 tournament,
                 rule,
@@ -1123,15 +1581,15 @@ async def _dispatch(
                 group=is_group,
             )
 
-        task = _resolve_task(
-            rule, stage, entry.track_id, game.game_id, rest[3].text
+        task, payload_tokens = _resolve_task_from_tokens(
+            stage, entry.track_id, game.game_id, after_game
         )
         fields = (
             task.input_fields_override
             if task.input_fields_override is not None
             else game.input_fields
         )
-        if len(rest) == 4:
+        if not payload_tokens:
             return render_score_guide(
                 tournament,
                 rule,
@@ -1145,7 +1603,7 @@ async def _dispatch(
                 group=is_group,
             )
 
-        payload = _parse_payload(rest[4:], fields)
+        payload = _parse_payload(payload_tokens, fields)
         result = await runtime.scoring.submit_score(
             actor,
             tournament.id,
@@ -1199,7 +1657,12 @@ async def handle_tour(
     try:
         actor = await _actor(bot, event, context)
         view = await _dispatch(
-            get_runtime(), bot, event, context, actor, _tokens(args)
+            get_runtime(),
+            bot,
+            event,
+            context,
+            actor,
+            _tokens(args, bot=bot, event=event),
         )
     except TournamentError as exc:
         view = RenderedView(

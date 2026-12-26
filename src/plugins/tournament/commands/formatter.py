@@ -459,7 +459,12 @@ def render_participant_me(
     summary: ParticipantStageSummary | None = None,
     used_updates: int | None = None,
     remaining_updates: int | None = None,
+    can_submit_score: bool = False,
+    stage_option: str | None = None,
+    group: bool = True,
 ) -> RenderedView:
+    from src.qq_markdown import markdown_command_action
+
     total = summary.total_points if summary is not None else sum(
         score.total_points for score in detail.scores if score.status == "active"
     )
@@ -470,6 +475,8 @@ def render_participant_me(
     if used_updates is not None:
         quota_text += f"（已用 {used_updates}）"
 
+    stage_flag = f" --stage={stage_option}" if stage_option else ""
+    show_score_entry = can_submit_score or group
     track_label = _track_label(rule, detail.track_id)
     plain_lines = [
         f"{event.name} · {detail.display_name} · 阶段 {detail.stage_id}",
@@ -496,30 +503,72 @@ def render_participant_me(
         if not game_scores:
             plain_lines.append("  - 暂无成绩")
             markdown_lines.append("- 暂无成绩")
-            continue
-        for score in game_scores:
-            try:
-                task = rule.get_task(
-                    detail.stage_id, detail.track_id, game_id, score.task_id
+        else:
+            for score in game_scores:
+                try:
+                    task = rule.get_task(
+                        detail.stage_id, detail.track_id, game_id, score.task_id
+                    )
+                    labels = dict(_task_parts(rule, game_id, task))
+                    title = _task_name(task)
+                except KeyError:
+                    labels = {}
+                    title = score.task_id
+                plain_lines.append(
+                    f"  - {title}：原始 {_format_payload(score.raw_payload)}；"
+                    f"{_format_components(score.computed_components, labels)}；"
+                    f"单曲 {score.total_points:g}"
                 )
-                labels = dict(_task_parts(rule, game_id, task))
-                title = _task_name(task)
-            except KeyError:
-                labels = {}
-                title = score.task_id
-            plain_lines.append(
-                f"  - {title}：原始 {_format_payload(score.raw_payload)}；"
-                f"{_format_components(score.computed_components, labels)}；"
-                f"单曲 {score.total_points:g}"
-            )
+                markdown_lines.append(
+                    f"- **{title}**：`{_format_payload(score.raw_payload)}` · "
+                    f"{_format_components(score.computed_components, labels)} · "
+                    f"单曲 **{score.total_points:g}**"
+                )
+                if score.status != "active":
+                    plain_lines[-1] += f"（{score.status}）"
+                    markdown_lines[-1] += f"（{score.status}）"
+        if show_score_entry:
             markdown_lines.append(
-                f"- **{title}**：`{_format_payload(score.raw_payload)}` · "
-                f"{_format_components(score.computed_components, labels)} · "
-                f"单曲 **{score.total_points:g}**"
+                markdown_command_action(
+                    f"/tour score {event.slug} {detail.participant_id} {game_id}{stage_flag}",
+                    f"录入 {game.name} 成绩",
+                    group=group,
+                    auto_send=True,
+                )
             )
-            if score.status != "active":
-                plain_lines[-1] += f"（{score.status}）"
-                markdown_lines[-1] += f"（{score.status}）"
+
+    quick_actions: list[str] = []
+    if show_score_entry:
+        score_cmd = f"/tour score {event.slug} {detail.participant_id}{stage_flag}"
+        plain_lines.append(f"录入成绩：{score_cmd}")
+        quick_actions.append(
+            markdown_command_action(
+                score_cmd, "录入成绩", group=group, auto_send=True
+            )
+        )
+    quick_actions.extend(
+        [
+            markdown_command_action(
+                f"/tour pick {event.slug}{stage_flag}",
+                "选报游戏",
+                group=group,
+                auto_send=True,
+            ),
+            markdown_command_action(
+                f"/tour info {event.slug}",
+                "赛事详情",
+                group=group,
+                auto_send=True,
+            ),
+            markdown_command_action(
+                f"/tour rank {event.slug}",
+                "查看榜单",
+                group=group,
+                auto_send=True,
+            ),
+        ]
+    )
+    markdown_lines.extend(["", "### 快捷操作", " · ".join(quick_actions)])
     return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
 
 
@@ -717,7 +766,7 @@ def render_score_guide(
                 )
             )
         if len(rows) > 20:
-            note = f"仅展示前 20 位选手（共 {len(rows)} 位），也可直接输入 `/tour score {event.slug} <选手ID或昵称>`。"
+            note = f"仅展示前 20 位选手（共 {len(rows)} 位），也可直接输入 `/tour score {event.slug} <选手ID/昵称/@选手>`。"
             plain_lines.append(note)
             md_lines.append(note)
         return RenderedView("\n".join(plain_lines), "\n".join(md_lines))
