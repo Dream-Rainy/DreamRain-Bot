@@ -458,7 +458,7 @@ export default function App() {
             <Alert
               type="warning"
               showIcon
-              message="Bot 当前离线，业务数据读写暂不可用（显示的是最近缓存的权限状态）。"
+              message="Bot 当前离线：已同步页面仍可只读查看本地快照，实时查询与写操作暂不可用。"
               style={{ marginBottom: 16 }}
             />
           ) : null}

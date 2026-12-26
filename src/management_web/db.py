@@ -105,6 +105,17 @@ class WebPermissionCache(Base):
     stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
+class WebDataSnapshot(Base):
+    __tablename__ = "web_data_snapshots"
+
+    module: Mapped[str] = mapped_column(String(32), primary_key=True)
+    resource_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
 def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")

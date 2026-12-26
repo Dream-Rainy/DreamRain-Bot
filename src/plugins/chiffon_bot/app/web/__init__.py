@@ -129,6 +129,97 @@ def _register_management(alias):
             headers={"Authorization": f"Bearer {linked.key}"}, json=body if method == "POST" else None)
         if response.status_code >= 400:
             raise HTTPException(response.status_code, response.json().get("detail", "操作失败"))
-        return response.json()
+        data = response.json()
+        if method == "POST":
+            from src.plugins.management import schedule_snapshot_sync
 
+            schedule_snapshot_sync("aliases", delay=0.5)
+        return data
+
+    async def build_snapshots(scope: str | None = None) -> list[dict]:
+        alias = active_portal()
+        if alias is None:
+            return []
+        from arcade_helper.aliases import AliasService
+        from arcade_helper.storage.tortoise.catalog_models import CatalogImport, GameSong
+
+        items: list[dict] = []
+        try:
+            games = sorted(set(await GameSong.filter(active=True).values_list("game_code", flat=True)))
+            items.append({"module": "aliases", "resource_key": "games", "payload": games})
+        except Exception as exc:
+            logger.debug(f"Aliases games snapshot skipped: {type(exc).__name__}")
+
+        try:
+            rows = await CatalogImport.filter(provider="arcade_songs").values(
+                "id", "provider", "namespace", "game_code", "sync_version", "report", "updated_at"
+            )
+            serialized_imports = []
+            for row in rows:
+                report = row.pop("report") or {}
+                row["pending"] = len(report.get("pending", []))
+                row["available"] = report.get("available_song_count", 0)
+                row["outcome"] = report.get("outcome", "complete")
+                if row.get("updated_at") is not None and hasattr(row["updated_at"], "isoformat"):
+                    row["updated_at"] = row["updated_at"].isoformat()
+                serialized_imports.append(row)
+            items.append({"module": "aliases", "resource_key": "imports", "payload": serialized_imports})
+        except Exception as exc:
+            logger.debug(f"Aliases imports snapshot skipped: {type(exc).__name__}")
+
+        try:
+            class _SnapshotPolicy:
+                def is_reviewer(self, _actor_id: int) -> bool:
+                    return True
+
+                def is_admin(self, _actor_id: int) -> bool:
+                    return True
+
+                def can_view_all(self, _actor_id: int) -> bool:
+                    return True
+
+            old = alias.client.data.aliases
+            service = AliasService(
+                alias.client.identities,
+                policy=_SnapshotPolicy(),
+                daily_limit=old.daily_limit,
+                pending_limit=old.pending_limit,
+            )
+            review_page = await service.list_requests(
+                actor_id=0, status="pending", after_id=0, limit=30, include_details=False
+            )
+            sanitized_items = [
+                {**item, "can_withdraw": False} if isinstance(item, dict) else item
+                for item in (review_page.get("items") or ())
+            ]
+            items.append(
+                {
+                    "module": "aliases",
+                    "resource_key": "requests:review:pending",
+                    "payload": {**review_page, "items": sanitized_items},
+                }
+            )
+            cand_rows = await service.list_candidates(actor_id=0, after_id=0, limit=30)
+            metadata = await alias.songs([sid for row in cand_rows for sid in row["song_ids"]])
+            for row in cand_rows:
+                row["songs"] = [metadata.get(sid) for sid in row["song_ids"]]
+                row["stale"] = {str(s["id"]): s["version"] for s in row["songs"] if s} != row["target_versions"]
+            items.append(
+                {
+                    "module": "aliases",
+                    "resource_key": "candidates:0",
+                    "payload": {
+                        "items": cand_rows,
+                        "next_cursor": cand_rows[-1]["id"] if cand_rows else 0,
+                        "has_more": len(cand_rows) == 30,
+                    },
+                }
+            )
+        except Exception as exc:
+            logger.debug(f"Aliases review/candidates snapshot skipped: {type(exc).__name__}")
+        return items
+
+    from src.plugins.management import snapshot_sync
+
+    snapshot_sync.register_provider("aliases", build_snapshots)
     management.register(Module("aliases", "别名审批", "chiffon_bot", dispatch, authorize))

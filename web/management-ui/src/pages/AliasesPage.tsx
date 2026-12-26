@@ -30,7 +30,8 @@ import {
   SearchOutlined,
   TagsOutlined,
 } from "@ant-design/icons";
-import { apiRequest } from "../api/client";
+import { apiRequest, type DataSourceMeta } from "../api/client";
+import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 
 const { Text, Paragraph } = Typography;
 
@@ -135,6 +136,7 @@ export const AliasesPage: React.FC = () => {
   const [me, setMe] = useState<any>(null);
   const [games, setGames] = useState<string[]>([]);
   const [initLoading, setInitLoading] = useState(true);
+  const [snapshotMeta, setSnapshotMeta] = useState<DataSourceMeta | null>(null);
 
   // Search & song detail
   const [searchGame, setSearchGame] = useState("");
@@ -197,12 +199,16 @@ export const AliasesPage: React.FC = () => {
   const [actionBusy, setActionBusy] = useState(false);
 
   const aliasApi = useCallback(
-    <T = any,>(path: string, body?: unknown) => apiRequest<T>(`aliases/${path}`, body),
+    <T = any,>(
+      path: string,
+      body?: unknown,
+      options?: { forceRefresh?: boolean; onMeta?: (meta: DataSourceMeta) => void },
+    ) => apiRequest<T>(`aliases/${path}`, body, options),
     [],
   );
 
   const loadRequests = useCallback(
-    async (kind: "my" | "review", more = false) => {
+    async (kind: "my" | "review", more = false, forceRefresh = false) => {
       const isMy = kind === "my";
       const statusVal = isMy ? myStatus : reviewStatus;
       const afterVal = more ? (isMy ? myCursor : reviewCursor) : 0;
@@ -215,6 +221,8 @@ export const AliasesPage: React.FC = () => {
             status: statusVal,
             after: String(afterVal),
           })}`,
+          undefined,
+          isMy ? undefined : { forceRefresh, onMeta: setSnapshotMeta },
         );
         if (isMy) {
           setMyList((prev) => (more ? [...prev, ...(data.items || [])] : data.items || []));
@@ -236,11 +244,13 @@ export const AliasesPage: React.FC = () => {
   );
 
   const loadCandidates = useCallback(
-    async (more = false) => {
+    async (more = false, forceRefresh = false) => {
       setCandidateLoading(true);
       try {
         const data = await aliasApi<any>(
           `candidates?after=${more ? candidateCursor : 0}`,
+          undefined,
+          { forceRefresh, onMeta: setSnapshotMeta },
         );
         setCandidates((prev) => (more ? [...prev, ...(data.items || [])] : data.items || []));
         setCandidateCursor(data.next_cursor || 0);
@@ -254,10 +264,14 @@ export const AliasesPage: React.FC = () => {
     [aliasApi, candidateCursor, message],
   );
 
-  const loadImports = useCallback(async () => {
-    try {
-      const rows = await aliasApi<any[]>("imports");
-      setImports(Array.isArray(rows) ? rows : []);
+  const loadImports = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const rows = await aliasApi<any[]>("imports", undefined, {
+          forceRefresh,
+          onMeta: setSnapshotMeta,
+        });
+        setImports(Array.isArray(rows) ? rows : []);
     } catch (err: any) {
       message.error(err.message);
     }
@@ -624,7 +638,7 @@ export const AliasesPage: React.FC = () => {
     <Spin spinning={initLoading}>
       <Card
         title={
-          <Space>
+          <Space wrap>
             <TagsOutlined />
             <span>曲库别名审批工作台</span>
             {me ? (
@@ -635,6 +649,7 @@ export const AliasesPage: React.FC = () => {
             ) : null}
           </Space>
         }
+        extra={<SnapshotStatusTag meta={snapshotMeta} />}
       >
         <Tabs
           activeKey={activeTab}
@@ -1021,7 +1036,7 @@ export const AliasesPage: React.FC = () => {
                                 <Button
                                   icon={<ReloadOutlined />}
                                   loading={reviewLoading}
-                                  onClick={() => loadRequests("review", false)}
+                                  onClick={() => loadRequests("review", false, true)}
                                 />
                               </Space>
                             }
@@ -1116,7 +1131,7 @@ export const AliasesPage: React.FC = () => {
                               <Button
                                 icon={<ReloadOutlined />}
                                 loading={candidateLoading}
-                                onClick={() => loadCandidates(false)}
+                                onClick={() => loadCandidates(false, true)}
                               />
                             </Space>
                           }
@@ -1243,7 +1258,7 @@ export const AliasesPage: React.FC = () => {
                           size="small"
                           title="来源数据集待定记录映射"
                           extra={
-                            <Button icon={<ReloadOutlined />} onClick={loadImports}>
+                            <Button icon={<ReloadOutlined />} onClick={() => loadImports(true)}>
                               刷新数据集
                             </Button>
                           }

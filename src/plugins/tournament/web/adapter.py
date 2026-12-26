@@ -1239,6 +1239,9 @@ _POST_ROUTES = {
 }
 
 
+_READONLY_POST_ROUTES = frozenset({"test-rule", "score-preview", "sync-preview"})
+
+
 async def dispatch(member, method: str, path: str, query, body):
     actor = await _actor(member)
     try:
@@ -1252,7 +1255,17 @@ async def dispatch(member, method: str, path: str, query, body):
         if method == "GET" and path in _GET_ROUTES:
             return await _GET_ROUTES[path](actor, query, body)
         if method == "POST" and path in _POST_ROUTES:
-            return await _POST_ROUTES[path](actor, query, body)
+            result = await _POST_ROUTES[path](actor, query, body)
+            if path not in _READONLY_POST_ROUTES:
+                from src.plugins.management import schedule_snapshot_sync
+
+                event_id = None
+                if isinstance(body, dict) and body.get("id") is not None:
+                    event_id = str(body["id"])
+                elif isinstance(result, dict) and result.get("id") is not None:
+                    event_id = str(result["id"])
+                schedule_snapshot_sync("tournament", event_id, delay=0.5)
+            return result
         if path in _GET_ROUTES or path in _POST_ROUTES:
             raise HTTPException(405, "操作方式不正确")
         raise HTTPException(404, "接口不存在")
@@ -1273,6 +1286,141 @@ async def dispatch(member, method: str, path: str, query, body):
         raise HTTPException(400, exc.message) from exc
     except TournamentError as exc:
         raise HTTPException(400, exc.message) from exc
+
+
+async def access_provider(member) -> dict[str, Any]:
+    runtime = get_runtime()
+    actor = await _actor(member)
+    can_view = await member_has_capability(
+        member, "tournament.view", "tournament.admin"
+    )
+    can_create = await runtime.permission_service.can_create_tournament(actor)
+    events_access: dict[str, list[str]] = {}
+    async with runtime.session_factory() as session:
+        repo = TournamentRepository(session)
+        events = await repo.list_events()
+        perms_by_event: dict[int, frozenset[TournamentPerm]] = {}
+        candidate_groups: set[str] = set()
+        for event in events:
+            permissions = await runtime.permission_service.get_member_permissions(
+                session, actor, event.id
+            )
+            perms_by_event[event.id] = permissions
+            if (
+                can_view
+                and not actor.is_superuser
+                and not permissions
+                and not actor.matches_user(event.created_by)
+                and event.status != "draft"
+                and event.visibility_mode == "groups"
+                and event.allowed_group_ids
+            ):
+                candidate_groups.update(str(g) for g in event.allowed_group_ids if g)
+
+        check_actor = actor
+        if candidate_groups:
+            matched_groups = await _resolve_member_group_ids(member, candidate_groups)
+            if matched_groups:
+                check_actor = replace(actor, member_group_ids=matched_groups)
+
+        for event in events:
+            permissions = perms_by_event[event.id]
+            if (
+                not actor.is_superuser
+                and not permissions
+                and not actor.matches_user(event.created_by)
+                and not (
+                    can_view
+                    and runtime.permission_service.can_view_tournament(
+                        event, check_actor, permissions
+                    )
+                )
+            ):
+                continue
+            events_access[str(event.id)] = sorted(p.value for p in permissions)
+    return {"can_create": can_create, "events": events_access}
+
+
+async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
+    runtime = get_runtime()
+    items: list[dict[str, Any]] = []
+    if scope is None:
+        items.append(
+            {
+                "module": "tournament",
+                "resource_key": "rules-schema",
+                "payload": RuleSpec.model_json_schema(),
+            }
+        )
+
+    async with runtime.session_factory() as session:
+        events = await TournamentRepository(session).list_events()
+
+    groups: list[dict[str, Any]] = []
+    try:
+        from src.plugins.management.permissions_adapter import _list_bot_groups
+
+        groups = await _list_bot_groups()
+    except Exception:
+        groups = []
+
+    items.append(
+        {
+            "module": "tournament",
+            "resource_key": "list",
+            "payload": {
+                "providers": _providers(),
+                "items": [_event_payload(event, frozenset()) for event in events],
+                "groups": groups,
+            },
+        }
+    )
+
+    target_events = [
+        event
+        for event in events
+        if (scope is None and event.status != "archived")
+        or (scope is not None and str(event.id) == str(scope))
+    ]
+    system_actor = ActorContext(
+        user_id="system:snapshot",
+        is_superuser=True,
+    )
+    for event in target_events:
+        items.append(
+            {
+                "module": "tournament",
+                "resource_key": f"detail:{event.id}",
+                "payload": {
+                    **_event_payload(event, frozenset()),
+                    "rule_spec": dict(event.rule_spec or {}),
+                    "role_presets": _role_presets(),
+                    "providers": _providers(),
+                },
+            }
+        )
+        try:
+            rule = RuleSpec.model_validate(event.rule_spec)
+        except ValidationError:
+            continue
+        for board in rule.leaderboards:
+            try:
+                rows = await runtime.tournaments.get_leaderboard(
+                    system_actor, event.id, board.leaderboard_id
+                )
+            except Exception:
+                continue
+            items.append(
+                {
+                    "module": "tournament",
+                    "resource_key": f"leaderboard:{event.id}:{board.leaderboard_id}",
+                    "payload": {
+                        "leaderboard": _wire(board),
+                        "rows": _wire(rows),
+                    },
+                }
+            )
+    return items
 
 
 async def authorize(member) -> bool:
@@ -1301,12 +1449,16 @@ async def authorize(member) -> bool:
 
 
 def register() -> None:
+    from src.plugins.management import snapshot_sync
+
+    snapshot_sync.register_provider("tournament", build_snapshots)
     module = Module(
         id="tournament",
         title="赛事管理",
         plugin="tournament",
         dispatch=dispatch,
         authorize=authorize,
+        access_provider=access_provider,
     )
     if "tournament" in portal.modules:
         portal.modules["tournament"] = module

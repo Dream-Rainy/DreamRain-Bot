@@ -39,8 +39,10 @@ class ManagementUplink:
         reconnect_min: float = 1.0,
         reconnect_max: float = 30.0,
         heartbeat_interval: float = 25.0,
+        pong_timeout: float = 15.0,
         event_timeout: float = 10.0,
         connector=None,
+        on_connected=None,
     ):
         self.portal = portal
         self.url = build_uplink_url(relay_url)
@@ -48,8 +50,10 @@ class ManagementUplink:
         self.reconnect_min = reconnect_min
         self.reconnect_max = reconnect_max
         self.heartbeat_interval = heartbeat_interval
+        self.pong_timeout = pong_timeout
         self.event_timeout = event_timeout
         self._connector = connector or websockets.connect
+        self._on_connected = on_connected
         self._ws = None
         self._ready = False
         self._closed = False
@@ -57,6 +61,7 @@ class ManagementUplink:
         self._send_lock = asyncio.Lock()
         self._pending_events: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._rpc_tasks: set[asyncio.Task] = set()
+        self._bg_tasks: set[asyncio.Task] = set()
 
     @property
     def connected(self) -> bool:
@@ -115,6 +120,7 @@ class ManagementUplink:
         self._ws = websocket
         self._ready = False
         heartbeat_task: asyncio.Task | None = None
+        pong_event = asyncio.Event()
         hello_received = False
         try:
             while True:
@@ -131,9 +137,18 @@ class ManagementUplink:
                     hello_received = True
                     if heartbeat_task is None or heartbeat_task.done():
                         heartbeat_task = asyncio.create_task(
-                            self._heartbeat(websocket),
+                            self._heartbeat(websocket, pong_event),
                             name="management-uplink-heartbeat",
                         )
+                    if callable(self._on_connected):
+                        bg = asyncio.create_task(
+                            self._run_on_connected(),
+                            name="management-uplink-on-connected",
+                        )
+                        self._bg_tasks.add(bg)
+                        bg.add_done_callback(self._bg_tasks.discard)
+                elif frame_type == "pong":
+                    pong_event.set()
                 elif frame_type == "rpc":
                     task = asyncio.create_task(self._handle_rpc(websocket, frame))
                     self._rpc_tasks.add(task)
@@ -162,15 +177,40 @@ class ManagementUplink:
                 task.cancel()
             if rpc_tasks:
                 await asyncio.gather(*rpc_tasks, return_exceptions=True)
+            bg_tasks = list(self._bg_tasks)
+            self._bg_tasks.clear()
+            for task in bg_tasks:
+                task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
         return hello_received
 
-    async def _heartbeat(self, websocket) -> None:
+    async def _run_on_connected(self) -> None:
+        if not callable(self._on_connected):
+            return
+        try:
+            result = self._on_connected()
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"Management uplink on_connected hook failed: {type(exc).__name__}")
+
+    async def _heartbeat(self, websocket, pong_event: asyncio.Event) -> None:
         try:
             while self._ws is websocket:
                 await asyncio.sleep(self.heartbeat_interval)
                 if self._ws is not websocket or not self._ready:
                     return
+                pong_event.clear()
                 await self._send_frame(websocket, {"type": "ping"})
+                try:
+                    await asyncio.wait_for(pong_event.wait(), timeout=self.pong_timeout)
+                except asyncio.TimeoutError:
+                    logger.warning("Management uplink heartbeat pong timed out; closing connection")
+                    await self._close_socket(websocket)
+                    return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -302,6 +342,75 @@ class ManagementUplink:
             )
         except (UplinkDisconnectedError, asyncio.TimeoutError, OSError) as exc:
             logger.debug(f"Management permission invalidation was not delivered: {type(exc).__name__}")
+
+    async def push_snapshots(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        timeout: float = 10.0,
+        max_batch_bytes: int = 420_000,
+    ) -> bool:
+        if not items or not self.connected:
+            return False
+        batches: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        current_bytes = 64
+        for item in items:
+            encoded = json.dumps(item, ensure_ascii=False).encode("utf-8")
+            size = len(encoded) + 2
+            if size > max_batch_bytes:
+                logger.warning(
+                    "Management snapshot skipped because payload exceeds frame limit: "
+                    f"{item.get('module')}:{item.get('resource_key')} ({size} bytes)"
+                )
+                continue
+            if current and current_bytes + size > max_batch_bytes:
+                batches.append(current)
+                current = [item]
+                current_bytes = 64 + size
+            else:
+                current.append(item)
+                current_bytes += size
+        if current:
+            batches.append(current)
+
+        ok = True
+        for batch in batches:
+            try:
+                ack = await self.send_event(
+                    "snapshot.upsert",
+                    {"items": batch},
+                    timeout=timeout,
+                )
+                ok = ok and bool(ack.get("ok"))
+            except (UplinkDisconnectedError, asyncio.TimeoutError, OSError) as exc:
+                logger.debug(f"Management snapshot push failed: {type(exc).__name__}")
+                return False
+        return ok
+
+    async def invalidate_snapshots(
+        self,
+        *,
+        module: str | None = None,
+        resource_keys: list[str] | None = None,
+        prefix: str | None = None,
+        timeout: float = 5.0,
+    ) -> bool:
+        if not self.connected:
+            return False
+        payload: dict[str, Any] = {}
+        if module is not None:
+            payload["module"] = module
+        if resource_keys is not None:
+            payload["resource_keys"] = resource_keys
+        if prefix is not None:
+            payload["prefix"] = prefix
+        try:
+            ack = await self.send_event("snapshot.invalidate", payload, timeout=timeout)
+            return bool(ack.get("ok"))
+        except (UplinkDisconnectedError, asyncio.TimeoutError, OSError) as exc:
+            logger.debug(f"Management snapshot invalidation failed: {type(exc).__name__}")
+            return False
 
     async def close(self) -> None:
         self._closed = True

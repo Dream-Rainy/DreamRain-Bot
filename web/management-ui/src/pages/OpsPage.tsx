@@ -33,7 +33,8 @@ import {
   ThunderboltOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { apiRequest, copyText, shortUuid } from "../api/client";
+import { apiRequest, copyText, type DataSourceMeta, shortUuid } from "../api/client";
+import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
 
 const { Text, Paragraph } = Typography;
@@ -46,6 +47,7 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
   const { message } = AntdApp.useApp();
   const [activeTab, setActiveTab] = useState("openid");
   const [busyKey, setBusyKey] = useState("");
+  const [snapshotMeta, setSnapshotMeta] = useState<Record<string, DataSourceMeta | null>>({});
 
   // ── 1. OpenID ops ─────────────────────────────────────────────
   const [openIdOps, setOpenIdOps] = useState<any>(null);
@@ -77,61 +79,84 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
   const [removeTarget, setRemoveTarget] = useState("");
   const [removePreview, setRemovePreview] = useState<any>(null);
 
-  const loadOpenId = useCallback(async () => {
-    setOpenIdLoading(true);
-    try {
-      const data = await apiRequest<any>("ops/openid/overview");
-      setOpenIdOps(data);
-    } catch (err: any) {
-      message.error(err.message);
-    } finally {
-      setOpenIdLoading(false);
-    }
-  }, [message]);
+  const loadOpenId = useCallback(
+    async (forceRefresh = false) => {
+      setOpenIdLoading(true);
+      try {
+        const data = await apiRequest<any>("ops/openid/overview", undefined, {
+          forceRefresh,
+          onMeta: (m) => setSnapshotMeta((prev) => ({ ...prev, openid: m })),
+        });
+        setOpenIdOps(data);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setOpenIdLoading(false);
+      }
+    },
+    [message],
+  );
 
-  const loadMaint = useCallback(async () => {
-    setMaintLoading(true);
-    try {
-      const data = await apiRequest<any>("ops/maintenance/status");
-      setMaintData(data);
-    } catch (err: any) {
-      message.error(err.message);
-    } finally {
-      setMaintLoading(false);
-    }
-  }, [message]);
+  const loadMaint = useCallback(
+    async (forceRefresh = false) => {
+      setMaintLoading(true);
+      try {
+        const data = await apiRequest<any>("ops/maintenance/status", undefined, {
+          forceRefresh,
+          onMeta: (m) => setSnapshotMeta((prev) => ({ ...prev, maintenance: m })),
+        });
+        setMaintData(data);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setMaintLoading(false);
+      }
+    },
+    [message],
+  );
 
-  const loadPriconne = useCallback(async () => {
-    setPcrLoading(true);
-    try {
-      const data = await apiRequest<any>("ops/priconne/status");
-      setPcrStatus(data);
-    } catch (err: any) {
-      message.error(err.message);
-    } finally {
-      setPcrLoading(false);
-    }
-  }, [message]);
+  const loadPriconne = useCallback(
+    async (forceRefresh = false) => {
+      setPcrLoading(true);
+      try {
+        const data = await apiRequest<any>("ops/priconne/status", undefined, {
+          forceRefresh,
+          onMeta: (m) => setSnapshotMeta((prev) => ({ ...prev, priconne: m })),
+        });
+        setPcrStatus(data);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setPcrLoading(false);
+      }
+    },
+    [message],
+  );
 
-  const loadArena = useCallback(async () => {
-    setArenaLoading(true);
-    try {
-      const data = await apiRequest<any>("ops/arena/status");
-      setArenaStatus(data);
-    } catch (err: any) {
-      message.error(err.message);
-    } finally {
-      setArenaLoading(false);
-    }
-  }, [message]);
+  const loadArena = useCallback(
+    async (forceRefresh = false) => {
+      setArenaLoading(true);
+      try {
+        const data = await apiRequest<any>("ops/arena/status", undefined, {
+          forceRefresh,
+          onMeta: (m) => setSnapshotMeta((prev) => ({ ...prev, arena: m })),
+        });
+        setArenaStatus(data);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setArenaLoading(false);
+      }
+    },
+    [message],
+  );
 
   useEffect(() => {
-    if (!profile.bot_online) return;
     if (activeTab === "openid") loadOpenId();
     else if (activeTab === "maintenance") loadMaint();
     else if (activeTab === "priconne") loadPriconne();
     else if (activeTab === "arena") loadArena();
-  }, [activeTab, profile.bot_online, loadOpenId, loadMaint, loadPriconne, loadArena]);
+  }, [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena]);
 
   const runAction = async (
     key: string,
@@ -182,14 +207,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                 <Card
                   title="已核验群投递路由（/openid route）"
                   extra={
-                    <Button
-                      size="small"
-                      icon={<ReloadOutlined />}
-                      loading={openIdLoading}
-                      onClick={loadOpenId}
-                    >
-                      刷新
-                    </Button>
+                    <Space size={6}>
+                      <SnapshotStatusTag meta={snapshotMeta.openid ?? null} />
+                      <Button
+                        size="small"
+                        icon={<ReloadOutlined />}
+                        loading={openIdLoading}
+                        onClick={() => loadOpenId(true)}
+                      >
+                        刷新
+                      </Button>
+                    </Space>
                   }
                 >
                   <Table
@@ -474,14 +502,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                     title="音游曲库同步与图片缓存"
                     loading={maintLoading && !maintData}
                     extra={
-                      <Button
-                        size="small"
-                        icon={<ReloadOutlined />}
-                        loading={maintLoading}
-                        onClick={loadMaint}
-                      >
-                        刷新状态
-                      </Button>
+                      <Space size={6}>
+                        <SnapshotStatusTag meta={snapshotMeta.maintenance ?? null} />
+                        <Button
+                          size="small"
+                          icon={<ReloadOutlined />}
+                          loading={maintLoading}
+                          onClick={() => loadMaint(true)}
+                        >
+                          刷新状态
+                        </Button>
+                      </Space>
                     }
                   >
                     <Space direction="vertical" size={14} style={{ width: "100%" }}>
@@ -574,14 +605,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                       title="旧登录入口过码模式（自动报刀过码）"
                       loading={pcrLoading && !pcrStatus}
                       extra={
-                        <Button
-                          size="small"
-                          icon={<ReloadOutlined />}
-                          loading={pcrLoading}
-                          onClick={loadPriconne}
-                        >
-                          刷新
-                        </Button>
+                        <Space size={6}>
+                          <SnapshotStatusTag meta={snapshotMeta.priconne ?? null} />
+                          <Button
+                            size="small"
+                            icon={<ReloadOutlined />}
+                            loading={pcrLoading}
+                            onClick={() => loadPriconne(true)}
+                          >
+                            刷新
+                          </Button>
+                        </Space>
                       }
                     >
                       <Space direction="vertical" size={12} style={{ width: "100%" }}>
@@ -807,14 +841,17 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
                   title="竞技场实时负载与上线提醒时段"
                   loading={arenaLoading && !arenaStatus}
                   extra={
-                    <Button
-                      size="small"
-                      icon={<ReloadOutlined />}
-                      loading={arenaLoading}
-                      onClick={loadArena}
-                    >
-                      刷新
-                    </Button>
+                    <Space size={6}>
+                      <SnapshotStatusTag meta={snapshotMeta.arena ?? null} />
+                      <Button
+                        size="small"
+                        icon={<ReloadOutlined />}
+                        loading={arenaLoading}
+                        onClick={() => loadArena(true)}
+                      >
+                        刷新
+                      </Button>
+                    </Space>
                   }
                 >
                   <Row gutter={[16, 16]}>

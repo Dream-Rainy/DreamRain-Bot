@@ -33,7 +33,8 @@ import {
   SettingOutlined,
   TeamOutlined,
 } from "@ant-design/icons";
-import { apiRequest, formatDateTime, formatNumber } from "../api/client";
+import { apiRequest, type DataSourceMeta, formatDateTime, formatNumber } from "../api/client";
+import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import { useThemeMode } from "../theme";
 import type { GroupEntry, Profile } from "../types";
 
@@ -118,6 +119,7 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState<string>("");
   const [refreshedAt, setRefreshedAt] = useState<string>("");
+  const [snapshotMeta, setSnapshotMeta] = useState<DataSourceMeta | null>(null);
   const canManualOverride = Boolean(
     profile.admin ||
       profile.capabilities.includes("clanbattle.manage") ||
@@ -146,24 +148,31 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   const [corrPreviewing, setCorrPreviewing] = useState(false);
   const [corrSaving, setCorrSaving] = useState(false);
 
-  const loadGroups = useCallback(async () => {
-    setGroupsLoading(true);
-    try {
-      const res = await apiRequest<{ groups?: GroupEntry[] }>("clanbattle/groups");
-      const next = Array.isArray(res?.groups) ? res.groups : [];
-      setGroups(next);
-      setGroupId((current) => {
-        if (current && (next.some((g) => String(g.id) === current) || showManualInput)) {
-          return current;
-        }
-        return next[0]?.id ? String(next[0].id) : current;
-      });
-    } catch {
-      // Keep profile-seeded groups if the refresh call fails.
-    } finally {
-      setGroupsLoading(false);
-    }
-  }, [showManualInput]);
+  const loadGroups = useCallback(
+    async (forceRefresh = false) => {
+      setGroupsLoading(true);
+      try {
+        const res = await apiRequest<{ groups?: GroupEntry[] }>(
+          "clanbattle/groups",
+          undefined,
+          { forceRefresh },
+        );
+        const next = Array.isArray(res?.groups) ? res.groups : [];
+        setGroups(next);
+        setGroupId((current) => {
+          if (current && (next.some((g) => String(g.id) === current) || showManualInput)) {
+            return current;
+          }
+          return next[0]?.id ? String(next[0].id) : current;
+        });
+      } catch {
+        // Keep profile-seeded groups if the refresh call fails.
+      } finally {
+        setGroupsLoading(false);
+      }
+    },
+    [showManualInput],
+  );
 
   useEffect(() => {
     loadGroups();
@@ -192,32 +201,38 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
     [groupId, offset],
   );
 
-  const load = useCallback(async () => {
-    if (!groupId.trim()) return;
-    setLoading(true);
-    setError("");
-    try {
-      const activeFilters = view === "people" || view === "records" ? filters : undefined;
-      const res = await apiRequest<any>(buildQuery(view, activeFilters));
-      setData(res);
-      if (view === "settings" && res.settings) {
-        setSettingsDraft({
-          broadcast: Boolean(res.settings.broadcast),
-          rankline: Boolean(res.settings.rankline),
+  const load = useCallback(
+    async (forceRefresh = false) => {
+      if (!groupId.trim()) return;
+      setLoading(true);
+      setError("");
+      try {
+        const activeFilters = view === "people" || view === "records" ? filters : undefined;
+        const res = await apiRequest<any>(buildQuery(view, activeFilters), undefined, {
+          forceRefresh,
+          onMeta: setSnapshotMeta,
         });
+        setData(res);
+        if (view === "settings" && res.settings) {
+          setSettingsDraft({
+            broadcast: Boolean(res.settings.broadcast),
+            rankline: Boolean(res.settings.rankline),
+          });
+        }
+        setRefreshedAt(
+          new Date().toLocaleTimeString("zh-CN", {
+            timeZone: "Asia/Shanghai",
+            hour12: false,
+          }),
+        );
+      } catch (err: any) {
+        setError(err.message || "加载失败");
+      } finally {
+        setLoading(false);
       }
-      setRefreshedAt(
-        new Date().toLocaleTimeString("zh-CN", {
-          timeZone: "Asia/Shanghai",
-          hour12: false,
-        }),
-      );
-    } catch (err: any) {
-      setError(err.message || "加载失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [groupId, view, filters, buildQuery]);
+    },
+    [groupId, view, filters, buildQuery],
+  );
 
   useEffect(() => {
     load();
@@ -1148,15 +1163,16 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
                     : "成员 · 只读"}
               </Tag>
             ) : null}
-            {refreshedAt ? (
+            <SnapshotStatusTag meta={snapshotMeta} />
+            {!snapshotMeta?.source && refreshedAt ? (
               <Badge status="success" text={`已刷新 ${refreshedAt}`} />
             ) : null}
             <Button
               icon={<ReloadOutlined />}
               loading={loading || groupsLoading}
               onClick={() => {
-                loadGroups();
-                load();
+                loadGroups(true);
+                load(true);
               }}
             >
               刷新

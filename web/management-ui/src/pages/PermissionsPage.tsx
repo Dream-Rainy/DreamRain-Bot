@@ -26,7 +26,8 @@ import {
   TeamOutlined,
   UserOutlined,
 } from "@ant-design/icons";
-import { apiRequest, formatDateTime, shortUuid } from "../api/client";
+import { apiRequest, type DataSourceMeta, formatDateTime, shortUuid } from "../api/client";
+import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
 
 const { Text } = Typography;
@@ -56,6 +57,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
   const [activeTab, setActiveTab] = useState("capabilities");
   const [capScope, setCapScope] = useState<"user" | "group">("group");
   const [overview, setOverview] = useState<any>(null);
+  const [snapshotMeta, setSnapshotMeta] = useState<DataSourceMeta | null>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string>("");
@@ -66,17 +68,23 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
   const [blackForm] = Form.useForm();
   const [whiteForm] = Form.useForm();
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await apiRequest<any>("permissions/overview");
-      setOverview(data);
-    } catch (err: any) {
-      message.error(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [message]);
+  const loadOverview = useCallback(
+    async (forceRefresh = false) => {
+      setLoading(true);
+      try {
+        const data = await apiRequest<any>("permissions/overview", undefined, {
+          forceRefresh,
+          onMeta: setSnapshotMeta,
+        });
+        setOverview(data);
+      } catch (err: any) {
+        message.error(err.message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [message],
+  );
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -239,13 +247,16 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
         </Space>
       }
       extra={
-        <Button
-          icon={<ReloadOutlined />}
-          loading={loading}
-          onClick={() => (activeTab === "users" ? loadUsers() : loadOverview())}
-        >
-          刷新数据
-        </Button>
+        <Space>
+          {activeTab !== "users" ? <SnapshotStatusTag meta={snapshotMeta} /> : null}
+          <Button
+            icon={<ReloadOutlined />}
+            loading={loading}
+            onClick={() => (activeTab === "users" ? loadUsers() : loadOverview(true))}
+          >
+            刷新数据
+          </Button>
+        </Space>
       }
     >
       <Tabs

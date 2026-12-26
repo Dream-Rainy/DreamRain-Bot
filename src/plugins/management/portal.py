@@ -26,6 +26,7 @@ class Module:
     dispatch: object
     authorize: object
     groups_provider: object = None
+    access_provider: object = None
 
 
 async def _is_member_in_group(
@@ -360,6 +361,13 @@ class Portal:
                 "modules": modules,
                 "clanbattle_groups": clanbattle_groups,
             }
+            tournament_module = self.modules.get("tournament")
+            if (
+                "tournament" in modules
+                and tournament_module is not None
+                and tournament_module.access_provider is not None
+            ):
+                result["tournament_access"] = await tournament_module.access_provider(member)
             if resolved_legacy_qq:
                 result["legacy_qq"] = resolved_legacy_qq
             return result

@@ -20,12 +20,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .db import (
     ManagementDatabase,
     WebChallenge,
+    WebDataSnapshot,
     WebIdentityBinding,
     WebPermissionCache,
     WebSession,
     WebUser,
     _as_utc,
     utcnow,
+)
+from .snapshots import (
+    get_snapshot,
+    invalidate_snapshots,
+    resolve_snapshot_target,
+    upsert_snapshots,
 )
 from .security import (
     RateLimiter,
@@ -106,13 +113,26 @@ def _normalize_permissions(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(clanbattle_groups, list):
         clanbattle_groups = []
 
-    return {
+    normalized: dict[str, Any] = {
         "is_superuser": bool(raw.get("is_superuser")),
         "blocked": bool(raw.get("blocked")),
         "capabilities": capabilities,
         "modules": normalized_modules,
         "clanbattle_groups": clanbattle_groups,
     }
+    raw_tournament_access = raw.get("tournament_access")
+    if isinstance(raw_tournament_access, dict):
+        raw_events = raw_tournament_access.get("events")
+        events: dict[str, list[str]] = {}
+        if isinstance(raw_events, dict):
+            for key, perms in raw_events.items():
+                if isinstance(perms, list):
+                    events[str(key)] = [str(item) for item in perms if isinstance(item, str)]
+        normalized["tournament_access"] = {
+            "can_create": bool(raw_tournament_access.get("can_create")),
+            "events": events,
+        }
+    return normalized
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -174,6 +194,7 @@ def attach_management(
     static_dir: Path | None = None,
     session_ttl_seconds: int = 7 * 86400,
     permission_cache_ttl: int = 60,
+    offline_permission_max_age: int = 86400,
     uplink_hub: UplinkHub | None = None,
 ) -> FastAPI:
     expected_origin = public_url.rstrip("/")
@@ -309,17 +330,23 @@ def attach_management(
         *,
         force_refresh: bool = False,
         allow_offline_fallback: bool = False,
+        max_offline_age: int | None = None,
     ) -> tuple[dict[str, Any], bool, bool]:
         now = utcnow()
         cached_snapshot: dict[str, Any] | None = None
+        cached_age_seconds: float | None = None
         async with db.session() as session:
             cached = await session.get(WebPermissionCache, binding.subject_uuid)
             if cached is not None:
                 cached_snapshot = _parse_json_object(cached.snapshot_json)
+                cached_refreshed = _as_utc(cached.refreshed_at)
+                if cached_refreshed is not None:
+                    cached_age_seconds = (now - cached_refreshed).total_seconds()
                 fresh = (
                     cached_snapshot is not None
                     and not cached.stale
-                    and (now - _as_utc(cached.refreshed_at)).total_seconds() < permission_cache_ttl
+                    and cached_age_seconds is not None
+                    and cached_age_seconds < permission_cache_ttl
                 )
                 if fresh and not force_refresh:
                     return cached_snapshot, False, hub.connected
@@ -333,16 +360,30 @@ def attach_management(
         }
         try:
             status, data = await hub.call_rpc("auth.resolve_permissions", payload)
-        except UplinkOfflineError:
+        except (UplinkOfflineError, HTTPException) as exc:
+            is_transient = isinstance(exc, UplinkOfflineError) or exc.status_code in {503, 504}
+            if not is_transient:
+                raise
             if not allow_offline_fallback:
-                raise HTTPException(503, "Bot 当前离线，请稍后重试")
-            if cached_snapshot is not None:
+                if isinstance(exc, UplinkOfflineError):
+                    raise HTTPException(503, "Bot 当前离线，请稍后重试")
+                raise
+            within_offline_limit = (
+                cached_snapshot is not None
+                and (
+                    max_offline_age is None
+                    or (cached_age_seconds is not None and cached_age_seconds <= max_offline_age)
+                )
+            )
+            if within_offline_limit:
                 async with db.session() as session:
                     row = await session.get(WebPermissionCache, binding.subject_uuid)
                     if row is not None:
                         row.stale = True
                         await session.commit()
                 return cached_snapshot, True, False
+            if max_offline_age is not None:
+                raise HTTPException(503, "Bot 当前离线，请稍后重试")
             return _empty_permissions(), True, False
 
         if status != 200 or not isinstance(data, dict):
@@ -1055,11 +1096,41 @@ def attach_management(
             await session.commit()
         return {"ok": True}
 
+    async def handle_snapshot_upsert(payload: dict[str, Any]) -> dict[str, Any]:
+        items = payload.get("items")
+        if not isinstance(items, list):
+            return {"ok": False, "detail": "快照列表格式不正确"}
+        written = await upsert_snapshots(db, items)
+        return {"ok": True, "count": written}
+
+    async def handle_snapshot_invalidate(payload: dict[str, Any]) -> dict[str, Any]:
+        module = payload.get("module")
+        resource_keys = payload.get("resource_keys")
+        prefix = payload.get("prefix")
+        if module is not None and not isinstance(module, str):
+            return {"ok": False, "detail": "模块名格式不正确"}
+        if resource_keys is not None and (
+            not isinstance(resource_keys, list)
+            or any(not isinstance(item, str) for item in resource_keys)
+        ):
+            return {"ok": False, "detail": "资源键格式不正确"}
+        if prefix is not None and not isinstance(prefix, str):
+            return {"ok": False, "detail": "前缀格式不正确"}
+        affected = await invalidate_snapshots(
+            db,
+            module=module,
+            resource_keys=resource_keys,
+            prefix=prefix,
+        )
+        return {"ok": True, "count": affected}
+
     hub.register_event_handler("bind.submit", handle_bind_submit)
     hub.register_event_handler("reset.submit", handle_reset_submit)
     hub.register_event_handler("bind.unbind", handle_bind_unbind)
     hub.register_event_handler("bind.status", handle_bind_status)
     hub.register_event_handler("permissions.invalidated", handle_permissions_invalidated)
+    hub.register_event_handler("snapshot.upsert", handle_snapshot_upsert)
+    hub.register_event_handler("snapshot.invalidate", handle_snapshot_invalidate)
 
     @app.get("/manage/api/admin/users")
     async def admin_list_users(request: Request):
@@ -1184,14 +1255,95 @@ def attach_management(
             binding = await _find_binding(session, user.id)
         if binding is None:
             raise HTTPException(403, "请先绑定 QQ 身份")
-        permissions, _, _ = await _resolve_permissions(
-            binding,
-            allow_offline_fallback=False,
-        )
+
+        query_params = dict(request.query_params)
+        force_refresh = False
+        if request.method == "GET" and "refresh" in query_params:
+            raw_refresh = str(query_params.pop("refresh", "")).strip().lower()
+            force_refresh = raw_refresh in {"1", "true", "yes"}
+
+        if request.method == "GET":
+            permissions, permissions_stale, bot_online = await _resolve_permissions(
+                binding,
+                force_refresh=force_refresh,
+                allow_offline_fallback=True,
+                max_offline_age=offline_permission_max_age,
+            )
+        else:
+            permissions, permissions_stale, bot_online = await _resolve_permissions(
+                binding,
+                force_refresh=False,
+                allow_offline_fallback=False,
+            )
         if permissions["blocked"]:
             raise HTTPException(403, "后台访问已被禁用")
         if module_id not in permissions["modules"]:
             raise HTTPException(403, "没有该模块的访问权限")
+
+        snapshot_target = (
+            resolve_snapshot_target(
+                module_id,
+                subpath,
+                query_params,
+                permissions,
+                user_label=user.display_name or user.username,
+            )
+            if request.method == "GET"
+            else None
+        )
+        cached_record = None
+        if snapshot_target is not None:
+            if permissions_stale or not bot_online:
+                if snapshot_target.direct_payload is not None:
+                    response = JSONResponse(snapshot_target.direct_payload, status_code=200)
+                    response.headers["X-Data-Source"] = "stale-snapshot"
+                    response.headers["X-Data-Stale"] = "1"
+                    if permissions_stale:
+                        response.headers["X-Permissions-Stale"] = "1"
+                    response.headers["X-Snapshot-Updated-At"] = utcnow().isoformat()
+                    return response
+                if snapshot_target.offline_payload is not None:
+                    response = JSONResponse(snapshot_target.offline_payload, status_code=200)
+                    response.headers["X-Data-Source"] = "stale-snapshot"
+                    response.headers["X-Data-Stale"] = "1"
+                    if permissions_stale:
+                        response.headers["X-Permissions-Stale"] = "1"
+                    response.headers["X-Snapshot-Updated-At"] = utcnow().isoformat()
+                    return response
+                cached_record = await get_snapshot(
+                    db, snapshot_target.module, snapshot_target.resource_key
+                )
+                if cached_record is not None:
+                    response = JSONResponse(
+                        snapshot_target.project(cached_record.payload),
+                        status_code=200,
+                    )
+                    response.headers["X-Data-Source"] = "stale-snapshot"
+                    response.headers["X-Data-Stale"] = "1"
+                    if permissions_stale:
+                        response.headers["X-Permissions-Stale"] = "1"
+                    response.headers["X-Snapshot-Updated-At"] = cached_record.updated_at.isoformat()
+                    return response
+                raise HTTPException(503, "Bot 当前离线，请稍后重试")
+
+            if snapshot_target.direct_payload is not None and not force_refresh:
+                response = JSONResponse(snapshot_target.direct_payload, status_code=200)
+                response.headers["X-Data-Source"] = "snapshot"
+                response.headers["X-Snapshot-Updated-At"] = utcnow().isoformat()
+                return response
+            cached_record = await get_snapshot(
+                db, snapshot_target.module, snapshot_target.resource_key
+            )
+            if cached_record is not None and not cached_record.stale and not force_refresh:
+                response = JSONResponse(
+                    snapshot_target.project(cached_record.payload),
+                    status_code=200,
+                )
+                response.headers["X-Data-Source"] = "snapshot"
+                response.headers["X-Snapshot-Updated-At"] = cached_record.updated_at.isoformat()
+                return response
+        elif permissions_stale:
+            raise HTTPException(503, "Bot 当前离线，请稍后重试")
 
         try:
             status, data = await hub.call_rpc(
@@ -1200,7 +1352,7 @@ def attach_management(
                     "module": module_id,
                     "method": request.method,
                     "path": subpath,
-                    "query": dict(request.query_params),
+                    "query": query_params,
                     "body": body,
                     "actor": {
                         "user_id": user.id,
@@ -1214,9 +1366,52 @@ def attach_management(
                     },
                 },
             )
-        except UplinkOfflineError:
-            raise HTTPException(503, "Bot 当前离线，请稍后重试")
-        return JSONResponse(data, status_code=status)
+        except (UplinkOfflineError, HTTPException) as exc:
+            is_transient = isinstance(exc, UplinkOfflineError) or exc.status_code in {503, 504}
+            if snapshot_target is not None and cached_record is not None and is_transient:
+                response = JSONResponse(
+                    snapshot_target.project(cached_record.payload),
+                    status_code=200,
+                )
+                response.headers["X-Data-Source"] = "stale-snapshot"
+                response.headers["X-Data-Stale"] = "1"
+                response.headers["X-Snapshot-Updated-At"] = cached_record.updated_at.isoformat()
+                return response
+            if isinstance(exc, UplinkOfflineError):
+                raise HTTPException(503, "Bot 当前离线，请稍后重试")
+            raise
+
+        if (
+            request.method == "POST"
+            and 200 <= status < 300
+            and module_id in {"clanbattle", "tournament", "permissions", "ops", "aliases"}
+            and not subpath.endswith("/preview")
+            and subpath not in {"test-rule", "score-preview", "sync-preview"}
+        ):
+            await invalidate_snapshots(db, module=module_id)
+
+        if (
+            status == 200
+            and snapshot_target is not None
+            and snapshot_target.prepare_live_cache is not None
+        ):
+            cache_payload = snapshot_target.prepare_live_cache(data)
+            if cache_payload is not None:
+                await upsert_snapshots(
+                    db,
+                    [
+                        {
+                            "module": snapshot_target.module,
+                            "resource_key": snapshot_target.resource_key,
+                            "payload": cache_payload,
+                        }
+                    ],
+                )
+        response = JSONResponse(data, status_code=status)
+        if snapshot_target is not None and status == 200:
+            response.headers["X-Data-Source"] = "live"
+            response.headers["X-Snapshot-Updated-At"] = utcnow().isoformat()
+        return response
 
     @app.websocket("/manage/internal/uplink")
     async def management_uplink(websocket: WebSocket):
@@ -1264,6 +1459,7 @@ def create_management_app(
     static_dir: Path | None = None,
     session_ttl_seconds: int = 7 * 86400,
     permission_cache_ttl: int = 60,
+    offline_permission_max_age: int = 86400,
     uplink_hub: UplinkHub | None = None,
 ) -> FastAPI:
     app = FastAPI(
@@ -1279,5 +1475,6 @@ def create_management_app(
         static_dir=static_dir,
         session_ttl_seconds=session_ttl_seconds,
         permission_cache_ttl=permission_cache_ttl,
+        offline_permission_max_age=offline_permission_max_age,
         uplink_hub=uplink_hub,
     )

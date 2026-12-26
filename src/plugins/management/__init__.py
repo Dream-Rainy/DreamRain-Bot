@@ -19,6 +19,7 @@ from . import ops_adapter, permissions_adapter, selfservice_adapter
 from .config import Config
 from .portal import Portal
 from .session import Sessions
+from .snapshot_sync import SnapshotSync
 from .uplink import ManagementUplink, UplinkDisconnectedError
 
 __plugin_meta__ = PluginMetadata(
@@ -32,6 +33,7 @@ config = get_plugin_config(Config)
 portal = Portal(Sessions(superusers=lambda: driver.config.superusers))
 bridge = None
 uplink: ManagementUplink | None = None
+snapshot_sync = SnapshotSync(lambda: uplink)
 permissions_adapter.register()
 selfservice_adapter.register()
 ops_adapter.register()
@@ -120,6 +122,29 @@ async def show_global_help(bot: Bot, event: Event):
 async def notify_permissions_invalidated(subject_uuid: str | None = None) -> None:
     if uplink is not None:
         await uplink.notify_permissions_invalidated(subject_uuid)
+
+
+def schedule_snapshot_sync(
+    module: str,
+    scope: str | None = None,
+    *,
+    delay: float | None = None,
+) -> None:
+    snapshot_sync.schedule(module, scope, delay=delay)
+
+
+async def invalidate_module_snapshots(
+    module: str,
+    resource_keys: list[str] | None = None,
+    *,
+    prefix: str | None = None,
+) -> None:
+    if uplink is not None and uplink.connected:
+        await uplink.invalidate_snapshots(
+            module=module,
+            resource_keys=resource_keys,
+            prefix=prefix,
+        )
 
 
 @command.handle()
@@ -348,14 +373,17 @@ async def ready():
             portal,
             config.management_web_relay_url,
             config.management_web_relay_token,
+            on_connected=snapshot_sync.push_all,
         )
         uplink.start()
+        snapshot_sync.start_periodic()
     logger.info("Management modules: " + ", ".join(portal.modules))
 
 
 @driver.on_shutdown
 async def close():
     global uplink
+    await snapshot_sync.close()
     await selfservice_adapter.close()
     ops_adapter.clear_confirmations()
     if uplink is not None:

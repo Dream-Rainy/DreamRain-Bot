@@ -705,6 +705,16 @@ async def _monitor_loop(bot, ev, group_id, qq_id, self_id, loop_num):
                     },
                 ):
                     await _save_run_group()
+                    try:
+                        from src.plugins.management import schedule_snapshot_sync
+
+                        schedule_snapshot_sync(
+                            "clanbattle",
+                            str(lease.room if lease else group_id),
+                            delay=1.5,
+                        )
+                    except Exception:
+                        pass
 
             except Exception as e:
                 print(traceback.format_exc())

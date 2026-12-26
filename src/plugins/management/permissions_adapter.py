@@ -517,9 +517,13 @@ def _fallback_group_legacy(target: str) -> int:
 
 async def _notify(subject_uuid: str | None) -> None:
     try:
-        from src.plugins.management import notify_permissions_invalidated
+        from src.plugins.management import (
+            notify_permissions_invalidated,
+            schedule_snapshot_sync,
+        )
 
         await notify_permissions_invalidated(subject_uuid)
+        schedule_snapshot_sync("permissions", delay=0.5)
     except Exception as exc:
         logger.debug(
             f"Management permission invalidation failed: {type(exc).__name__}"
@@ -748,9 +752,37 @@ async def dispatch(
     return {"ok": True}
 
 
-def register() -> None:
-    from src.plugins.management import portal
+async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if scope in {None, "groups"}:
+        try:
+            items.append(
+                {
+                    "module": "permissions",
+                    "resource_key": "groups",
+                    "payload": {"groups": await _list_bot_groups()},
+                }
+            )
+        except Exception as exc:
+            logger.debug(f"Permissions groups snapshot build skipped: {type(exc).__name__}")
+    if scope in {None, "overview"}:
+        try:
+            items.append(
+                {
+                    "module": "permissions",
+                    "resource_key": "overview",
+                    "payload": await _overview(),
+                }
+            )
+        except Exception as exc:
+            logger.debug(f"Permissions overview snapshot build skipped: {type(exc).__name__}")
+    return items
 
+
+def register() -> None:
+    from src.plugins.management import portal, snapshot_sync
+
+    snapshot_sync.register_provider("permissions", build_snapshots, periodic=True)
     if "permissions" in portal.modules:
         return
     portal.register(

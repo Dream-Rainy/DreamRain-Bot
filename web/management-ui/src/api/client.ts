@@ -15,12 +15,23 @@ export function setUnauthorizedHandler(fn: ((reason?: string) => void) | null) {
   unauthorizedHandler = fn;
 }
 
+export interface DataSourceMeta {
+  source: "snapshot" | "stale-snapshot" | "live" | null;
+  updatedAt: string | null;
+  stale: boolean;
+}
+
 export async function apiRequest<T = any>(
   path: string,
   body?: unknown,
-  options: { silentAuth?: boolean } = {},
+  options: {
+    silentAuth?: boolean;
+    forceRefresh?: boolean;
+    onMeta?: (meta: DataSourceMeta) => void;
+  } = {},
 ): Promise<T> {
   const init: RequestInit = { credentials: "same-origin" };
+  let requestPath = path;
   if (body !== undefined) {
     init.method = "POST";
     init.headers = {
@@ -28,8 +39,10 @@ export async function apiRequest<T = any>(
       "X-Requested-With": "fetch",
     };
     init.body = JSON.stringify(body);
+  } else if (options.forceRefresh) {
+    requestPath += requestPath.includes("?") ? "&refresh=1" : "?refresh=1";
   }
-  const response = await fetch(API_ROOT + path, init);
+  const response = await fetch(API_ROOT + requestPath, init);
   let data: any = {};
   try {
     data = await response.json();
@@ -45,6 +58,18 @@ export async function apiRequest<T = any>(
         ? data.detail
         : "请求失败";
     throw new ApiError(detail, response.status);
+  }
+  if (options.onMeta) {
+    const rawSource = response.headers.get("x-data-source");
+    const source =
+      rawSource === "snapshot" || rawSource === "stale-snapshot" || rawSource === "live"
+        ? rawSource
+        : null;
+    options.onMeta({
+      source,
+      updatedAt: response.headers.get("x-snapshot-updated-at"),
+      stale: response.headers.get("x-data-stale") === "1" || source === "stale-snapshot",
+    });
   }
   return data as T;
 }

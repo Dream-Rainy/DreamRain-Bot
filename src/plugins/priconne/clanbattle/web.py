@@ -1072,10 +1072,12 @@ async def dispatch(member, method, path, query, body):
             if isinstance(bot, OfficialGroupMembers):
                 await native_group(OfficialIdentity(bot.self_id, "", bot.group_openid))
             settings = await update_push_settings(group_id, bot.self_id, body["changes"], expected=body["expected"], actor=actor)
+            _schedule_clanbattle_snapshot(group_id)
         else:
             settings = await push_settings(group_id)
         return {"settings": settings, "editable": admin}
     # 群号只在通过协议侧成员与权限核验后才转换为业务身份。
+    raw_group_id = group_id
     group_number = group_id
     if not isinstance(bot, OfficialGroupMembers) and isinstance(group_id, str):
         async with identity.get_session() as db:
@@ -1097,13 +1099,17 @@ async def dispatch(member, method, path, query, body):
             raise HTTPException(422, "用户标识格式不正确")
         if (field == "qq") != isinstance(target, int):
             raise HTTPException(422, "请使用与标识对应的 QQ 号或用户 UUID 字段")
-        return await change_member_link(bot, group_id, body[field], body["uid"], actor=actor,
+        result = await change_member_link(bot, group_id, body[field], body["uid"], actor=actor,
                     admin=admin, expected=body["expected"], period_id=body["period_id"], group_number=group_number)
+        _schedule_clanbattle_snapshot(raw_group_id)
+        return result
     if path == "queues/delete":
         _body(body, {"period_id", "expected", "kind", "id"})
         if type(body["id"]) is not int or body["id"] <= 0 or body["kind"] not in {"apply", "tree", "subscribe"}:
             raise HTTPException(422, "登记格式不正确")
-        return await remove_registration(group_id, body["period_id"], body["kind"], body["id"], body["expected"], actor=actor)
+        result = await remove_registration(group_id, body["period_id"], body["kind"], body["id"], body["expected"], actor=actor)
+        _schedule_clanbattle_snapshot(raw_group_id)
+        return result
     if record_route:
         record_id = int(parts[1])
         if action is None:
@@ -1117,6 +1123,8 @@ async def dispatch(member, method, path, query, body):
         result = await change_record(group_id, record_id, {"full": 0, "tail": 1, "comp": .5, "auto": None}[body["flag"]],
                     body["source_id"], body["reason"], actor=actor, expected=body.get("expected"),
                     period_id=body["period_id"], commit=action == "save")
+        if action == "save":
+            _schedule_clanbattle_snapshot(raw_group_id)
         return wire_data(result)
     if path == "people":
         data = await people_data(group_id, bot, group_number)
@@ -1169,7 +1177,124 @@ async def dispatch(member, method, path, query, body):
             "has_more": any(total > offset+limit for total in totals), "editable": admin, "freshness": cache_info}
 
 
+_CLANBATTLE_SNAPSHOT_REPORTS = ("status", "daily", "members", "ranges", "queues", "carryover")
+
+
+def _schedule_clanbattle_snapshot(group_id: int | str | None, *, delay: float = 0.5) -> None:
+    try:
+        from src.plugins.management import schedule_snapshot_sync
+
+        schedule_snapshot_sync(
+            "clanbattle",
+            str(group_id) if group_id is not None else None,
+            delay=delay,
+        )
+    except Exception:
+        pass
+
+
+async def _snapshot_group_targets(scope: str | None) -> list[int | str]:
+    if scope is not None and str(scope).strip():
+        try:
+            return [group_identifier(str(scope).strip())]
+        except ValueError:
+            return [str(scope).strip()]
+    targets: list[int | str] = []
+    seen: set[str] = set()
+    try:
+        from .. import monitor_accounts
+
+        for row in await monitor_accounts.list_active():
+            key = str(row.room)
+            if key and key not in seen:
+                seen.add(key)
+                targets.append(key)
+    except Exception:
+        pass
+    try:
+        _, cap_candidates = await _clanbattle_capability_groups()
+        for gid, _, _ in cap_candidates:
+            key = str(gid)
+            if key not in seen:
+                seen.add(key)
+                targets.append(gid)
+    except Exception:
+        pass
+    return targets
+
+
+async def build_snapshots(scope: str | None = None) -> list[dict]:
+    items: list[dict] = []
+    targets = await _snapshot_group_targets(scope)
+    if not targets:
+        return items
+    onebots = [b for b in _all_bots() if _is_onebot_bot(b)]
+    fallback_bot = onebots[0] if onebots else None
+
+    for raw_gid in targets:
+        canonical = str(raw_gid)
+        try:
+            settings = await push_settings(raw_gid)
+            items.append(
+                {
+                    "module": "clanbattle",
+                    "resource_key": f"settings:{canonical}",
+                    "payload": {"settings": settings},
+                }
+            )
+        except Exception:
+            pass
+
+        try:
+            onebot_gid, _, qq_room = await _resolve_group_transports(raw_gid)
+        except Exception:
+            onebot_gid, qq_room = None, None
+        bot_for_group = fallback_bot
+        group_number: int | str = onebot_gid if onebot_gid is not None else raw_gid
+        if qq_room:
+            qq_bots = [b for b in _all_bots() if _is_qq_bot(b)]
+            if qq_bots:
+                bot_for_group = OfficialGroupMembers(qq_bots[0], qq_room)
+
+        try:
+            resolved_battle_gid = await battle_group(raw_gid)
+        except Exception:
+            continue
+
+        for report_kind in _CLANBATTLE_SNAPSHOT_REPORTS:
+            try:
+                data = await query_report(
+                    bot_for_group,
+                    resolved_battle_gid,
+                    report_kind,
+                    group_number=group_number,
+                )
+            except Exception:
+                continue
+            if isinstance(data, str):
+                data = dict(title="会战报表", metadata="", cards=[], sections=[], note=data)
+            cache_info = data.pop("freshness", None)
+            raw_items = data.pop("items", None)
+            payload = {
+                "report": wire_data(data),
+                "freshness": cache_info,
+            }
+            if raw_items is not None:
+                payload["items"] = wire_data(raw_items)
+            items.append(
+                {
+                    "module": "clanbattle",
+                    "resource_key": f"{report_kind}:{canonical}",
+                    "payload": payload,
+                }
+            )
+    return items
+
+
 def register():
+    from src.plugins.management import snapshot_sync
+
+    snapshot_sync.register_provider("clanbattle", build_snapshots)
     if "clanbattle" in portal.modules:
         return
     portal.register(

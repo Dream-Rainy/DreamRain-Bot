@@ -1,0 +1,137 @@
+"""Debounced asynchronous snapshot synchronization from Bot to management_web."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from typing import Any
+
+from nonebot import logger
+
+
+SnapshotProvider = Callable[[str | None], Awaitable[list[dict[str, Any]]]]
+
+
+class SnapshotSync:
+    def __init__(
+        self,
+        get_uplink: Callable[[], Any],
+        *,
+        debounce_seconds: float = 1.0,
+        periodic_interval: float = 60.0,
+    ):
+        self._get_uplink = get_uplink
+        self._debounce_seconds = debounce_seconds
+        self._periodic_interval = periodic_interval
+        self._providers: dict[str, SnapshotProvider] = {}
+        self._periodic_modules: set[str] = set()
+        self._pending: dict[tuple[str, str | None], asyncio.Task] = {}
+        self._periodic_task: asyncio.Task | None = None
+        self._closed = False
+
+    def register_provider(
+        self,
+        module: str,
+        provider: SnapshotProvider,
+        *,
+        periodic: bool = False,
+    ) -> None:
+        self._providers[module] = provider
+        if periodic:
+            self._periodic_modules.add(module)
+
+    def start_periodic(self) -> None:
+        self._closed = False
+        if self._periodic_task is not None and not self._periodic_task.done():
+            return
+        if self._periodic_interval <= 0:
+            return
+        self._periodic_task = asyncio.create_task(
+            self._periodic_loop(),
+            name="management-snapshot-periodic",
+        )
+
+    async def _periodic_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(self._periodic_interval)
+                if self._closed:
+                    return
+                uplink = self._get_uplink()
+                if uplink is None or not uplink.connected:
+                    continue
+                for module in sorted(self._periodic_modules):
+                    await self.push_now(module)
+        except asyncio.CancelledError:
+            raise
+
+    def schedule(
+        self,
+        module: str,
+        scope: str | None = None,
+        *,
+        delay: float | None = None,
+    ) -> None:
+        if self._closed or module not in self._providers:
+            return
+        uplink = self._get_uplink()
+        if uplink is None or not uplink.connected:
+            return
+        key = (module, scope)
+        existing = self._pending.get(key)
+        if existing is not None and not existing.done():
+            existing.cancel()
+        wait = self._debounce_seconds if delay is None else max(0.0, delay)
+
+        async def _run() -> None:
+            try:
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                await self.push_now(module, scope)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self._pending.get(key) is asyncio.current_task():
+                    self._pending.pop(key, None)
+
+        self._pending[key] = asyncio.create_task(
+            _run(),
+            name=f"management-snapshot-{module}-{scope or 'all'}",
+        )
+
+    async def push_now(self, module: str, scope: str | None = None) -> bool:
+        provider = self._providers.get(module)
+        uplink = self._get_uplink()
+        if provider is None or uplink is None or not uplink.connected:
+            return False
+        try:
+            items = await provider(scope)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"Management snapshot build failed for {module}({scope or 'all'}): {type(exc).__name__}"
+            )
+            return False
+        if not items:
+            return True
+        return await uplink.push_snapshots(items)
+
+    async def push_all(self) -> None:
+        for module in list(self._providers):
+            await self.push_now(module, None)
+
+    async def close(self) -> None:
+        self._closed = True
+        periodic, self._periodic_task = self._periodic_task, None
+        if periodic is not None and not periodic.done():
+            periodic.cancel()
+            with suppress(asyncio.CancelledError):
+                await periodic
+        tasks = list(self._pending.values())
+        self._pending.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

@@ -610,7 +610,7 @@ async def _arena_remove_confirm(member, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def dispatch(member, method: str, path: str, query: dict, body: dict | None):
+async def _dispatch_inner(member, method: str, path: str, query: dict, body: dict | None):
     payload = body or {}
     if path == "openid/overview" and method == "GET":
         return await _openid_overview()
@@ -663,8 +663,37 @@ async def dispatch(member, method: str, path: str, query: dict, body: dict | Non
     raise HTTPException(404, "接口不存在")
 
 
-def register() -> None:
-    from . import portal
+async def dispatch(member, method: str, path: str, query: dict, body: dict | None):
+    result = await _dispatch_inner(member, method, path, query, body)
+    if method == "POST" and not path.endswith("/preview"):
+        from . import schedule_snapshot_sync
 
+        schedule_snapshot_sync("ops", delay=0.5)
+    return result
+
+
+async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
+    builders = {
+        "openid/overview": _openid_overview,
+        "maintenance/status": _maintenance_status,
+        "priconne/status": _priconne_status,
+        "arena/status": _arena_status,
+    }
+    targets = [scope] if scope in builders else list(builders)
+    items: list[dict[str, Any]] = []
+    for key in targets:
+        try:
+            payload = await builders[key]()
+        except Exception as exc:
+            logger.debug(f"Ops snapshot build skipped for {key}: {type(exc).__name__}")
+            continue
+        items.append({"module": "ops", "resource_key": key, "payload": payload})
+    return items
+
+
+def register() -> None:
+    from . import portal, snapshot_sync
+
+    snapshot_sync.register_provider("ops", build_snapshots, periodic=True)
     if "ops" not in portal.modules:
         portal.register(Module("ops", "运维中心", "management", dispatch, authorize))

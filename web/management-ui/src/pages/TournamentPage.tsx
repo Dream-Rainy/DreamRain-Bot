@@ -34,8 +34,9 @@ import {
   SyncOutlined,
   TrophyOutlined,
 } from "@ant-design/icons";
-import { apiRequest, safeImageUrl, splitList } from "../api/client";
+import { apiRequest, type DataSourceMeta, safeImageUrl, splitList } from "../api/client";
 import { RuleSchemaEditor } from "../components/RuleSchemaEditor";
+import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import {
   EVENT_STATUS_META,
   PARTICIPANT_STATUS_META,
@@ -61,11 +62,16 @@ const ALL_PERMS = [
 export const TournamentPage: React.FC = () => {
   const { message } = AntdApp.useApp();
   const tourApi = useCallback(
-    <T = any,>(path: string, body?: unknown) => apiRequest<T>(`tournament/${path}`, body),
+    <T = any,>(
+      path: string,
+      body?: unknown,
+      options?: { forceRefresh?: boolean; onMeta?: (meta: DataSourceMeta) => void },
+    ) => apiRequest<T>(`tournament/${path}`, body, options),
     [],
   );
 
   const [listData, setListData] = useState<any>(null);
+  const [snapshotMeta, setSnapshotMeta] = useState<DataSourceMeta | null>(null);
   const [currentId, setCurrentId] = useState<number | null>(null);
   const [detail, setDetail] = useState<any>(null);
   const [activeTab, setActiveTab] = useState("overview");
@@ -155,10 +161,13 @@ export const TournamentPage: React.FC = () => {
   }, [rulesSchema, schemaLoading, tourApi]);
 
   const loadList = useCallback(
-    async (preferredId?: number | null) => {
+    async (preferredId?: number | null, forceRefresh = false) => {
       setLoading(true);
       try {
-        const res = await tourApi<any>("list");
+        const res = await tourApi<any>("list", undefined, {
+          forceRefresh,
+          onMeta: setSnapshotMeta,
+        });
         setListData(res);
         const items: any[] = res.items || [];
         const chosen =
@@ -179,10 +188,14 @@ export const TournamentPage: React.FC = () => {
   );
 
   const loadDetail = useCallback(
-    async (id: number) => {
+    async (id: number, forceRefresh = false) => {
       setLoading(true);
       try {
-        const d = await tourApi<any>(`detail?${new URLSearchParams({ id: String(id) })}`);
+        const d = await tourApi<any>(
+          `detail?${new URLSearchParams({ id: String(id) })}`,
+          undefined,
+          { forceRefresh, onMeta: setSnapshotMeta },
+        );
         setDetail(d);
         setRuleDraft(JSON.parse(JSON.stringify(d.rule_spec || {})));
         setRuleJsonError("");
@@ -306,20 +319,25 @@ export const TournamentPage: React.FC = () => {
     }
   }, [detail, scoreStage, scorePage, logPage, scoreParticipantId, tourApi, message]);
 
-  const loadRanking = useCallback(async () => {
-    if (!detail || !rankingId) return;
-    try {
-      const res = await tourApi<any>(
-        `leaderboard?${new URLSearchParams({
-          id: String(detail.id),
-          leaderboard: rankingId,
-        })}`,
-      );
-      setRankingData(res);
-    } catch (err: any) {
-      message.error(err.message);
-    }
-  }, [detail, rankingId, tourApi, message]);
+  const loadRanking = useCallback(
+    async (forceRefresh = false) => {
+      if (!detail || !rankingId) return;
+      try {
+        const res = await tourApi<any>(
+          `leaderboard?${new URLSearchParams({
+            id: String(detail.id),
+            leaderboard: rankingId,
+          })}`,
+          undefined,
+          { forceRefresh, onMeta: setSnapshotMeta },
+        );
+        setRankingData(res);
+      } catch (err: any) {
+        message.error(err.message);
+      }
+    },
+    [detail, rankingId, tourApi, message],
+  );
 
   useEffect(() => {
     if (!detail) return;
@@ -547,7 +565,15 @@ export const TournamentPage: React.FC = () => {
           </Space>
 
           <Space>
-            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => loadList()}>
+            <SnapshotStatusTag meta={snapshotMeta} />
+            <Button
+              icon={<ReloadOutlined />}
+              loading={loading}
+              onClick={() => {
+                loadList(undefined, true);
+                if (currentId !== null) loadDetail(currentId, true);
+              }}
+            >
               刷新
             </Button>
             {listData?.can_create ? (
@@ -1688,7 +1714,7 @@ export const TournamentPage: React.FC = () => {
                               label: b.title || b.leaderboard_id,
                             }))}
                           />
-                          <Button icon={<ReloadOutlined />} onClick={loadRanking}>
+                          <Button icon={<ReloadOutlined />} onClick={() => loadRanking(true)}>
                             刷新榜单
                           </Button>
                         </Space>
