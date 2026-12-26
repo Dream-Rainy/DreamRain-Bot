@@ -797,11 +797,16 @@ class ParticipantService:
         stage: Any,
         track_id: str,
         selected_games: list[str],
+        *,
+        allow_partial: bool = False,
     ) -> list[str]:
         if len(set(selected_games)) != len(selected_games):
             raise ParticipantError("同一阶段不能重复选择同一游戏")
         selection = stage.game_selection
-        if not selection.min_games <= len(selected_games) <= selection.max_games:
+        if allow_partial:
+            if len(selected_games) > selection.max_games:
+                raise ParticipantError(f"本阶段最多选择 {selection.max_games} 个游戏")
+        elif not selection.min_games <= len(selected_games) <= selection.max_games:
             count_text = (
                 f"{selection.min_games}"
                 if selection.min_games == selection.max_games
@@ -838,6 +843,7 @@ class ParticipantService:
         selected_games: list[str],
         force_unlock: bool = False,
         lock: bool | None = None,
+        allow_partial: bool = False,
     ) -> StageSelection:
         async with self._session_factory() as session:
             event = await self._load_event(session, tournament_id)
@@ -876,7 +882,11 @@ class ParticipantService:
 
             resolved_track = track_id or entry.track_id
             validated_games = self._validate_selection(
-                rule, stage, resolved_track, selected_games
+                rule,
+                stage,
+                resolved_track,
+                selected_games,
+                allow_partial=allow_partial,
             )
             entry.track_id = resolved_track
             entry.selected_games = validated_games
@@ -889,6 +899,85 @@ class ParticipantService:
                 participant_id=participant.id,
                 stage_id=stage_id,
                 track_id=resolved_track,
+                selected_games=tuple(validated_games),
+                selection_locked=entry.selection_locked,
+            )
+            await session.commit()
+            return result
+
+    async def modify_stage_selection(
+        self,
+        actor: ActorContext,
+        tournament_id: int,
+        stage_id: str,
+        *,
+        participant_id: int | None = None,
+        add_games: list[str] | tuple[str, ...] = (),
+        remove_games: list[str] | tuple[str, ...] = (),
+        clear: bool = False,
+        force_unlock: bool = False,
+    ) -> StageSelection:
+        async with self._session_factory() as session:
+            event = await self._load_event(session, tournament_id)
+            rule = _parse_rule(event.rule_spec)
+            try:
+                stage = rule.get_stage(stage_id)
+            except KeyError as exc:
+                raise InvalidStateError(f"阶段不存在: {stage_id}") from exc
+            repo = TournamentRepository(session)
+            member_perms = await self._permissions.get_member_permissions(
+                session, actor, tournament_id
+            )
+            is_staff = TournamentPerm.MANAGE_PARTICIPANTS in member_perms
+            if participant_id is None:
+                participant = await self._load_self_participant(repo, event, actor)
+            else:
+                participant = await repo.get_participant(participant_id)
+                if participant is None or participant.tournament_id != tournament_id:
+                    raise ParticipantError("选手不存在")
+            if not is_staff and (
+                participant.platform != actor.platform
+                or not actor.matches_user(participant.user_id)
+            ):
+                raise PermissionDeniedError("只能修改自己的选报")
+            if not is_staff and participant.status != "active":
+                raise ParticipantError("当前未处于有效参赛状态，无法选报游戏")
+            if force_unlock and not is_staff:
+                raise PermissionDeniedError("只有赛事工作人员可以强制解锁选报")
+
+            entry = await self._ensure_stage_entry(
+                repo, event, rule, participant, stage_id
+            )
+            if entry.selection_locked and not stage.game_selection.allow_change_after_submit:
+                if is_staff and force_unlock:
+                    entry.selection_locked = False
+                else:
+                    raise RecordLockedError("该阶段选报已锁定，需工作人员强制解锁")
+
+            current = [] if clear else list(entry.selected_games or [])
+            for game_id in remove_games:
+                if game_id not in current:
+                    raise ParticipantError(f"当前未选择该游戏: {game_id}")
+                current.remove(game_id)
+            for game_id in add_games:
+                if game_id in current:
+                    raise ParticipantError(f"已选过该游戏: {game_id}")
+                current.append(game_id)
+
+            validated_games = self._validate_selection(
+                rule,
+                stage,
+                entry.track_id,
+                current,
+                allow_partial=True,
+            )
+            entry.selected_games = validated_games
+            entry.updated_at = _now()
+            participant.updated_at = _now()
+            result = StageSelection(
+                participant_id=participant.id,
+                stage_id=stage_id,
+                track_id=entry.track_id,
                 selected_games=tuple(validated_games),
                 selection_locked=entry.selection_locked,
             )

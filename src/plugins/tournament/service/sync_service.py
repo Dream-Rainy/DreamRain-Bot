@@ -355,6 +355,8 @@ class SyncService:
                 participant = participants.get(entry.participant_id)
                 if participant is None or participant.status != "active":
                     continue
+                if len(entry.selected_games or []) < stage.game_selection.min_games:
+                    continue
                 snapshots.append(
                     _ParticipantSnapshot(
                         participant_id=participant.id,

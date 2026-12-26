@@ -534,6 +534,10 @@ class TournamentService:
             participant_team = {
                 participant.id: participant.team_id for participant in participant_rows
             }
+            stage_min_games = {
+                stage.stage_id: stage.game_selection.min_games
+                for stage in rule.stages
+            }
             stage_entries = [
                 StageEntryInfo(
                     participant_id=str(entry.participant_id),
@@ -546,6 +550,7 @@ class TournamentService:
                     locked=entry.selection_locked,
                 )
                 for entry in entries
+                if len(entry.selected_games or []) >= stage_min_games.get(entry.stage_id, 1)
             ]
             score_inputs = []
             for record in records:

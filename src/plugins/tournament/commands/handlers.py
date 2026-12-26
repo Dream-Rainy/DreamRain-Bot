@@ -48,6 +48,8 @@ from .formatter import (
     render_help,
     render_leaderboard,
     render_participant_me,
+    render_pick_panel,
+    render_score_guide,
     render_score_receipt,
     render_sync_summary,
     render_tournament_info,
@@ -130,6 +132,8 @@ _SUBCOMMAND_ALIASES = {
     "赛道": "track",
     "换赛道": "track",
     "选游戏": "pick",
+    "退选": "unpick",
+    "取消选游戏": "unpick",
     "队伍": "team",
     "我的": "me",
     "榜单": "rank",
@@ -406,16 +410,36 @@ def _parse_payload_value(field: Any, text: str) -> Any:
 
 def _parse_payload(tokens: list[_Token], fields: list[Any]) -> dict[str, Any]:
     fields_by_key = {field.key: field for field in fields}
+    fields_by_label = {
+        field.label.strip(): field
+        for field in fields
+        if getattr(field, "label", None) and field.label.strip()
+    }
     payload: dict[str, Any] = {}
+    positional_idx = 0
+    seen_named = False
     for token in tokens:
         if "=" not in token.text:
-            raise ScoreValidationError(f"成绩参数必须是 key=value: {token.text}")
-        key, value = token.text.split("=", 1)
-        if key not in fields_by_key:
-            raise ScoreValidationError(f"未知输入字段: {key}")
-        if key in payload:
-            raise ScoreValidationError(f"输入字段重复: {key}")
-        payload[key] = _parse_payload_value(fields_by_key[key], value)
+            if seen_named:
+                raise ScoreValidationError(
+                    f"位置参数不能放在 key=value 之后: {token.text}"
+                )
+            if positional_idx >= len(fields):
+                raise ScoreValidationError(f"成绩参数过多: {token.text}")
+            field = fields[positional_idx]
+            positional_idx += 1
+            if field.key in payload:
+                raise ScoreValidationError(f"输入字段重复: {field.key}")
+            payload[field.key] = _parse_payload_value(field, token.text)
+            continue
+        seen_named = True
+        raw_key, value = token.text.split("=", 1)
+        field = fields_by_key.get(raw_key) or fields_by_label.get(raw_key)
+        if field is None:
+            raise ScoreValidationError(f"未知输入字段: {raw_key}")
+        if field.key in payload:
+            raise ScoreValidationError(f"输入字段重复: {field.key}")
+        payload[field.key] = _parse_payload_value(field, value)
     return payload
 
 
@@ -801,25 +825,155 @@ async def _dispatch(
 
     if subcommand == "pick":
         rest, stage_option = _pop_stage_option(rest)
+        if not rest:
+            raise InvalidStateError(
+                "用法：/tour pick <赛事> [游戏...] [--stage=<阶段>]"
+            )
+        tournament = await _resolve_tournament(runtime, actor, rest[0].text)
+        rule = RuleSpec.model_validate(tournament.rule_spec)
+        stage = _resolve_stage(rule, stage_option)
+        game_tokens = rest[1:]
+        is_group = actor.group_id is not None
+
+        if not game_tokens:
+            async with runtime.session_factory() as session:
+                repo = TournamentRepository(session)
+                participant = await repo.get_participant_by_identity(
+                    tournament.id, actor.platform, actor.identity_ids
+                )
+                if participant is None:
+                    raise ParticipantError("尚未报名该赛事")
+                entry = await repo.get_stage_entry(
+                    tournament.id, stage.stage_id, participant.id
+                )
+            track_id = (
+                entry.track_id if entry is not None else participant.default_track_id
+            )
+            selected = tuple(entry.selected_games or ()) if entry is not None else ()
+            locked = entry.selection_locked if entry is not None else False
+            return render_pick_panel(
+                tournament,
+                rule,
+                stage,
+                track_id=track_id,
+                selected_games=selected,
+                selection_locked=locked,
+                stage_option=stage_option,
+                group=is_group,
+            )
+
+        if len(game_tokens) == 1 and game_tokens[0].text.lower() in {
+            "clear",
+            "reset",
+            "清空",
+        }:
+            selection = await runtime.participants.modify_stage_selection(
+                actor,
+                tournament.id,
+                stage.stage_id,
+                clear=True,
+            )
+            _notify_tournament_changed(tournament.id)
+            return render_pick_panel(
+                tournament,
+                rule,
+                stage,
+                track_id=selection.track_id,
+                selected_games=selection.selected_games,
+                selection_locked=selection.selection_locked,
+                notice="已清空本阶段已选游戏",
+                stage_option=stage_option,
+                group=is_group,
+            )
+
+        if all(token.text.startswith("-") and len(token.text) > 1 for token in game_tokens):
+            games = [_resolve_game(rule, token.text[1:]) for token in game_tokens]
+            selection = await runtime.participants.modify_stage_selection(
+                actor,
+                tournament.id,
+                stage.stage_id,
+                remove_games=[game.game_id for game in games],
+            )
+            _notify_tournament_changed(tournament.id)
+            names = [game.name for game in games]
+            return render_pick_panel(
+                tournament,
+                rule,
+                stage,
+                track_id=selection.track_id,
+                selected_games=selection.selected_games,
+                selection_locked=selection.selection_locked,
+                notice=f"已移除：{', '.join(names)}",
+                stage_option=stage_option,
+                group=is_group,
+            )
+
+        games = [_resolve_game(rule, token.text) for token in game_tokens]
+        names = [game.name for game in games]
+        replace_all = (
+            stage.game_selection.max_games == 1
+            or (
+                len(games) > 1
+                and len(games) >= stage.game_selection.min_games
+            )
+        )
+        if replace_all:
+            selection = await runtime.participants.set_stage_selection(
+                actor,
+                tournament.id,
+                stage.stage_id,
+                selected_games=[game.game_id for game in games],
+            )
+            notice = f"已设定本阶段参赛游戏：{', '.join(names)}"
+        else:
+            selection = await runtime.participants.modify_stage_selection(
+                actor,
+                tournament.id,
+                stage.stage_id,
+                add_games=[game.game_id for game in games],
+            )
+            notice = f"已加入：{', '.join(names)}"
+        _notify_tournament_changed(tournament.id)
+        return render_pick_panel(
+            tournament,
+            rule,
+            stage,
+            track_id=selection.track_id,
+            selected_games=selection.selected_games,
+            selection_locked=selection.selection_locked,
+            notice=notice,
+            stage_option=stage_option,
+            group=is_group,
+        )
+
+    if subcommand == "unpick":
+        rest, stage_option = _pop_stage_option(rest)
         if len(rest) < 2:
             raise InvalidStateError(
-                "用法：/tour pick <赛事> <游戏1> [游戏2 ...] [--stage=<阶段>]"
+                "用法：/tour unpick <赛事> <游戏...> [--stage=<阶段>]"
             )
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         rule = RuleSpec.model_validate(tournament.rule_spec)
         stage = _resolve_stage(rule, stage_option)
         games = [_resolve_game(rule, token.text) for token in rest[1:]]
-        selection = await runtime.participants.set_stage_selection(
+        selection = await runtime.participants.modify_stage_selection(
             actor,
             tournament.id,
             stage.stage_id,
-            selected_games=[game.game_id for game in games],
+            remove_games=[game.game_id for game in games],
         )
         _notify_tournament_changed(tournament.id)
         names = [game.name for game in games]
-        return RenderedView(
-            f"阶段 {selection.stage_id} 已选游戏：{', '.join(names)}",
-            f"阶段 `{selection.stage_id}` 已选游戏：{', '.join(names)}",
+        return render_pick_panel(
+            tournament,
+            rule,
+            stage,
+            track_id=selection.track_id,
+            selected_games=selection.selected_games,
+            selection_locked=selection.selection_locked,
+            notice=f"已移除：{', '.join(names)}",
+            stage_option=stage_option,
+            group=actor.group_id is not None,
         )
 
     if subcommand == "team":
@@ -898,23 +1052,63 @@ async def _dispatch(
 
     if subcommand == "score":
         rest, stage_option = _pop_stage_option(rest)
-        if len(rest) < 4:
+        if not rest:
             raise InvalidStateError(
-                "用法：/tour score <赛事> <选手> <游戏> <课题> key=value... "
-                "[--stage=<阶段>]"
+                "用法：/tour score <赛事> [选手] [游戏] [课题] [成绩...] [--stage=<阶段>]"
             )
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         await _require_perm(runtime, actor, tournament.id, TournamentPerm.SUBMIT_SCORE)
         rule = RuleSpec.model_validate(tournament.rule_spec)
         stage = _resolve_stage(rule, stage_option)
+        is_group = actor.group_id is not None
+
+        if len(rest) == 1:
+            participants = [
+                item
+                for item in await _list_participants(runtime, tournament.id)
+                if item.status == "active"
+            ]
+            return render_score_guide(
+                tournament,
+                rule,
+                stage,
+                participants=participants,
+                stage_option=stage_option,
+                group=is_group,
+            )
+
         participant = await _resolve_participant(runtime, tournament.id, rest[1].text)
-        game = _resolve_game(rule, rest[2].text)
         async with runtime.session_factory() as session:
             entry = await TournamentRepository(session).get_stage_entry(
                 tournament.id, stage.stage_id, participant.id
             )
         if entry is None:
             raise ParticipantError("选手尚未进入该阶段")
+
+        if len(rest) == 2:
+            return render_score_guide(
+                tournament,
+                rule,
+                stage,
+                participant=participant,
+                entry=entry,
+                stage_option=stage_option,
+                group=is_group,
+            )
+
+        game = _resolve_game(rule, rest[2].text)
+        if len(rest) == 3:
+            return render_score_guide(
+                tournament,
+                rule,
+                stage,
+                participant=participant,
+                entry=entry,
+                game=game,
+                stage_option=stage_option,
+                group=is_group,
+            )
+
         task = _resolve_task(
             rule, stage, entry.track_id, game.game_id, rest[3].text
         )
@@ -923,6 +1117,20 @@ async def _dispatch(
             if task.input_fields_override is not None
             else game.input_fields
         )
+        if len(rest) == 4:
+            return render_score_guide(
+                tournament,
+                rule,
+                stage,
+                participant=participant,
+                entry=entry,
+                game=game,
+                task=task,
+                fields=fields,
+                stage_option=stage_option,
+                group=is_group,
+            )
+
         payload = _parse_payload(rest[4:], fields)
         result = await runtime.scoring.submit_score(
             actor,
@@ -933,6 +1141,7 @@ async def _dispatch(
             task.task_id,
             payload,
         )
+        _notify_tournament_changed(tournament.id)
         return render_score_receipt(
             tournament,
             participant.display_name,

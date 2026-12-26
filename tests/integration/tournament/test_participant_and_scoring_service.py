@@ -523,3 +523,108 @@ async def test_hybrid_individual_and_team_leaderboards(harness: Harness):
         ("Beta", pytest.approx(3.0)),
     ]
     assert team_board[0].member_ids == (str(participants[0].id), str(participants[1].id))
+
+
+async def test_should_allow_incremental_game_picks_and_block_scoring_and_leaderboard_until_min_games_met(
+    harness: Harness,
+):
+    from src.plugins.tournament.domain import ScoreValidationError
+
+    # Arrange: 8-pick-3 tournament
+    rule = build_rule(
+        game_count=8,
+        tasks_per_game=2,
+        min_games=3,
+        max_games=3,
+    )
+    event = await create_event(harness, rule=rule)
+    participant = await harness.participants.register_participant(
+        harness.admin,
+        event.id,
+        display_name="逐个选游选手",
+        user_id="30001",
+    )
+
+    # Act 1: Pick 1 game incrementally
+    sel1 = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        add_games=["g1"],
+    )
+    assert sel1.selected_games == ("g1",)
+
+    # Assert 1: Normal score submission is rejected until min_games (3) are selected
+    with pytest.raises(ScoreValidationError, match="选满 3 个游戏"):
+        await harness.scoring.submit_score(
+            harness.admin,
+            event.id,
+            "qual",
+            participant.id,
+            "g1",
+            "t1",
+            payload(),
+        )
+
+    # Even an admin override score while incomplete must NOT appear on leaderboard
+    await harness.scoring.override_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g1",
+        "t1",
+        payload(),
+        reason="临时补录测试",
+        lock_record=False,
+    )
+    board_incomplete = await harness.tournaments.get_leaderboard(
+        harness.admin, event.id, "individual"
+    )
+    assert board_incomplete == []
+
+    # Act 2: Add g2, remove g2, then finish selecting g2 and g3
+    sel2 = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        add_games=["g2"],
+    )
+    assert sel2.selected_games == ("g1", "g2")
+
+    sel_removed = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        remove_games=["g2"],
+    )
+    assert sel_removed.selected_games == ("g1",)
+
+    sel3 = await harness.participants.modify_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=participant.id,
+        add_games=["g2", "g3"],
+    )
+    assert sel3.selected_games == ("g1", "g2", "g3")
+
+    # Assert 2: Normal score submission & leaderboard now succeed
+    submitted = await harness.scoring.submit_score(
+        harness.admin,
+        event.id,
+        "qual",
+        participant.id,
+        "g2",
+        "t1",
+        payload(difficulty="3"),
+    )
+    assert submitted.total_points == pytest.approx(4.0)
+    board_complete = await harness.tournaments.get_leaderboard(
+        harness.admin, event.id, "individual"
+    )
+    assert len(board_complete) == 1
+    assert board_complete[0].display_name == "逐个选游选手"

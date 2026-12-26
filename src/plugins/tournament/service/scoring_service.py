@@ -238,7 +238,13 @@ class ScoringService:
                 raise InvalidStateError("阶段未开放录分")
             self._check_time_window(stage, current)
 
-        if game_id not in (entry.selected_games or []):
+        selected_games = list(entry.selected_games or [])
+        if not is_override and len(selected_games) < stage.game_selection.min_games:
+            raise ScoreValidationError(
+                f"当前仅选报 {len(selected_games)}/{stage.game_selection.min_games} 个游戏，"
+                f"请先选满 {stage.game_selection.min_games} 个游戏后再提交成绩"
+            )
+        if game_id not in selected_games:
             raise ScoreValidationError("该游戏不在选手本阶段的选报中")
         try:
             task = rule.get_task(stage_id, entry.track_id, game_id, task_id)

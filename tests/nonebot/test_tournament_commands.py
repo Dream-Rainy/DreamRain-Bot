@@ -810,3 +810,90 @@ async def test_tour_info_game_enriches_chart_ref_from_arcade_helper(
     assert "https://assets2.lxns.net/maimai/jacket/834.png" in md
 
 
+async def test_tour_pick_incremental_unpick_panel_and_score_guide_and_positional_payload(
+    app, command_harness, monkeypatch
+):
+    from urllib.parse import unquote
+
+    # Arrange: 3-game, pick-2 tournament
+    base = _rule()
+    g1 = base.games[0]
+    g2 = g1.model_copy(update={"game_id": "g2", "name": "中二"})
+    g3 = g1.model_copy(update={"game_id": "g3", "name": "SDVX"})
+    pick_rule = base.model_copy(
+        update={
+            "games": [g1, g2, g3],
+            "stages": [
+                StageSpec(
+                    stage_id="qual",
+                    name="预选",
+                    order=1,
+                    status="active",
+                    game_selection=GameSelectionSpec(min_games=2, max_games=2),
+                    submission_policy=SubmissionPolicySpec(
+                        quota_mode="updates_only",
+                        quota_scope="participant_total",
+                        max_count=3,
+                    ),
+                    track_pools={
+                        "default": {
+                            "g1": [TaskSpec(task_id="t1", title="舞萌曲")],
+                            "g2": [TaskSpec(task_id="t2", title="中二曲")],
+                            "g3": [TaskSpec(task_id="t3", title="SDVX曲")],
+                        }
+                    },
+                )
+            ],
+        }
+    )
+    event = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="pick-cup",
+        name="多选杯",
+        rule_spec=pick_rule,
+    )
+    event = await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        event.id,
+        expected_version=event.rule_version,
+        status="active",
+    )
+    views = _capture(monkeypatch)
+
+    # Act 1: Join, incrementally pick 1 game, open panel, unpick, then complete 2/2
+    await _dispatch(app, "/tour join pick-cup", 40)
+    await _dispatch(app, "/tour pick pick-cup g1", 41)
+    pick1_md = unquote(views[-1].markdown)
+    assert "1/2" in views[-1].plain_text
+    assert "/tour pick pick-cup g2" in pick1_md
+    assert "/tour unpick pick-cup g1" in pick1_md
+
+    await _dispatch(app, "/tour pick pick-cup", 42)
+    assert "1/2" in views[-1].plain_text
+    assert "/tour pick pick-cup g3" in unquote(views[-1].markdown)
+
+    await _dispatch(app, "/tour unpick pick-cup g1", 43)
+    assert "0/2" in views[-1].plain_text
+
+    await _dispatch(app, "/tour pick pick-cup g1", 44)
+    await _dispatch(app, "/tour pick pick-cup g2", 45)
+    assert "2/2" in views[-1].plain_text
+
+    # Act 2: Interactive /tour score guide (partial args) + positional shorthand submission
+    parts = await command_harness.runtime.participants.list_participants(
+        command_harness.admin, event.id
+    )
+    pid = parts[0].participant_id
+
+    await _dispatch(app, "/tour score pick-cup", 46)
+    assert f"/tour score pick-cup {pid}" in unquote(views[-1].markdown)
+
+    await _dispatch(app, f"/tour score pick-cup {pid} g1", 47)
+    guide_md = unquote(views[-1].markdown)
+    assert "舞萌曲" in guide_md
+    assert f"/tour score pick-cup {pid} g1 t1 " in guide_md
+
+    await _dispatch(app, f"/tour score pick-cup {pid} g1 t1 3 100", 48)
+    assert "单曲总分：4" in views[-1].plain_text
+
+

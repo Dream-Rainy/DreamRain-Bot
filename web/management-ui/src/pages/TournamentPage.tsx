@@ -418,8 +418,25 @@ export const TournamentPage: React.FC = () => {
 
   const scoreStageSpec = stages.find((s) => s.stage_id === scoreStage);
   const currentScoringParticipant = scoreParticipants.find((p) => p.id === scoreParticipantId);
+  const currentScoringSelectedGames: string[] = Array.isArray(
+    currentScoringParticipant?.stage_entry?.selected_games,
+  )
+    ? currentScoringParticipant.stage_entry.selected_games
+    : [];
+  const scoreMinGames: number = Number(scoreStageSpec?.game_selection?.min_games ?? 1);
+  const scoreMaxGames: number = Number(scoreStageSpec?.game_selection?.max_games ?? 1);
   const scoreTrackId = currentScoringParticipant?.stage_entry?.track_id || tracks[0]?.track_id || "";
+  const scoreTrackSpec = tracks.find((t) => t.track_id === scoreTrackId);
   const scoreTasks: any[] = scoreStageSpec?.track_pools?.[scoreTrackId]?.[scoreGame] || [];
+  useEffect(() => {
+    if (
+      currentScoringParticipant &&
+      currentScoringSelectedGames.length > 0 &&
+      !currentScoringSelectedGames.includes(scoreGame)
+    ) {
+      setScoreGame(currentScoringSelectedGames[0]);
+    }
+  }, [scoreParticipantId, currentScoringParticipant?.stage_entry?.selected_games?.join(",")]);
   useEffect(() => {
     if (scoreTasks.length && !scoreTasks.some((t) => t.task_id === scoreTask)) {
       setScoreTask(scoreTasks[0].task_id);
@@ -430,6 +447,26 @@ export const TournamentPage: React.FC = () => {
   const activeTaskSpec = scoreTasks.find((t) => t.task_id === scoreTask);
   const activeInputFields: any[] =
     activeTaskSpec?.input_fields_override || activeGameSpec?.input_fields || [];
+  const participantById = new Map<number, any>(scoreParticipants.map((p) => [p.id, p]));
+  const gameNameById = new Map<string, string>(games.map((g) => [g.game_id, g.name || g.game_id]));
+  const taskTitleByKey = new Map<string, string>();
+  for (const trackPool of Object.values<any>(scoreStageSpec?.track_pools || {})) {
+    for (const [gid, taskList] of Object.entries<any[]>(trackPool || {})) {
+      for (const item of taskList || []) {
+        taskTitleByKey.set(`${gid}:${item.task_id}`, item.title || item.task_id);
+      }
+    }
+  }
+  const activeScoreByTask = new Map<string, any>();
+  for (const rec of scoresData?.items || []) {
+    if (
+      rec.participant_id === scoreParticipantId &&
+      rec.game_id === scoreGame &&
+      rec.status === "active"
+    ) {
+      activeScoreByTask.set(rec.task_id, rec);
+    }
+  }
 
   const normalizeGroupIds = (value: unknown): string[] =>
     Array.isArray(value)
@@ -1412,14 +1449,17 @@ export const TournamentPage: React.FC = () => {
                             <Form
                               form={entryForm}
                               layout="vertical"
-                              initialValues={{ lock: false }}
+                              initialValues={{ lock: false, selected_games: [] }}
                               onFinish={async (v) => {
                                 try {
+                                  const selectedGames = Array.isArray(v.selected_games)
+                                    ? v.selected_games
+                                    : splitList(v.selected_games);
                                   await tourApi("stage-entry-update", {
                                     id: detail.id,
                                     stage_id: partStage,
                                     participant_id: Number(v.participant_id),
-                                    selected_games: splitList(v.selected_games),
+                                    selected_games: selectedGames,
                                     track_id: v.track_id || null,
                                     lock: Boolean(v.lock),
                                   });
@@ -1431,22 +1471,63 @@ export const TournamentPage: React.FC = () => {
                               }}
                             >
                               <Row gutter={8}>
-                                <Col xs={24} sm={8}>
+                                <Col xs={24} sm={10}>
                                   <Form.Item
-                                    label="选手 ID"
+                                    label="选手"
                                     name="participant_id"
-                                    rules={[{ required: true }]}
+                                    rules={[{ required: true, message: "请选择选手" }]}
                                   >
-                                    <Input />
+                                    <Select
+                                      showSearch
+                                      optionFilterProp="label"
+                                      placeholder="选择选手"
+                                      options={(partData?.items || []).map((p: any) => ({
+                                        value: p.id,
+                                        label: `#${p.id} · ${p.display_name}`,
+                                      }))}
+                                      onChange={(pid) => {
+                                        const found = (partData?.items || []).find(
+                                          (p: any) => p.id === pid,
+                                        );
+                                        if (found) {
+                                          entryForm.setFieldsValue({
+                                            selected_games: found.stage_entry?.selected_games || [],
+                                            track_id: found.stage_entry?.track_id || undefined,
+                                            lock: Boolean(found.stage_entry?.selection_locked),
+                                          });
+                                        }
+                                      }}
+                                    />
                                   </Form.Item>
                                 </Col>
-                                <Col xs={24} sm={16}>
-                                  <Form.Item label="所选游戏（逗号分隔）" name="selected_games">
-                                    <Input placeholder="例如 g1, g2, g3" />
+                                <Col xs={24} sm={14}>
+                                  <Form.Item label="所选游戏" name="selected_games">
+                                    <Select
+                                      mode="multiple"
+                                      allowClear
+                                      placeholder="选择参赛游戏"
+                                      options={games.map((g) => ({
+                                        value: g.game_id,
+                                        label: `${g.name || g.game_id} (${g.game_id})`,
+                                      }))}
+                                    />
                                   </Form.Item>
                                 </Col>
                               </Row>
-                              <Space>
+                              <Space wrap>
+                                {tracks.length > 1 ? (
+                                  <Form.Item name="track_id" noStyle>
+                                    <Select
+                                      allowClear
+                                      style={{ width: 150 }}
+                                      placeholder="赛道（可选）"
+                                      options={tracks.map((t) => ({
+                                        value: t.track_id,
+                                        label: t.name || t.track_id,
+                                      }))}
+                                    />
+                                  </Form.Item>
+                                ) : null}
                                 <Form.Item name="lock" valuePropName="checked" noStyle>
                                   <Checkbox>锁定选游</Checkbox>
                                 </Form.Item>
@@ -1470,9 +1551,12 @@ export const TournamentPage: React.FC = () => {
                 children: (
                   <Space direction="vertical" size={16} style={{ width: "100%" }}>
                     <Card size="small" title="录分预览 / 提交 / 强改">
-                      <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                      <Space direction="vertical" size={14} style={{ width: "100%" }}>
                         <Row gutter={[12, 12]}>
                           <Col xs={24} sm={6}>
+                            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                              ① 阶段
+                            </Text>
                             <Select
                               style={{ width: "100%" }}
                               value={scoreStage}
@@ -1484,85 +1568,223 @@ export const TournamentPage: React.FC = () => {
                             />
                           </Col>
                           <Col xs={24} sm={6}>
+                            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                              ② 选手
+                            </Text>
                             <Select
+                              showSearch
+                              optionFilterProp="label"
                               style={{ width: "100%" }}
                               placeholder="选择选手"
                               value={scoreParticipantId}
                               onChange={setScoreParticipantId}
-                              options={scoreParticipants.map((p) => ({
-                                value: p.id,
-                                label: `#${p.id} · ${p.display_name}`,
-                              }))}
+                              options={scoreParticipants.map((p) => {
+                                const selCount = Array.isArray(p.stage_entry?.selected_games)
+                                  ? p.stage_entry.selected_games.length
+                                  : 0;
+                                return {
+                                  value: p.id,
+                                  label: `#${p.id} · ${p.display_name}（${selCount}/${scoreMinGames}游）`,
+                                };
+                              })}
                             />
                           </Col>
                           <Col xs={24} sm={6}>
+                            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                              ③ 参赛游戏
+                            </Text>
                             <Select
                               style={{ width: "100%" }}
                               value={scoreGame}
                               onChange={setScoreGame}
-                              options={games.map((g) => ({
-                                value: g.game_id,
-                                label: g.name || g.game_id,
-                              }))}
+                              options={games.map((g) => {
+                                const picked = currentScoringSelectedGames.includes(g.game_id);
+                                return {
+                                  value: g.game_id,
+                                  label: `${picked ? "★ " : ""}${g.name || g.game_id}${currentScoringParticipant ? (picked ? "（已选）" : "（未选）") : ""}`,
+                                };
+                              })}
                             />
                           </Col>
                           <Col xs={24} sm={6}>
+                            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                              ④ 课题曲
+                            </Text>
                             <Select
                               style={{ width: "100%" }}
                               value={scoreTask}
                               onChange={setScoreTask}
                               options={scoreTasks.map((t) => ({
                                 value: t.task_id,
-                                label: t.title || t.task_id,
+                                label: `${t.title || t.task_id}${t.subtitle ? ` · ${t.subtitle}` : ""}`,
                               }))}
                             />
                           </Col>
                         </Row>
 
+                        {currentScoringParticipant ? (
+                          <Space wrap size={8}>
+                            <Tag color="blue">
+                              赛道：{scoreTrackSpec?.name || scoreTrackId || "默认"}
+                            </Tag>
+                            <Tag
+                              color={
+                                currentScoringSelectedGames.length >= scoreMinGames
+                                  ? "success"
+                                  : "warning"
+                              }
+                            >
+                              选游进度：{currentScoringSelectedGames.length}/
+                              {scoreMinGames === scoreMaxGames
+                                ? scoreMinGames
+                                : `${scoreMinGames}~${scoreMaxGames}`}
+                            </Tag>
+                            {currentScoringSelectedGames.map((gid) => (
+                              <Tag
+                                key={gid}
+                                color={gid === scoreGame ? "processing" : "default"}
+                                style={{ cursor: "pointer" }}
+                                onClick={() => setScoreGame(gid)}
+                              >
+                                {gameNameById.get(gid) || gid}
+                              </Tag>
+                            ))}
+                          </Space>
+                        ) : null}
+
+                        {currentScoringParticipant &&
+                        currentScoringSelectedGames.length < scoreMinGames ? (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            message={`该选手当前仅选报 ${currentScoringSelectedGames.length}/${scoreMinGames} 个游戏，普通录分需先选满 ${scoreMinGames} 个游戏（或使用管理员强改）。`}
+                          />
+                        ) : null}
+
+                        {scoreTasks.length > 0 ? (
+                          <div>
+                            <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 6 }}>
+                              快速切换课题曲（点击卡片即可选中）：
+                            </Text>
+                            <Row gutter={[8, 8]}>
+                              {scoreTasks.map((t) => {
+                                const img = safeImageUrl(t.jacket_url);
+                                const existingRec = activeScoreByTask.get(t.task_id);
+                                const selected = t.task_id === scoreTask;
+                                return (
+                                  <Col xs={24} sm={12} md={8} key={t.task_id}>
+                                    <Card
+                                      size="small"
+                                      hoverable
+                                      onClick={() => setScoreTask(t.task_id)}
+                                      style={{
+                                        borderColor: selected ? "#1677ff" : undefined,
+                                        background: selected ? "rgba(22, 119, 255, 0.06)" : undefined,
+                                      }}
+                                      styles={{ body: { padding: 10 } }}
+                                    >
+                                      <Space align="center" size={10} style={{ width: "100%" }}>
+                                        {img ? (
+                                          <Image
+                                            width={40}
+                                            height={40}
+                                            src={img}
+                                            preview={false}
+                                            style={{ borderRadius: 6, objectFit: "cover" }}
+                                          />
+                                        ) : null}
+                                        <div style={{ minWidth: 0, flex: 1 }}>
+                                          <Text strong ellipsis style={{ display: "block", fontSize: 13 }}>
+                                            {t.title || t.task_id}
+                                          </Text>
+                                          <Space wrap size={4} style={{ marginTop: 2 }}>
+                                            {t.subtitle ? (
+                                              <Text type="secondary" style={{ fontSize: 11 }}>
+                                                {t.subtitle}
+                                              </Text>
+                                            ) : null}
+                                            {existingRec ? (
+                                              <Tag color="success" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                                当前 {existingRec.total_points} 分
+                                                {existingRec.locked_by_override ? " 🔒" : ""}
+                                              </Tag>
+                                            ) : (
+                                              <Tag style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                                未录分
+                                              </Tag>
+                                            )}
+                                          </Space>
+                                        </div>
+                                      </Space>
+                                    </Card>
+                                  </Col>
+                                );
+                              })}
+                            </Row>
+                          </div>
+                        ) : null}
+
                         <Row gutter={[12, 12]}>
-                          {activeInputFields.map((f) => (
-                            <Col xs={24} sm={8} key={f.key}>
-                              <Text type="secondary" style={{ fontSize: 12, display: "block" }}>
-                                {f.label || f.key}
-                              </Text>
-                              {f.field_type === "enum" ? (
-                                <Select
-                                  style={{ width: "100%", marginTop: 4 }}
-                                  value={scorePayload[f.key]}
-                                  onChange={(v) =>
-                                    setScorePayload((p) => ({ ...p, [f.key]: v }))
-                                  }
-                                  options={(f.options || []).map((o: string) => ({
-                                    value: o,
-                                    label: o,
-                                  }))}
-                                />
-                              ) : f.field_type === "boolean" ? (
-                                <Switch
-                                  style={{ marginTop: 8 }}
-                                  checked={Boolean(scorePayload[f.key])}
-                                  onChange={(v) =>
-                                    setScorePayload((p) => ({ ...p, [f.key]: v }))
-                                  }
-                                />
-                              ) : (
-                                <InputNumber
-                                  style={{ width: "100%", marginTop: 4 }}
-                                  value={scorePayload[f.key]}
-                                  onChange={(v) =>
-                                    setScorePayload((p) => ({ ...p, [f.key]: v }))
-                                  }
-                                />
-                              )}
-                            </Col>
-                          ))}
+                          {activeInputFields.map((f) => {
+                            const bounds: string[] = [];
+                            if (f.min_value !== null && f.min_value !== undefined) bounds.push(`≥ ${f.min_value}`);
+                            if (f.max_value !== null && f.max_value !== undefined) bounds.push(`≤ ${f.max_value}`);
+                            return (
+                              <Col xs={24} sm={8} key={f.key}>
+                                <Space size={4} style={{ marginBottom: 4 }}>
+                                  <Text strong style={{ fontSize: 12 }}>
+                                    {f.required !== false ? "* " : ""}
+                                    {f.label || f.key}
+                                  </Text>
+                                  <Text type="secondary" style={{ fontSize: 11 }}>
+                                    ({f.key}{bounds.length ? `，${bounds.join(" 且 ")}` : ""})
+                                  </Text>
+                                </Space>
+                                {f.field_type === "enum" ? (
+                                  <Select
+                                    style={{ width: "100%" }}
+                                    placeholder={`请选择${f.label || f.key}`}
+                                    value={scorePayload[f.key]}
+                                    onChange={(v) =>
+                                      setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                    }
+                                    options={(f.options || []).map((o: string) => ({
+                                      value: o,
+                                      label: o,
+                                    }))}
+                                  />
+                                ) : f.field_type === "boolean" ? (
+                                  <div style={{ paddingTop: 4 }}>
+                                    <Switch
+                                      checked={Boolean(scorePayload[f.key])}
+                                      onChange={(v) =>
+                                        setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                      }
+                                    />
+                                  </div>
+                                ) : (
+                                  <InputNumber
+                                    style={{ width: "100%" }}
+                                    placeholder={`输入${f.label || f.key}`}
+                                    min={f.min_value ?? undefined}
+                                    max={f.max_value ?? undefined}
+                                    precision={f.field_type === "integer" ? 0 : undefined}
+                                    value={scorePayload[f.key]}
+                                    onChange={(v) =>
+                                      setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                    }
+                                  />
+                                )}
+                              </Col>
+                            );
+                          })}
                         </Row>
 
                         {canOverride ? (
                           <Row gutter={[12, 8]} align="middle">
                             <Col xs={24} sm={14}>
                               <Input
-                                placeholder="强改原因（仅强改时必填）"
+                                placeholder="强改原因（仅管理员强改时必填）"
                                 value={overrideReason}
                                 onChange={(e) => setOverrideReason(e.target.value)}
                               />
@@ -1637,12 +1859,60 @@ export const TournamentPage: React.FC = () => {
 
                         {scorePreview ? (
                           <Alert
-                            type="info"
-                            message={`结果总分：${scorePreview.total_points}`}
+                            type={scorePreview.allowed === false ? "error" : "info"}
+                            showIcon
+                            message={
+                              <Space wrap size={8}>
+                                <Text strong>
+                                  {scorePreview.action === "create"
+                                    ? "首次录入"
+                                    : scorePreview.action === "update"
+                                      ? "更新成绩"
+                                      : scorePreview.action === "override"
+                                        ? "管理员强改"
+                                        : "试算结果"}
+                                </Text>
+                                <Tag color="blue">单曲总分：{scorePreview.total_points ?? "—"}</Tag>
+                                {typeof scorePreview.delta_points === "number" ? (
+                                  <Tag color={scorePreview.delta_points >= 0 ? "success" : "warning"}>
+                                    变化：{scorePreview.delta_points >= 0 ? "+" : ""}
+                                    {scorePreview.delta_points}
+                                  </Tag>
+                                ) : null}
+                                <Tag>
+                                  剩余更新：
+                                  {scorePreview.remaining_quota_after ?? "不限"}
+                                </Tag>
+                              </Space>
+                            }
                             description={
-                              <pre className="dr-pre">
-                                {JSON.stringify(scorePreview, null, 2)}
-                              </pre>
+                              <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                                {scorePreview.reason ? (
+                                  <Text type="danger">{scorePreview.reason}</Text>
+                                ) : null}
+                                {scorePreview.computed?.components ? (
+                                  <Space wrap size={6}>
+                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                      换算明细：
+                                    </Text>
+                                    {Object.entries(scorePreview.computed.components).map(
+                                      ([k, v]) => (
+                                        <Tag key={k}>
+                                          {k}: {String(v)}
+                                        </Tag>
+                                      ),
+                                    )}
+                                  </Space>
+                                ) : null}
+                                <details>
+                                  <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                                    查看完整回执 JSON
+                                  </summary>
+                                  <pre className="dr-pre" style={{ marginTop: 6 }}>
+                                    {JSON.stringify(scorePreview, null, 2)}
+                                  </pre>
+                                </details>
+                              </Space>
                             }
                           />
                         ) : null}
@@ -1658,8 +1928,29 @@ export const TournamentPage: React.FC = () => {
                         dataSource={scoresData?.items || []}
                         columns={[
                           { title: "ID", dataIndex: "id", width: 65 },
-                          { title: "选手 ID", dataIndex: "participant_id" },
-                          { title: "游戏 / 课题", render: (_, r: any) => `${r.game_id} / ${r.task_id}` },
+                          {
+                            title: "选手",
+                            render: (_, r: any) => {
+                              const p = participantById.get(r.participant_id);
+                              return p
+                                ? `#${r.participant_id} ${p.display_name}`
+                                : `#${r.participant_id}`;
+                            },
+                          },
+                          {
+                            title: "游戏 / 课题",
+                            render: (_, r: any) =>
+                              `${gameNameById.get(r.game_id) || r.game_id} / ${taskTitleByKey.get(`${r.game_id}:${r.task_id}`) || r.task_id}`,
+                          },
+                          {
+                            title: "原始成绩",
+                            render: (_, r: any) =>
+                              r.raw_payload && typeof r.raw_payload === "object"
+                                ? Object.entries(r.raw_payload)
+                                    .map(([k, v]) => `${k}=${v}`)
+                                    .join("，")
+                                : "—",
+                          },
                           { title: "总分", dataIndex: "total_points" },
                           {
                             title: "状态",
