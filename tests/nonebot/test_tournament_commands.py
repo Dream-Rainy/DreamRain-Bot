@@ -275,7 +275,8 @@ async def test_list_and_info_show_visible_tournament_and_tasks(
     assert "课题曲 1" not in views[1].markdown
     assert "课题曲 1" in views[2].plain_text
     assert JACKET_URL in views[2].plain_text
-    assert f"![封面]({JACKET_URL})" in views[2].markdown
+    assert "- **课题曲 1**" in views[2].markdown
+    assert "![封面]" not in views[2].markdown
 
 
 async def test_join_and_pick_select_games_for_self(
@@ -805,9 +806,10 @@ async def test_tour_info_game_enriches_chart_ref_from_arcade_helper(
     md = unquote(view.markdown)
     assert "テオ" in view.plain_text
     assert "Omoi" in view.plain_text
+    assert "https://assets2.lxns.net/maimai/jacket/834.png" in view.plain_text
     assert "DX MASTER 14+ (14.7)" in md
     assert "/mai.song 834" in md
-    assert "https://assets2.lxns.net/maimai/jacket/834.png" in md
+    assert "![封面]" not in md
 
 
 async def test_tour_pick_incremental_unpick_panel_and_score_guide_and_positional_payload(
@@ -895,5 +897,89 @@ async def test_tour_pick_incremental_unpick_panel_and_score_guide_and_positional
 
     await _dispatch(app, f"/tour score pick-cup {pid} g1 t1 3 100", 48)
     assert "单曲总分：4" in views[-1].plain_text
+
+
+async def test_tour_list_hides_group_restricted_and_draft_tournaments_in_unrelated_group_even_for_admin(
+    app, command_harness, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message, PrivateMessageEvent
+    from src.plugins.tournament.commands.handlers import tour_command
+
+    # Arrange: admin (1001) creates one group-restricted event (group 777) and one draft event
+    restricted = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="group777-cup",
+        name="七七七专属杯",
+        rule_spec=_rule(),
+        visibility_mode="groups",
+        allowed_group_ids=["777"],
+    )
+    await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        restricted.id,
+        expected_version=restricted.rule_version,
+        status="active",
+    )
+    await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin,
+        slug="secret-draft",
+        name="秘密草稿杯",
+        rule_spec=_rule(),
+    )
+    views = _capture(monkeypatch)
+
+    async def send_list(group_id: int | None, msg_id: int):
+        async with app.test_matcher(tour_command) as ctx:
+            bot = ctx.create_bot(
+                base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000"
+            )
+            if group_id is None:
+                event = PrivateMessageEvent(
+                    time=1,
+                    self_id=10000,
+                    post_type="message",
+                    sub_type="friend",
+                    user_id=1001,
+                    message_type="private",
+                    message_id=msg_id,
+                    message=Message("/tour list"),
+                    raw_message="/tour list",
+                    font=0,
+                    sender={"user_id": 1001, "nickname": "admin"},
+                )
+            else:
+                event = GroupMessageEvent(
+                    time=1,
+                    self_id=10000,
+                    post_type="message",
+                    sub_type="normal",
+                    user_id=1001,
+                    message_type="group",
+                    message_id=msg_id,
+                    message=Message("/tour list"),
+                    raw_message="/tour list",
+                    font=0,
+                    sender={"user_id": 1001, "nickname": "admin"},
+                    group_id=group_id,
+                )
+            ctx.receive_event(bot, event)
+
+    # Act 1: Unrelated group 456 -> must NOT show restricted or draft even for admin
+    await send_list(456, 60)
+    assert "星空杯" in views[-1].plain_text
+    assert "七七七专属杯" not in views[-1].plain_text
+    assert "秘密草稿杯" not in views[-1].plain_text
+
+    # Act 2: Allowed group 777 -> shows public + group777, still hides draft
+    await send_list(777, 61)
+    assert "星空杯" in views[-1].plain_text
+    assert "七七七专属杯" in views[-1].plain_text
+    assert "秘密草稿杯" not in views[-1].plain_text
+
+    # Act 3: Private chat -> admin sees public + group777 + draft
+    await send_list(None, 62)
+    assert "星空杯" in views[-1].plain_text
+    assert "七七七专属杯" in views[-1].plain_text
+    assert "秘密草稿杯" in views[-1].plain_text
 
 

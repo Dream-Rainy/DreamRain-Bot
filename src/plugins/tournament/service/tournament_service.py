@@ -171,7 +171,10 @@ class TournamentService:
             return event
 
     async def list_visible_tournaments(
-        self, actor: ActorContext
+        self,
+        actor: ActorContext,
+        *,
+        enforce_group_scope: bool = False,
     ) -> list[TournamentEvent]:
         async with self._session_factory() as session:
             repo = TournamentRepository(session)
@@ -180,7 +183,12 @@ class TournamentService:
                 member_perms = await self._permissions.get_member_permissions(
                     session, actor, event.id
                 )
-                if self._permissions.can_view_tournament(event, actor, member_perms):
+                if self._permissions.can_view_tournament(
+                    event,
+                    actor,
+                    member_perms,
+                    enforce_group_scope=enforce_group_scope,
+                ):
                     visible.append(event)
             return visible
 

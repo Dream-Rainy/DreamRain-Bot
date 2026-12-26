@@ -172,3 +172,46 @@ async def test_should_enrich_task_metadata_from_chart_ref(monkeypatch):
     assert meta.chart_label == "DX MASTER 14+ (14.7)"
     assert meta.jacket_url == "https://assets2.lxns.net/maimai/jacket/834.png"
     assert meta.lookup_command == "/mai.song 834"
+
+
+def test_should_use_arcade_songs_jacket_for_catalog_only_chunithm_and_maimai_songs():
+    # Arrange
+    sites = [
+        {
+            "gameCode": "chunithm",
+            "dataSourceUrl": "https://d12345.cloudfront.net",
+        },
+        {
+            "gameCode": "maimai",
+            "dataSourceUrl": "https://d99999.cloudfront.net",
+        },
+    ]
+
+    # Act & Assert: catalog_only / catalog:<id> must use arcade-songs CDN, never assets2.lxns.net
+    chuni_url = resolve_song_jacket_url(
+        "chunithm",
+        "catalog:999",
+        "jp_cover_999.jpg",
+        arcade_sites=sites,
+        catalog_only=True,
+    )
+    assert chuni_url == "https://d12345.cloudfront.net/img/cover/jp_cover_999.jpg"
+    assert "assets2.lxns.net" not in (chuni_url or "")
+
+    # Even if catalog_only flag wasn't passed, catalog:<id> prefix alone must never hit LXNS CDN
+    chuni_missing = resolve_song_jacket_url(
+        "chunithm",
+        "catalog:999",
+        "",
+        arcade_sites=sites,
+    )
+    assert chuni_missing is None
+
+    maimai_url = resolve_song_jacket_url(
+        "maimai",
+        "catalog:888",
+        "intl_888.png",
+        arcade_sites=sites,
+        catalog_only=True,
+    )
+    assert maimai_url == "https://d99999.cloudfront.net/img/cover/intl_888.png"

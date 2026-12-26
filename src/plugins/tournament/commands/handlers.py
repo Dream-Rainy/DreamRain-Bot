@@ -209,6 +209,17 @@ async def _actor(bot: Any, event: Any, context: PlatformContext) -> ActorContext
                 aliases = await identity.user_aliases(db, subjects)
         except Exception:
             pass
+    group_aliases = tuple(
+        dict.fromkeys(
+            gid
+            for gid in (
+                str(keys.group) if keys and keys.group else None,
+                str(context.group_id) if context.group_id is not None else None,
+                group_subject,
+            )
+            if gid
+        )
+    )
     return ActorContext(
         user_id=user_id,
         platform=_platform_name(context),
@@ -217,6 +228,7 @@ async def _actor(bot: Any, event: Any, context: PlatformContext) -> ActorContext
         subjects=subjects,
         group_subject=group_subject,
         aliases=aliases,
+        group_aliases=group_aliases,
     )
 
 
@@ -699,7 +711,9 @@ async def _dispatch(
 
     if subcommand == "list":
         return render_tournament_list(
-            await runtime.tournaments.list_visible_tournaments(actor),
+            await runtime.tournaments.list_visible_tournaments(
+                actor, enforce_group_scope=actor.is_group_context
+            ),
             group=actor.group_id is not None,
         )
 

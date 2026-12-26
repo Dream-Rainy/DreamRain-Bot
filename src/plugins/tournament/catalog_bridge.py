@@ -130,13 +130,24 @@ def resolve_song_jacket_url(
     *,
     arcade_sites: list[dict[str, Any]] | None = None,
     chunithm_assets_base_url: str | None = None,
+    catalog_only: bool = False,
 ) -> str | None:
     code = str(game_code or "").strip().lower()
     raw = str(image_name or "").strip()
     if raw.startswith(("http://", "https://")):
         return raw
 
+    is_catalog_only = bool(catalog_only) or str(song_id or "").strip().lower().startswith(
+        "catalog:"
+    )
+    if is_catalog_only:
+        if raw and arcade_sites:
+            return _arcade_image_url(code, raw, arcade_sites)
+        return None
+
     if code == "maimai":
+        if raw and not raw.startswith("jacket/") and arcade_sites:
+            return _arcade_image_url(code, raw, arcade_sites)
         match = _UI_JACKET_RE.search(raw) if raw else None
         if match:
             jacket_id = int(match.group(1))
@@ -148,6 +159,8 @@ def resolve_song_jacket_url(
         return f"{_MAIMAI_REMOTE_ASSETS_BASE_URL}/jacket/{jacket_id}.png" if jacket_id > 0 else None
 
     if code == "chunithm":
+        if raw and not raw.startswith("jacket/") and arcade_sites:
+            return _arcade_image_url(code, raw, arcade_sites)
         parsed = _parse_int_song_id(song_id)
         if parsed is None:
             return None
@@ -294,20 +307,37 @@ async def search_catalog_songs(
     except Exception:
         public_ids = {(c.game_code, c.game_song_id): c.game_song_id for c in hits}
 
-    # Batch hydrate SongData per game_code
+    # Batch hydrate SongData per game_code (distinguishing native CN vs catalog_only songs)
     songs_by_key: dict[tuple[str, str], Any] = {}
-    by_game_ids: dict[str, list[tuple[str, int]]] = {}
-    for candidate in hits:
-        pub = public_ids.get((candidate.game_code, candidate.game_song_id), candidate.game_song_id)
-        lookup_id = (
-            _parse_int_song_id(pub)
-            if candidate.game_code in {"maimai", "chunithm"}
-            else candidate.game_song_id
-        )
-        if lookup_id is not None:
-            by_game_ids.setdefault(candidate.game_code, []).append((str(pub), lookup_id))
+    for g_code in ("maimai", "chunithm"):
+        db_hits = [c for c in hits if c.game_code == g_code]
+        if not db_hits:
+            continue
+        try:
+            hydrated = await client.catalog.service.hydrate_candidates(db_hits)
+            for row in hydrated:
+                song = row.song_data
+                sid_key = (
+                    f"catalog:{row.song_id}"
+                    if getattr(song, "catalog_only", False)
+                    else str(row.song_id)
+                )
+                songs_by_key[(g_code, sid_key)] = song
+        except Exception:
+            pass
 
-    for g_code, pairs in by_game_ids.items():
+    generic_by_game: dict[str, list[tuple[str, int]]] = {}
+    for candidate in hits:
+        if candidate.game_code in {"maimai", "chunithm"}:
+            continue
+        pub = public_ids.get(
+            (candidate.game_code, candidate.game_song_id), candidate.game_song_id
+        )
+        generic_by_game.setdefault(candidate.game_code, []).append(
+            (str(pub), candidate.game_song_id)
+        )
+
+    for g_code, pairs in generic_by_game.items():
         try:
             loaded = await client.catalog.get_songs_by_ids(
                 g_code, [lookup_id for _, lookup_id in pairs]
@@ -318,7 +348,25 @@ async def search_catalog_songs(
             if lookup_id in loaded:
                 songs_by_key[(g_code, pub_str)] = loaded[lookup_id]
 
-    needs_sites = any(c.game_code not in {"maimai", "chunithm"} for c in hits)
+    needs_sites = any(
+        c.game_code not in {"maimai", "chunithm"}
+        or str(
+            public_ids.get((c.game_code, c.game_song_id), c.game_song_id)
+        ).startswith("catalog:")
+        or bool(
+            getattr(
+                songs_by_key.get(
+                    (
+                        c.game_code,
+                        str(public_ids.get((c.game_code, c.game_song_id), c.game_song_id)),
+                    )
+                ),
+                "catalog_only",
+                False,
+            )
+        )
+        for c in hits
+    )
     sites = await _load_arcade_sites(client) if needs_sites else []
 
     items: list[dict[str, Any]] = []
@@ -334,8 +382,13 @@ async def search_catalog_songs(
         title = str(getattr(song, "title", None) or candidate.title)
         artist = str(getattr(song, "artist", "") or "").strip()
         image_name = str(getattr(song, "image_name", "") or "").strip()
+        is_catalog_only = bool(getattr(song, "catalog_only", False)) or sid.lower().startswith("catalog:")
         jacket_url = resolve_song_jacket_url(
-            candidate.game_code, sid, image_name, arcade_sites=sites
+            candidate.game_code,
+            sid,
+            image_name,
+            arcade_sites=sites,
+            catalog_only=is_catalog_only,
         )
         charts = build_song_charts(candidate.game_code, sid, song) if song is not None else []
         items.append(
@@ -369,18 +422,26 @@ async def _fetch_songs_for_refs(
     if client is None:
         return {}
 
-    by_game: dict[str, list[tuple[str, int]]] = {}
+    native_by_game: dict[str, list[tuple[str, int]]] = {}
+    catalog_by_game: dict[str, list[tuple[str, int]]] = {}
     for ref in ref_list:
         gc = ref.game_code.strip().lower()
-        parsed = _parse_int_song_id(ref.song_id)
-        if parsed is not None:
-            by_game.setdefault(gc, []).append((ref.song_id, parsed))
+        raw_sid = ref.song_id.strip()
+        parsed = _parse_int_song_id(raw_sid)
+        if parsed is None:
+            continue
+        if raw_sid.lower().startswith("catalog:") and gc in {"maimai", "chunithm"}:
+            catalog_by_game.setdefault(gc, []).append((raw_sid, parsed))
+        else:
+            native_by_game.setdefault(gc, []).append((raw_sid, parsed))
 
-    needs_sites = any(gc not in {"maimai", "chunithm"} for gc in by_game)
+    needs_sites = bool(catalog_by_game) or any(
+        gc not in {"maimai", "chunithm"} for gc in native_by_game
+    )
     sites = await _load_arcade_sites(client) if needs_sites else []
 
     resolved: dict[tuple[str, str], tuple[Any, list[dict[str, Any]]]] = {}
-    for gc, pairs in by_game.items():
+    for gc, pairs in native_by_game.items():
         try:
             loaded = await client.catalog.get_songs_by_ids(
                 gc, [parsed for _, parsed in pairs]
@@ -391,6 +452,24 @@ async def _fetch_songs_for_refs(
             song = loaded.get(parsed)
             if song is not None:
                 resolved[(gc, raw_sid)] = (song, sites)
+
+    identities = getattr(client.catalog.service, "identities", None)
+    if identities is not None:
+        for gc, pairs in catalog_by_game.items():
+            try:
+                loaded = await identities.get_songs_by_ids(
+                    gc, [parsed for _, parsed in pairs]
+                )
+            except Exception:
+                loaded = {}
+            for raw_sid, parsed in pairs:
+                song = loaded.get(parsed)
+                if song is not None:
+                    try:
+                        song.catalog_only = True
+                    except Exception:
+                        pass
+                    resolved[(gc, raw_sid)] = (song, sites)
     return resolved
 
 
@@ -439,7 +518,11 @@ async def resolve_task_catalog_metadata(
             artist = str(getattr(song, "artist", "") or "").strip()
             image_name = str(getattr(song, "image_name", "") or "").strip()
             jacket_url = resolve_song_jacket_url(
-                gc, sid, image_name, arcade_sites=sites
+                gc,
+                sid,
+                image_name,
+                arcade_sites=sites,
+                catalog_only=bool(getattr(song, "catalog_only", False)),
             )
             chart_label = _pick_chart_label(
                 build_song_charts(gc, sid, song), ref

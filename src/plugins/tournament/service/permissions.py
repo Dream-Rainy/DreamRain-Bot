@@ -62,10 +62,27 @@ class ActorContext:
     group_subject: str | None = None
     aliases: tuple[str, ...] = ()
     member_group_ids: tuple[str, ...] = ()
+    group_aliases: tuple[str, ...] = ()
 
     @property
     def identity_ids(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((self.user_id, *self.aliases, *self.subjects)))
+
+    @property
+    def is_group_context(self) -> bool:
+        return (
+            self.group_id is not None
+            or self.group_subject is not None
+            or bool(self.group_aliases)
+        )
+
+    @property
+    def current_group_ids(self) -> frozenset[str]:
+        return frozenset(
+            gid
+            for gid in (self.group_id, self.group_subject, *self.group_aliases)
+            if gid is not None
+        )
 
     def matches_user(self, value: str | None) -> bool:
         return value is not None and value in self.identity_ids
@@ -184,16 +201,24 @@ class PermissionService:
         event: TournamentEvent,
         actor: ActorContext,
         member_perms: frozenset[TournamentPerm],
+        *,
+        enforce_group_scope: bool = False,
     ) -> bool:
+        if enforce_group_scope and actor.is_group_context:
+            if event.status == "draft":
+                return False
+            if event.visibility_mode == "public":
+                return True
+            return bool(
+                actor.current_group_ids.intersection(event.allowed_group_ids or ())
+            )
         if member_perms or actor.is_superuser:
             return True
         if event.status == "draft":
             return False
         if event.visibility_mode == "public":
             return True
-        group_ids = {
-            gid
-            for gid in (actor.group_id, actor.group_subject, *actor.member_group_ids)
-            if gid is not None
+        group_ids = set(actor.current_group_ids) | {
+            gid for gid in actor.member_group_ids if gid is not None
         }
         return bool(group_ids.intersection(event.allowed_group_ids or ()))

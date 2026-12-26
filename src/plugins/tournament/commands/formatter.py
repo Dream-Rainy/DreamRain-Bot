@@ -257,7 +257,14 @@ def render_tournament_info(
                     subtitle = _merge_task_subtitle(
                         task.subtitle, meta.chart_label if meta else None
                     )
-                    artist = meta.artist if meta and meta.artist else ""
+                    raw_artist = meta.artist if meta and meta.artist else ""
+                    artist = (
+                        ""
+                        if raw_artist
+                        and subtitle
+                        and raw_artist.casefold() in subtitle.casefold()
+                        else raw_artist
+                    )
                     jacket_url = task.jacket_url or (meta.jacket_url if meta else None)
                     lookup_cmd = meta.lookup_command if meta and meta.lookup_command else None
 
@@ -273,10 +280,7 @@ def render_tournament_info(
                     if lookup_cmd:
                         plain_lines.append(f"    查曲：{lookup_cmd}")
 
-                    if jacket_url:
-                        md_line = f"- [{title}]({jacket_url}) ![封面]({jacket_url})"
-                    else:
-                        md_line = f"- **{title}**"
+                    md_line = f"- **{title}**"
                     if subtitle:
                         md_line += f" · {subtitle}"
                     if artist:

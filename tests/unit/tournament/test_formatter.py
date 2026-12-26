@@ -160,11 +160,54 @@ def test_tournament_info_overview_shows_game_buttons_and_game_view_shows_tasks_a
     assert "课题曲 1" in detail.plain_text
     assert "Omoi" in detail.plain_text
     assert JACKET_URL in detail.plain_text
-    assert "课题曲 1" in detail_md
+    assert "- **课题曲 1**" in detail_md
     assert "DX MASTER 14+ (14.7)" in detail_md
-    assert f"![封面]({JACKET_URL})" in detail_md
+    assert "![封面]" not in detail_md
     assert "/mai.song 834" in detail_md
     assert "/tour info star-cup" in detail_md
+
+    # Act 3: Artist is not duplicated when subtitle already matches artist
+    dup_rule = _rule().model_copy(
+        update={
+            "stages": [
+                _rule().stages[0].model_copy(
+                    update={
+                        "track_pools": {
+                            "default": {
+                                "g1": [
+                                    TaskSpec(
+                                        task_id="t1",
+                                        title="Trinity Departure",
+                                        subtitle="Soleily",
+                                        jacket_url=JACKET_URL,
+                                    )
+                                ]
+                            }
+                        }
+                    }
+                )
+            ]
+        }
+    )
+    dup_view = render_tournament_info(
+        _event(),
+        dup_rule,
+        stage_id="qual",
+        game_id="g1",
+        task_metadata={
+            "t1": TaskCatalogMetadata(
+                game_code="ongeki",
+                song_id="12",
+                title="Trinity Departure",
+                artist="Soleily",
+                chart_label="",
+                jacket_url=JACKET_URL,
+                lookup_command="/arcade.song ongeki 12",
+            )
+        },
+    )
+    assert dup_view.markdown.count("Soleily") == 1
+    assert dup_view.plain_text.count("Soleily") == 1
 
 
 def test_participant_me_shows_components_total_and_remaining_quota():
