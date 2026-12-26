@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   AutoComplete,
@@ -38,6 +38,7 @@ import {
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { safeImageUrl } from "../api/client";
+import { RuleValidationIssue, validateRuleSpec } from "../utils/ruleValidation";
 import {
   AGGREGATION_MODE_OPTIONS,
   CHUNITHM_RANGE_RULES,
@@ -114,6 +115,13 @@ const FieldLabel: React.FC<{ title: string; tip?: string }> = ({ title, tip }) =
   </Space>
 );
 
+const InlineError: React.FC<{ msg?: string }> = ({ msg }) =>
+  msg ? (
+    <div style={{ color: "#ff4d4f", fontSize: 11, marginTop: 2, lineHeight: 1.35 }}>
+      {msg}
+    </div>
+  ) : null;
+
 export interface CatalogGameOption {
   game_code: string;
   label: string;
@@ -153,6 +161,7 @@ export interface RuleSchemaEditorProps {
   value: any;
   onChange: (next: any) => void;
   onJsonErrorChange?: (error: string) => void;
+  onValidationChange?: (errors: RuleValidationIssue[]) => void;
   template?: any;
   providers?: { provider_id: string; display_name?: string }[];
   catalogGames?: CatalogGameOption[];
@@ -166,6 +175,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   value,
   onChange,
   onJsonErrorChange,
+  onValidationChange,
   template,
   providers = [],
   catalogGames = [],
@@ -190,11 +200,44 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   const [pickerItems, setPickerItems] = useState<CatalogSongItem[]>([]);
   const [pickerAddedCount, setPickerAddedCount] = useState(0);
 
-  const spec = normalizeSpec(value);
+  const spec = useMemo(() => normalizeSpec(value), [value]);
   const games: any[] = spec.games;
   const tracks: any[] = spec.tracks;
   const stages: any[] = spec.stages;
   const leaderboards: any[] = spec.leaderboards;
+
+  const validationIssues = useMemo(() => validateRuleSpec(spec), [spec]);
+  const ruleErrors = useMemo(
+    () => validationIssues.filter((item) => item.severity === "error"),
+    [validationIssues],
+  );
+  const ruleWarnings = useMemo(
+    () => validationIssues.filter((item) => item.severity === "warning"),
+    [validationIssues],
+  );
+  const errorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const issue of ruleErrors) {
+      if (!map.has(issue.path)) map.set(issue.path, issue.message);
+    }
+    return map;
+  }, [ruleErrors]);
+  const errorFor = (path: string) => errorMap.get(path);
+  const errorsUnder = (prefix: string) =>
+    ruleErrors.filter((issue) => issue.path === prefix || issue.path.startsWith(prefix));
+  const stepErrorCount = (targetStep: 0 | 1 | 2 | 3) =>
+    ruleErrors.filter((issue) => issue.step === targetStep).length;
+
+  const jumpToIssue = (issue: RuleValidationIssue) => {
+    if (mode !== "guided" && !jsonError) {
+      setMode("guided");
+    }
+    setStep(issue.step);
+    if (issue.gameIdx !== undefined) setSelectedGameIdx(issue.gameIdx);
+    if (issue.stageIdx !== undefined) setSelectedStageIdx(issue.stageIdx);
+    if (issue.trackId) setPoolTrackId(issue.trackId);
+    if (issue.poolGameId) setPoolGameId(issue.poolGameId);
+  };
 
   const safeGameIdx = games.length ? Math.min(selectedGameIdx, games.length - 1) : 0;
   const activeGame = games[safeGameIdx] || null;
@@ -211,6 +254,10 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   useEffect(() => {
     onJsonErrorChange?.(jsonError);
   }, [jsonError, onJsonErrorChange]);
+
+  useEffect(() => {
+    onValidationChange?.(ruleErrors);
+  }, [ruleErrors, onValidationChange]);
 
   useEffect(() => {
     if (tracks.length && !tracks.some((t) => t.track_id === poolTrackId)) {
@@ -463,6 +510,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               style={{ width: "100%" }}
               min={1}
               precision={0}
+              status={errorFor("participation.team_min_size") ? "error" : undefined}
               value={spec.participation.team_min_size}
               onChange={(v) =>
                 commit((d) => {
@@ -470,6 +518,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 })
               }
             />
+            <InlineError msg={errorFor("participation.team_min_size")} />
           </Col>
           <Col xs={12} md={6}>
             <FieldLabel title="队伍最多人数" tip="每支队伍允许加入的最大成员数" />
@@ -477,6 +526,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               style={{ width: "100%" }}
               min={1}
               precision={0}
+              status={errorFor("participation.team_max_size") ? "error" : undefined}
               value={spec.participation.team_max_size}
               onChange={(v) =>
                 commit((d) => {
@@ -487,6 +537,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 })
               }
             />
+            <InlineError msg={errorFor("participation.team_max_size")} />
           </Col>
           <Col xs={24} sm={12}>
             <Space>
@@ -616,25 +667,34 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
             <Empty description="暂无游戏，请点击右上角「新增游戏」" />
           ) : (
             <Space wrap>
-              {games.map((g, idx) => (
-                <Tag
-                  key={`${g.game_id}-${idx}`}
-                  color={idx === safeGameIdx ? "blue" : "default"}
-                  style={{ cursor: "pointer", padding: "4px 10px", fontSize: 13 }}
-                  closable={games.length > 1}
-                  onClick={() => setSelectedGameIdx(idx)}
-                  onClose={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    commit((d) => {
-                      removeGameAt(d, idx);
-                    });
-                    setSelectedGameIdx(Math.max(0, idx - 1));
-                  }}
-                >
-                  {g.name || g.game_id} ({g.game_id})
-                </Tag>
-              ))}
+              {games.map((g, idx) => {
+                const gErrCount = errorsUnder(`games[${idx}]`).length;
+                return (
+                  <Tag
+                    key={`${g.game_id}-${idx}`}
+                    color={gErrCount > 0 ? "error" : idx === safeGameIdx ? "blue" : "default"}
+                    style={{
+                      cursor: "pointer",
+                      padding: "4px 10px",
+                      fontSize: 13,
+                      fontWeight: idx === safeGameIdx ? 600 : undefined,
+                    }}
+                    closable={games.length > 1}
+                    onClick={() => setSelectedGameIdx(idx)}
+                    onClose={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      commit((d) => {
+                        removeGameAt(d, idx);
+                      });
+                      setSelectedGameIdx(Math.max(0, idx - 1));
+                    }}
+                  >
+                    {g.name || g.game_id || `游戏 #${idx + 1}`} ({g.game_id || "未填ID"})
+                    {gErrCount > 0 ? ` · ${gErrCount} 错` : ""}
+                  </Tag>
+                );
+              })}
             </Space>
           )}
         </Card>
@@ -646,6 +706,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 <Col xs={24} sm={6}>
                   <FieldLabel title="游戏 ID（英文短码）" tip="用于关联曲库与拉分，例如 g1、maimai、chuni" />
                   <Input
+                    status={errorFor(`games[${safeGameIdx}].game_id`) ? "error" : undefined}
                     value={activeGame.game_id}
                     onChange={(e) =>
                       commit((d) => {
@@ -653,13 +714,16 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       })
                     }
                   />
+                  <InlineError msg={errorFor(`games[${safeGameIdx}].game_id`)} />
                 </Col>
                 <Col xs={24} sm={6}>
                   <FieldLabel title="游戏显示名称" tip="展示在 QQ 指令、曲库和榜单上的中文名称" />
                   <Input
+                    status={errorFor(`games[${safeGameIdx}].name`) ? "error" : undefined}
                     value={activeGame.name}
                     onChange={(e) => updateActiveGame((g) => { g.name = e.target.value; })}
                   />
+                  <InlineError msg={errorFor(`games[${safeGameIdx}].name`)} />
                 </Col>
                 <Col xs={12} sm={6}>
                   <FieldLabel
@@ -718,35 +782,49 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 columns={[
                   {
                     title: "字段键名 (英文字母开头)",
-                    width: 150,
-                    render: (_, f, idx) => (
-                      <Input
-                        size="small"
-                        value={f.key}
-                        placeholder="如 score"
-                        onChange={(e) =>
-                          updateActiveGame((g) => {
-                            g.input_fields[idx].key = e.target.value;
-                          })
-                        }
-                      />
-                    ),
+                    width: 170,
+                    render: (_, f, idx) => {
+                      const err = errorFor(`games[${safeGameIdx}].input_fields[${idx}].key`);
+                      return (
+                        <div>
+                          <Input
+                            size="small"
+                            status={err ? "error" : undefined}
+                            value={f.key}
+                            placeholder="如 score"
+                            onChange={(e) =>
+                              updateActiveGame((g) => {
+                                g.input_fields[idx].key = e.target.value;
+                              })
+                            }
+                          />
+                          <InlineError msg={err} />
+                        </div>
+                      );
+                    },
                   },
                   {
                     title: "中文显示名",
-                    width: 140,
-                    render: (_, f, idx) => (
-                      <Input
-                        size="small"
-                        value={f.label}
-                        placeholder="如 分数"
-                        onChange={(e) =>
-                          updateActiveGame((g) => {
-                            g.input_fields[idx].label = e.target.value;
-                          })
-                        }
-                      />
-                    ),
+                    width: 150,
+                    render: (_, f, idx) => {
+                      const err = errorFor(`games[${safeGameIdx}].input_fields[${idx}].label`);
+                      return (
+                        <div>
+                          <Input
+                            size="small"
+                            status={err ? "error" : undefined}
+                            value={f.label}
+                            placeholder="如 分数"
+                            onChange={(e) =>
+                              updateActiveGame((g) => {
+                                g.input_fields[idx].label = e.target.value;
+                              })
+                            }
+                          />
+                          <InlineError msg={err} />
+                        </div>
+                      );
+                    },
                   },
                   {
                     title: "字段类型",
@@ -773,61 +851,73 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   {
                     title: "选项 / 取值范围",
                     width: 260,
-                    render: (_, f, idx) =>
-                      f.field_type === "enum" ? (
-                        <Select
-                          mode="tags"
-                          size="small"
-                          style={{ width: "100%", minWidth: 200 }}
-                          open={false}
-                          suffixIcon={null}
-                          tokenSeparators={[",", "，"]}
-                          placeholder="输入选项按逗号或回车，如 Basic, Adv, Exp, Master"
-                          value={Array.isArray(f.options) ? f.options : []}
-                          onChange={(vals: string[]) =>
-                            updateActiveGame((g) => {
-                              const cleaned = Array.from(
-                                new Set(
-                                  (vals || [])
-                                    .map((s) => String(s).trim())
-                                    .filter(Boolean),
-                                ),
-                              );
-                              g.input_fields[idx].options = cleaned;
-                            })
-                          }
-                        />
+                    render: (_, f, idx) => {
+                      const optErr = errorFor(`games[${safeGameIdx}].input_fields[${idx}].options`);
+                      const boundErr = errorFor(`games[${safeGameIdx}].input_fields[${idx}].bounds`);
+                      return f.field_type === "enum" ? (
+                        <div>
+                          <Select
+                            mode="tags"
+                            size="small"
+                            status={optErr ? "error" : undefined}
+                            style={{ width: "100%", minWidth: 200 }}
+                            open={false}
+                            suffixIcon={null}
+                            tokenSeparators={[",", "，"]}
+                            placeholder="输入选项按逗号或回车，如 Basic, Adv, Exp, Master"
+                            value={Array.isArray(f.options) ? f.options : []}
+                            onChange={(vals: string[]) =>
+                              updateActiveGame((g) => {
+                                const cleaned = Array.from(
+                                  new Set(
+                                    (vals || [])
+                                      .map((s) => String(s).trim())
+                                      .filter(Boolean),
+                                  ),
+                                );
+                                g.input_fields[idx].options = cleaned;
+                              })
+                            }
+                          />
+                          <InlineError msg={optErr} />
+                        </div>
                       ) : f.field_type === "number" || f.field_type === "integer" ? (
-                        <Space size={4}>
-                          <InputNumber
-                            size="small"
-                            placeholder="最小"
-                            style={{ width: 90 }}
-                            value={f.min_value}
-                            onChange={(v) =>
-                              updateActiveGame((g) => {
-                                g.input_fields[idx].min_value = v ?? null;
-                              })
-                            }
-                          />
-                          <span>~</span>
-                          <InputNumber
-                            size="small"
-                            placeholder="最大"
-                            style={{ width: 95 }}
-                            value={f.max_value}
-                            onChange={(v) =>
-                              updateActiveGame((g) => {
-                                g.input_fields[idx].max_value = v ?? null;
-                              })
-                            }
-                          />
-                        </Space>
+                        <div>
+                          <Space size={4}>
+                            <InputNumber
+                              size="small"
+                              status={boundErr ? "error" : undefined}
+                              placeholder="最小"
+                              style={{ width: 90 }}
+                              value={f.min_value}
+                              onChange={(v) =>
+                                updateActiveGame((g) => {
+                                  g.input_fields[idx].min_value = v ?? null;
+                                })
+                              }
+                            />
+                            <span>~</span>
+                            <InputNumber
+                              size="small"
+                              status={boundErr ? "error" : undefined}
+                              placeholder="最大"
+                              style={{ width: 95 }}
+                              value={f.max_value}
+                              onChange={(v) =>
+                                updateActiveGame((g) => {
+                                  g.input_fields[idx].max_value = v ?? null;
+                                })
+                              }
+                            />
+                          </Space>
+                          <InlineError msg={boundErr} />
+                        </div>
                       ) : (
                         <Text type="secondary" style={{ fontSize: 12 }}>
                           是 / 否
                         </Text>
-                      ),
+                      );
+                    },
                   },
                   {
                     title: "必填",
@@ -893,12 +983,21 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   ...numericFieldKeys(activeGame),
                   ...componentVarsBefore(activeGame, cIdx),
                 ];
+                const compPrefix = `games[${safeGameIdx}].scoring.components[${cIdx}]`;
+                const compErrs = errorsUnder(compPrefix);
                 return (
                   <Card
                     key={cIdx}
                     size="small"
                     type="inner"
-                    title={`计分项 #${cIdx + 1}：${comp.label || comp.key || "未命名"}`}
+                    title={
+                      <Space size={8}>
+                        <span>{`计分项 #${cIdx + 1}：${comp.label || comp.key || "未命名"}`}</span>
+                        {compErrs.length > 0 ? (
+                          <Tag color="error">{compErrs.length} 处错误</Tag>
+                        ) : null}
+                      </Space>
+                    }
                     extra={
                       <Button
                         size="small"
@@ -921,6 +1020,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                         <Col xs={12} sm={6}>
                           <FieldLabel title="计分项键名" tip="可供后续公式或总分公式引用，如 diff_pt、score_pt" />
                           <Input
+                            status={errorFor(`${compPrefix}.key`) ? "error" : undefined}
                             value={comp.key}
                             onChange={(e) =>
                               updateActiveGame((g) => {
@@ -928,10 +1028,12 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               })
                             }
                           />
+                          <InlineError msg={errorFor(`${compPrefix}.key`)} />
                         </Col>
                         <Col xs={12} sm={6}>
                           <FieldLabel title="中文名称" tip="展示在成绩明细中的名称，如 难度底分" />
                           <Input
+                            status={errorFor(`${compPrefix}.label`) ? "error" : undefined}
                             value={comp.label}
                             onChange={(e) =>
                               updateActiveGame((g) => {
@@ -939,6 +1041,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               })
                             }
                           />
+                          <InlineError msg={errorFor(`${compPrefix}.label`)} />
                         </Col>
                         <Col xs={24} sm={6}>
                           <FieldLabel title="换算方式" tip="决定如何从录入字段算出该项得分" />
@@ -988,6 +1091,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                             />
                             <Select
                               style={{ width: "100%" }}
+                              status={errorFor(`${compPrefix}.source_field`) ? "error" : undefined}
                               placeholder="选择来源字段"
                               value={comp.source_field || undefined}
                               onChange={(v) =>
@@ -1009,6 +1113,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                 label: `${f.label || f.key} (${f.key})`,
                               }))}
                             />
+                            <InlineError msg={errorFor(`${compPrefix}.source_field`)} />
                           </Col>
                         ) : null}
                       </Row>
@@ -1089,6 +1194,9 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                 添加选项分值
                               </Button>
                             </Space>
+                            {errorFor(`${compPrefix}.mapping`) ? (
+                              <Alert type="error" showIcon message={errorFor(`${compPrefix}.mapping`)} />
+                            ) : null}
                             {hasMismatch ? (
                               <Alert
                                 type="warning"
@@ -1220,6 +1328,9 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               添加档位
                             </Button>
                           </Space>
+                          {errorFor(`${compPrefix}.rules`) ? (
+                            <Alert type="error" showIcon message={errorFor(`${compPrefix}.rules`)} />
+                          ) : null}
                           <Table<any>
                             size="small"
                             pagination={false}
@@ -1261,35 +1372,42 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               },
                               {
                                 title: "上界 (max，可选)",
-                                render: (_, r, rIdx) => (
-                                  <Space size={4}>
-                                    <Select
-                                      size="small"
-                                      style={{ width: 64 }}
-                                      value={r.max_inclusive !== false}
-                                      onChange={(val) =>
-                                        updateActiveGame((g) => {
-                                          g.scoring.components[cIdx].rules[rIdx].max_inclusive = val;
-                                        })
-                                      }
-                                      options={[
-                                        { value: true, label: "≤" },
-                                        { value: false, label: "<" },
-                                      ]}
-                                    />
-                                    <InputNumber
-                                      size="small"
-                                      placeholder="不限"
-                                      style={{ width: 110 }}
-                                      value={r.max}
-                                      onChange={(val) =>
-                                        updateActiveGame((g) => {
-                                          g.scoring.components[cIdx].rules[rIdx].max = val ?? null;
-                                        })
-                                      }
-                                    />
-                                  </Space>
-                                ),
+                                render: (_, r, rIdx) => {
+                                  const rowErr = errorFor(`${compPrefix}.rules[${rIdx}]`);
+                                  return (
+                                    <div>
+                                      <Space size={4}>
+                                        <Select
+                                          size="small"
+                                          style={{ width: 64 }}
+                                          value={r.max_inclusive !== false}
+                                          onChange={(val) =>
+                                            updateActiveGame((g) => {
+                                              g.scoring.components[cIdx].rules[rIdx].max_inclusive = val;
+                                            })
+                                          }
+                                          options={[
+                                            { value: true, label: "≤" },
+                                            { value: false, label: "<" },
+                                          ]}
+                                        />
+                                        <InputNumber
+                                          size="small"
+                                          status={rowErr ? "error" : undefined}
+                                          placeholder="不限"
+                                          style={{ width: 110 }}
+                                          value={r.max}
+                                          onChange={(val) =>
+                                            updateActiveGame((g) => {
+                                              g.scoring.components[cIdx].rules[rIdx].max = val ?? null;
+                                            })
+                                          }
+                                        />
+                                      </Space>
+                                      <InlineError msg={rowErr} />
+                                    </div>
+                                  );
+                                },
                               },
                               {
                                 title: "对应得分",
@@ -1366,6 +1484,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               <FieldLabel title="下限截断" />
                               <InputNumber
                                 style={{ width: "100%" }}
+                                status={errorFor(`${compPrefix}.clamp`) ? "error" : undefined}
                                 placeholder="不限"
                                 value={comp.clamp_min}
                                 onChange={(v) =>
@@ -1379,6 +1498,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               <FieldLabel title="上限截断" />
                               <InputNumber
                                 style={{ width: "100%" }}
+                                status={errorFor(`${compPrefix}.clamp`) ? "error" : undefined}
                                 placeholder="不限"
                                 value={comp.clamp_max}
                                 onChange={(v) =>
@@ -1387,11 +1507,13 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                   })
                                 }
                               />
+                              <InlineError msg={errorFor(`${compPrefix}.clamp`)} />
                             </Col>
                             <Col xs={8} sm={4}>
                               <FieldLabel title="保留小数位" />
                               <InputNumber
                                 style={{ width: "100%" }}
+                                status={errorFor(`${compPrefix}.precision`) ? "error" : undefined}
                                 min={0}
                                 precision={0}
                                 placeholder="不限"
@@ -1402,6 +1524,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                   })
                                 }
                               />
+                              <InlineError msg={errorFor(`${compPrefix}.precision`)} />
                             </Col>
                           </Row>
                         </Space>
@@ -1415,6 +1538,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                           />
                           <Input
                             className="dr-mono"
+                            status={errorFor(`${compPrefix}.expression`) ? "error" : undefined}
                             placeholder="例如 round(score * 0.1, 2)"
                             value={comp.expression || ""}
                             onChange={(e) =>
@@ -1423,6 +1547,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               })
                             }
                           />
+                          <InlineError msg={errorFor(`${compPrefix}.expression`)} />
                           <Space wrap size={[6, 6]}>
                             <Text type="secondary" style={{ fontSize: 12 }}>
                               可用变量（点击插入）：
@@ -1493,6 +1618,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   />
                   <Input
                     className="dr-mono"
+                    status={
+                      errorFor(`games[${safeGameIdx}].scoring.total_formula`)
+                        ? "error"
+                        : undefined
+                    }
                     placeholder="留空默认全部计分项求和，例如 diff_pt + score_pt"
                     value={activeGame.scoring?.total_formula || ""}
                     onChange={(e) =>
@@ -1501,6 +1631,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       })
                     }
                   />
+                  <InlineError msg={errorFor(`games[${safeGameIdx}].scoring.total_formula`)} />
                   <Space wrap size={[6, 6]} style={{ marginTop: 8 }}>
                     <Text type="secondary" style={{ fontSize: 12 }}>
                       <CalculatorOutlined /> 可用变量：
@@ -1548,53 +1679,60 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     tip="例如总底分都是 18 分时，再比较原始达成率总和（键名填 score，表达式填 score）"
                   />
                   <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                    {tieEntries.map(([k, expr], tIdx) => (
-                      <Space.Compact key={tIdx} style={{ width: "100%" }}>
-                        <Input
-                          size="small"
-                          style={{ flex: "0 1 40%", minWidth: 0 }}
-                          value={k}
-                          placeholder="指标名如 score"
-                          onChange={(e) =>
-                            updateActiveGame((g) => {
-                              const entries = Object.entries(g.scoring.tie_metrics || {});
-                              entries[tIdx] = [e.target.value, expr];
-                              g.scoring.tie_metrics = Object.fromEntries(
-                                entries.filter(([ek]) => ek),
-                              );
-                            })
-                          }
-                        />
-                        <Input
-                          size="small"
-                          style={{ flex: 1, minWidth: 0 }}
-                          className="dr-mono"
-                          value={expr}
-                          placeholder="公式如 score"
-                          onChange={(e) =>
-                            updateActiveGame((g) => {
-                              g.scoring.tie_metrics = {
-                                ...(g.scoring.tie_metrics || {}),
-                                [k]: e.target.value,
-                              };
-                            })
-                          }
-                        />
-                        <Button
-                          size="small"
-                          danger
-                          style={{ flex: "none" }}
-                          icon={<DeleteOutlined />}
-                          onClick={() =>
-                            updateActiveGame((g) => {
-                              const next = { ...(g.scoring.tie_metrics || {}) };
-                              delete next[k];
-                              g.scoring.tie_metrics = next;
-                            })
-                          }
-                        />
-                      </Space.Compact>
-                    ))}
+                    {tieEntries.map(([k, expr], tIdx) => {
+                      const tieErr = errorFor(`games[${safeGameIdx}].scoring.tie_metrics.${k}`);
+                      return (
+                        <div key={tIdx}>
+                          <Space.Compact style={{ width: "100%" }}>
+                            <Input
+                              size="small"
+                              style={{ flex: "0 1 40%", minWidth: 0 }}
+                              value={k}
+                              placeholder="指标名如 score"
+                              onChange={(e) =>
+                                updateActiveGame((g) => {
+                                  const entries = Object.entries(g.scoring.tie_metrics || {});
+                                  entries[tIdx] = [e.target.value, expr];
+                                  g.scoring.tie_metrics = Object.fromEntries(
+                                    entries.filter(([ek]) => ek),
+                                  );
+                                })
+                              }
+                            />
+                            <Input
+                              size="small"
+                              status={tieErr ? "error" : undefined}
+                              style={{ flex: 1, minWidth: 0 }}
+                              className="dr-mono"
+                              value={expr}
+                              placeholder="公式如 score"
+                              onChange={(e) =>
+                                updateActiveGame((g) => {
+                                  g.scoring.tie_metrics = {
+                                    ...(g.scoring.tie_metrics || {}),
+                                    [k]: e.target.value,
+                                  };
+                                })
+                              }
+                            />
+                            <Button
+                              size="small"
+                              danger
+                              style={{ flex: "none" }}
+                              icon={<DeleteOutlined />}
+                              onClick={() =>
+                                updateActiveGame((g) => {
+                                  const next = { ...(g.scoring.tie_metrics || {}) };
+                                  delete next[k];
+                                  g.scoring.tie_metrics = next;
+                                })
+                              }
+                            />
+                          </Space.Compact>
+                          <InlineError msg={tieErr} />
+                        </div>
+                      );
+                    })}
                     <Button
                       size="small"
                       type="dashed"
@@ -1673,66 +1811,87 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               {
                 title: "赛道 ID",
                 width: 150,
-                render: (_, t, idx) => (
-                  <Input
-                    size="small"
-                    value={t.track_id}
-                    onChange={(e) =>
-                      commit((d) => {
-                        renameTrackId(d, idx, e.target.value);
-                      })
-                    }
-                  />
-                ),
+                render: (_, t, idx) => {
+                  const err = errorFor(`tracks[${idx}].track_id`);
+                  return (
+                    <div>
+                      <Input
+                        size="small"
+                        status={err ? "error" : undefined}
+                        value={t.track_id}
+                        onChange={(e) =>
+                          commit((d) => {
+                            renameTrackId(d, idx, e.target.value);
+                          })
+                        }
+                      />
+                      <InlineError msg={err} />
+                    </div>
+                  );
+                },
               },
               {
                 title: "赛道名称",
                 width: 180,
-                render: (_, t, idx) => (
-                  <Input
-                    size="small"
-                    value={t.name}
-                    onChange={(e) =>
-                      commit((d) => {
-                        d.tracks[idx].name = e.target.value;
-                      })
-                    }
-                  />
-                ),
+                render: (_, t, idx) => {
+                  const err = errorFor(`tracks[${idx}].name`);
+                  return (
+                    <div>
+                      <Input
+                        size="small"
+                        status={err ? "error" : undefined}
+                        value={t.name}
+                        onChange={(e) =>
+                          commit((d) => {
+                            d.tracks[idx].name = e.target.value;
+                          })
+                        }
+                      />
+                      <InlineError msg={err} />
+                    </div>
+                  );
+                },
               },
               {
                 title: "限定游戏（留空表示全部游戏可用）",
-                render: (_, t, idx) => (
-                  <Select
-                    size="small"
-                    mode="multiple"
-                    allowClear
-                    style={{ width: "100%" }}
-                    placeholder="留空 = 全部游戏可用"
-                    value={t.allowed_game_ids || []}
-                    onChange={(vals: string[]) =>
-                      commit((d) => {
-                        const trackId = d.tracks[idx]?.track_id;
-                        d.tracks[idx].allowed_game_ids = vals.length ? vals : null;
-                        if (vals.length && trackId !== undefined) {
-                          const allowed = new Set(vals);
-                          for (const stage of d.stages) {
-                            const pools = stage.track_pools?.[trackId];
-                            if (pools && typeof pools === "object") {
-                              for (const gid of Object.keys(pools)) {
-                                if (!allowed.has(gid)) delete pools[gid];
+                render: (_, t, idx) => {
+                  const err = errorFor(`tracks[${idx}].allowed_game_ids`);
+                  return (
+                    <div>
+                      <Select
+                        size="small"
+                        mode="multiple"
+                        allowClear
+                        status={err ? "error" : undefined}
+                        style={{ width: "100%" }}
+                        placeholder="留空 = 全部游戏可用"
+                        value={t.allowed_game_ids || []}
+                        onChange={(vals: string[]) =>
+                          commit((d) => {
+                            const trackId = d.tracks[idx]?.track_id;
+                            d.tracks[idx].allowed_game_ids = vals.length ? vals : null;
+                            if (vals.length && trackId !== undefined) {
+                              const allowed = new Set(vals);
+                              for (const stage of d.stages) {
+                                const pools = stage.track_pools?.[trackId];
+                                if (pools && typeof pools === "object") {
+                                  for (const gid of Object.keys(pools)) {
+                                    if (!allowed.has(gid)) delete pools[gid];
+                                  }
+                                }
                               }
                             }
-                          }
+                          })
                         }
-                      })
-                    }
-                    options={games.map((g) => ({
-                      value: g.game_id,
-                      label: `${g.name || g.game_id} (${g.game_id})`,
-                    }))}
-                  />
-                ),
+                        options={games.map((g) => ({
+                          value: g.game_id,
+                          label: `${g.name || g.game_id} (${g.game_id})`,
+                        }))}
+                      />
+                      <InlineError msg={err} />
+                    </div>
+                  );
+                },
               },
               {
                 title: "删",
@@ -1810,25 +1969,34 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
           }
         >
           <Space wrap>
-            {stages.map((s, idx) => (
-              <Tag
-                key={`${s.stage_id}-${idx}`}
-                color={idx === safeStageIdx ? "blue" : "default"}
-                style={{ cursor: "pointer", padding: "4px 10px", fontSize: 13 }}
-                closable={stages.length > 1}
-                onClick={() => setSelectedStageIdx(idx)}
-                onClose={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  commit((d) => {
-                    removeStageAt(d, idx);
-                  });
-                  setSelectedStageIdx(Math.max(0, idx - 1));
-                }}
-              >
-                {s.name || s.stage_id} ({s.stage_id})
-              </Tag>
-            ))}
+            {stages.map((s, idx) => {
+              const sErrCount = errorsUnder(`stages[${idx}]`).length;
+              return (
+                <Tag
+                  key={`${s.stage_id}-${idx}`}
+                  color={sErrCount > 0 ? "error" : idx === safeStageIdx ? "blue" : "default"}
+                  style={{
+                    cursor: "pointer",
+                    padding: "4px 10px",
+                    fontSize: 13,
+                    fontWeight: idx === safeStageIdx ? 600 : undefined,
+                  }}
+                  closable={stages.length > 1}
+                  onClick={() => setSelectedStageIdx(idx)}
+                  onClose={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    commit((d) => {
+                      removeStageAt(d, idx);
+                    });
+                    setSelectedStageIdx(Math.max(0, idx - 1));
+                  }}
+                >
+                  {s.name || s.stage_id || `阶段 #${idx + 1}`} ({s.stage_id || "未填ID"})
+                  {sErrCount > 0 ? ` · ${sErrCount} 错` : ""}
+                </Tag>
+              );
+            })}
           </Space>
         </Card>
 
@@ -1839,6 +2007,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 <Col xs={12} sm={6}>
                   <FieldLabel title="阶段 ID" />
                   <Input
+                    status={errorFor(`stages[${safeStageIdx}].stage_id`) ? "error" : undefined}
                     value={activeStage.stage_id}
                     onChange={(e) =>
                       commit((d) => {
@@ -1846,13 +2015,16 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       })
                     }
                   />
+                  <InlineError msg={errorFor(`stages[${safeStageIdx}].stage_id`)} />
                 </Col>
                 <Col xs={12} sm={6}>
                   <FieldLabel title="阶段名称" />
                   <Input
+                    status={errorFor(`stages[${safeStageIdx}].name`) ? "error" : undefined}
                     value={activeStage.name}
                     onChange={(e) => updateActiveStage((s) => { s.name = e.target.value; })}
                   />
+                  <InlineError msg={errorFor(`stages[${safeStageIdx}].name`)} />
                 </Col>
                 <Col xs={12} sm={6}>
                   <FieldLabel title="阶段状态" />
@@ -1885,12 +2057,20 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                           style={{ width: "100%" }}
                           min={1}
                           precision={0}
+                          status={
+                            errorFor(`stages[${safeStageIdx}].game_selection.min_games`)
+                              ? "error"
+                              : undefined
+                          }
                           value={activeStage.game_selection?.min_games ?? 1}
                           onChange={(v) =>
                             updateActiveStage((s) => {
                               s.game_selection.min_games = Math.max(1, Number(v || 1));
                             })
                           }
+                        />
+                        <InlineError
+                          msg={errorFor(`stages[${safeStageIdx}].game_selection.min_games`)}
                         />
                       </Col>
                       <Col span={12}>
@@ -1899,6 +2079,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                           style={{ width: "100%" }}
                           min={1}
                           precision={0}
+                          status={
+                            errorFor(`stages[${safeStageIdx}].game_selection.max_games`)
+                              ? "error"
+                              : undefined
+                          }
                           value={activeStage.game_selection?.max_games ?? 1}
                           onChange={(v) =>
                             updateActiveStage((s) => {
@@ -1908,6 +2093,9 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               );
                             })
                           }
+                        />
+                        <InlineError
+                          msg={errorFor(`stages[${safeStageIdx}].game_selection.max_games`)}
                         />
                       </Col>
                       <Col span={24}>
@@ -2061,26 +2249,68 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 课题曲库（直接选择「赛道 × 游戏」管理课题曲，无需手敲键名）
               </Divider>
 
+              {(() => {
+                const stagePoolErrs = errorsUnder(`stages[${safeStageIdx}].track_pools`);
+                return stagePoolErrs.length > 0 ? (
+                  <Alert
+                    type="error"
+                    showIcon
+                    message={`本阶段课题曲库有 ${stagePoolErrs.length} 处问题`}
+                    description={
+                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                        {stagePoolErrs.map((issue) => (
+                          <Space key={issue.id} wrap size={6}>
+                            <Text style={{ fontSize: 12 }}>
+                              <strong>{issue.location}</strong>：{issue.message}
+                            </Text>
+                            {issue.trackId && issue.poolGameId ? (
+                              <Button
+                                size="small"
+                                type="link"
+                                style={{ padding: 0, height: "auto" }}
+                                onClick={() => jumpToIssue(issue)}
+                              >
+                                切换到此曲库
+                              </Button>
+                            ) : null}
+                          </Space>
+                        ))}
+                      </Space>
+                    }
+                  />
+                ) : null;
+              })()}
+
               <Space wrap>
                 <Text strong>赛道：</Text>
                 <Select
-                  style={{ width: 180, maxWidth: "100%" }}
+                  style={{ width: 210, maxWidth: "100%" }}
                   value={poolTrackId || undefined}
                   onChange={setPoolTrackId}
-                  options={tracks.map((t) => ({
-                    value: t.track_id,
-                    label: `${t.name || t.track_id} (${t.track_id})`,
-                  }))}
+                  options={tracks.map((t) => {
+                    const tErr = errorsUnder(`stages[${safeStageIdx}].track_pools.${t.track_id}`).length;
+                    return {
+                      value: t.track_id,
+                      label: `${t.name || t.track_id} (${t.track_id})${tErr ? ` · ${tErr} 错` : ""}`,
+                    };
+                  })}
                 />
                 <Text strong>游戏：</Text>
                 <Select
-                  style={{ width: 200, maxWidth: "100%" }}
+                  style={{ width: 240, maxWidth: "100%" }}
                   value={poolGameId || undefined}
                   onChange={setPoolGameId}
-                  options={games.map((g) => ({
-                    value: g.game_id,
-                    label: `${g.name || g.game_id} (${g.game_id})`,
-                  }))}
+                  options={games.map((g) => {
+                    const count =
+                      activeStage?.track_pools?.[poolTrackId]?.[g.game_id]?.length || 0;
+                    const pErr = errorsUnder(
+                      `stages[${safeStageIdx}].track_pools.${poolTrackId}.${g.game_id}`,
+                    ).length;
+                    return {
+                      value: g.game_id,
+                      label: `${g.name || g.game_id} (${g.game_id}) · ${count} 首${pErr ? ` · ${pErr} 错` : ""}`,
+                    };
+                  })}
                 />
                 <Button
                   type="dashed"
@@ -2149,18 +2379,27 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   },
                   {
                     title: "课题 ID",
-                    width: 110,
-                    render: (_, t, idx) => (
-                      <Input
-                        size="small"
-                        value={t.task_id}
-                        onChange={(e) => {
-                          const copy = clone(activeTasks);
-                          copy[idx].task_id = e.target.value;
-                          setPoolTasks(copy);
-                        }}
-                      />
-                    ),
+                    width: 140,
+                    render: (_, t, idx) => {
+                      const err = errorFor(
+                        `stages[${safeStageIdx}].track_pools.${poolTrackId}.${poolGameId}[${idx}].task_id`,
+                      );
+                      return (
+                        <div>
+                          <Input
+                            size="small"
+                            status={err ? "error" : undefined}
+                            value={t.task_id}
+                            onChange={(e) => {
+                              const copy = clone(activeTasks);
+                              copy[idx].task_id = e.target.value;
+                              setPoolTasks(copy);
+                            }}
+                          />
+                          <InlineError msg={err} />
+                        </div>
+                      );
+                    },
                   },
                   {
                     title: "课题曲名称",
@@ -2212,18 +2451,27 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   },
                   {
                     title: "曲绘 URL（可选）",
-                    render: (_, t, idx) => (
-                      <Input
-                        size="small"
-                        value={t.jacket_url || ""}
-                        placeholder="https://..."
-                        onChange={(e) => {
-                          const copy = clone(activeTasks);
-                          copy[idx].jacket_url = e.target.value.trim() || null;
-                          setPoolTasks(copy);
-                        }}
-                      />
-                    ),
+                    render: (_, t, idx) => {
+                      const err = errorFor(
+                        `stages[${safeStageIdx}].track_pools.${poolTrackId}.${poolGameId}[${idx}].jacket_url`,
+                      );
+                      return (
+                        <div>
+                          <Input
+                            size="small"
+                            status={err ? "error" : undefined}
+                            value={t.jacket_url || ""}
+                            placeholder="https://..."
+                            onChange={(e) => {
+                              const copy = clone(activeTasks);
+                              copy[idx].jacket_url = e.target.value.trim() || null;
+                              setPoolTasks(copy);
+                            }}
+                          />
+                          <InlineError msg={err} />
+                        </div>
+                      );
+                    },
                   },
                   {
                     title: "操作",
@@ -2508,6 +2756,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                 <Col xs={12} sm={6}>
                   <FieldLabel title="榜单 ID" />
                   <Input
+                    status={errorFor(`leaderboards[${bIdx}].leaderboard_id`) ? "error" : undefined}
                     value={board.leaderboard_id}
                     onChange={(e) =>
                       commit((d) => {
@@ -2515,10 +2764,12 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       })
                     }
                   />
+                  <InlineError msg={errorFor(`leaderboards[${bIdx}].leaderboard_id`)} />
                 </Col>
                 <Col xs={12} sm={6}>
                   <FieldLabel title="榜单标题" />
                   <Input
+                    status={errorFor(`leaderboards[${bIdx}].title`) ? "error" : undefined}
                     value={board.title}
                     onChange={(e) =>
                       commit((d) => {
@@ -2526,6 +2777,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       })
                     }
                   />
+                  <InlineError msg={errorFor(`leaderboards[${bIdx}].title`)} />
                 </Col>
                 <Col xs={12} sm={6}>
                   <FieldLabel title="榜单对象" />
@@ -2572,6 +2824,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   <FieldLabel title="统计哪些阶段的成绩（至少选 1 个）" />
                   <Select
                     mode="multiple"
+                    status={errorFor(`leaderboards[${bIdx}].stage_ids`) ? "error" : undefined}
                     style={{ width: "100%" }}
                     value={board.stage_ids || []}
                     onChange={(vals: string[]) =>
@@ -2584,6 +2837,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       label: `${s.name || s.stage_id} (${s.stage_id})`,
                     }))}
                   />
+                  <InlineError msg={errorFor(`leaderboards[${bIdx}].stage_ids`)} />
                 </Col>
                 <Col xs={24} sm={12}>
                   <FieldLabel title="晋级线标记（可选）" tip="在榜单第 N 名下方高亮画出晋级线" />
@@ -2676,6 +2930,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       <>
                         <Input
                           className="dr-mono"
+                          status={
+                            errorFor(`leaderboards[${bIdx}].team_aggregation.formula`)
+                              ? "error"
+                              : undefined
+                          }
                           placeholder="例如 member_sum + member_max * 0.2"
                           value={board.team_aggregation?.formula || ""}
                           onChange={(e) =>
@@ -2683,6 +2942,9 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               d.leaderboards[bIdx].team_aggregation.formula = e.target.value;
                             })
                           }
+                        />
+                        <InlineError
+                          msg={errorFor(`leaderboards[${bIdx}].team_aggregation.formula`)}
                         />
                         <Space wrap size={[6, 6]}>
                           <Text type="secondary" style={{ fontSize: 12 }}>
@@ -2875,6 +3137,62 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
 
       {jsonError ? <Alert type="error" showIcon message={jsonError} /> : null}
 
+      {!jsonError && ruleErrors.length > 0 ? (
+        <Alert
+          type="error"
+          showIcon
+          message={`当前规则存在 ${ruleErrors.length} 处必填或格式错误（修正后才可保存 / 创建）`}
+          description={
+            <Space direction="vertical" size={4} style={{ width: "100%", maxHeight: 180, overflowY: "auto" }}>
+              {ruleErrors.map((issue) => (
+                <Space key={issue.id} wrap size={6} align="baseline">
+                  <Tag color="error" style={{ marginInlineEnd: 0 }}>
+                    {issue.location}
+                  </Tag>
+                  <Text style={{ fontSize: 12 }}>{issue.message}</Text>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0, height: "auto", fontSize: 12 }}
+                    onClick={() => jumpToIssue(issue)}
+                  >
+                    定位修改
+                  </Button>
+                </Space>
+              ))}
+            </Space>
+          }
+        />
+      ) : null}
+
+      {!jsonError && ruleErrors.length === 0 && ruleWarnings.length > 0 ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={`规则校验已通过，但有 ${ruleWarnings.length} 项配置提醒`}
+          description={
+            <Space direction="vertical" size={4} style={{ width: "100%", maxHeight: 140, overflowY: "auto" }}>
+              {ruleWarnings.map((issue) => (
+                <Space key={issue.id} wrap size={6} align="baseline">
+                  <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                    {issue.location}
+                  </Tag>
+                  <Text style={{ fontSize: 12 }}>{issue.message}</Text>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0, height: "auto", fontSize: 12 }}
+                    onClick={() => jumpToIssue(issue)}
+                  >
+                    去查看
+                  </Button>
+                </Space>
+              ))}
+            </Space>
+          }
+        />
+      ) : null}
+
       {mode === "guided" ? (
         <Space direction="vertical" size={16} style={{ width: "100%" }}>
           <Steps
@@ -2882,10 +3200,38 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
             onChange={setStep}
             size="small"
             items={[
-              { title: "1. 参赛方式", description: "个人 / 团队" },
-              { title: "2. 游戏与计分", description: `${games.length} 款游戏` },
-              { title: "3. 赛道与曲库", description: `${stages.length} 个阶段` },
-              { title: "4. 榜单与晋级线", description: `${leaderboards.length} 个榜单` },
+              {
+                title: "1. 参赛方式",
+                status: stepErrorCount(0) > 0 ? "error" : undefined,
+                description:
+                  stepErrorCount(0) > 0
+                    ? `个人 / 团队 · ${stepErrorCount(0)} 处错误`
+                    : "个人 / 团队",
+              },
+              {
+                title: "2. 游戏与计分",
+                status: stepErrorCount(1) > 0 ? "error" : undefined,
+                description:
+                  stepErrorCount(1) > 0
+                    ? `${games.length} 款游戏 · ${stepErrorCount(1)} 处错误`
+                    : `${games.length} 款游戏`,
+              },
+              {
+                title: "3. 赛道与曲库",
+                status: stepErrorCount(2) > 0 ? "error" : undefined,
+                description:
+                  stepErrorCount(2) > 0
+                    ? `${stages.length} 个阶段 · ${stepErrorCount(2)} 处错误`
+                    : `${stages.length} 个阶段`,
+              },
+              {
+                title: "4. 榜单与晋级线",
+                status: stepErrorCount(3) > 0 ? "error" : undefined,
+                description:
+                  stepErrorCount(3) > 0
+                    ? `${leaderboards.length} 个榜单 · ${stepErrorCount(3)} 处错误`
+                    : `${leaderboards.length} 个榜单`,
+              },
             ]}
           />
 

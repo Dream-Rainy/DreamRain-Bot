@@ -42,6 +42,10 @@ import {
   type CatalogSongItem,
   RuleSchemaEditor,
 } from "../components/RuleSchemaEditor";
+import {
+  type RuleValidationIssue,
+  validateScorePayload,
+} from "../utils/ruleValidation";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import {
   EVENT_STATUS_META,
@@ -98,6 +102,7 @@ export const TournamentPage: React.FC = () => {
     JSON.parse(JSON.stringify(TEMPLATE_8_PICK_3)),
   );
   const [createRuleJsonError, setCreateRuleJsonError] = useState("");
+  const [createRuleErrors, setCreateRuleErrors] = useState<RuleValidationIssue[]>([]);
   const [createEditorKey, setCreateEditorKey] = useState(0);
   const [creating, setCreating] = useState(false);
 
@@ -110,6 +115,7 @@ export const TournamentPage: React.FC = () => {
   // Rules & Sandbox
   const [ruleDraft, setRuleDraft] = useState<any>({});
   const [ruleJsonError, setRuleJsonError] = useState("");
+  const [ruleErrors, setRuleErrors] = useState<RuleValidationIssue[]>([]);
   const [savingRule, setSavingRule] = useState(false);
   const [sbStage, setSbStage] = useState("");
   const [sbTrack, setSbTrack] = useState("");
@@ -138,6 +144,7 @@ export const TournamentPage: React.FC = () => {
   const [scoreGame, setScoreGame] = useState("");
   const [scoreTask, setScoreTask] = useState("");
   const [scorePayload, setScorePayload] = useState<Record<string, any>>({});
+  const [scoreValidationShown, setScoreValidationShown] = useState(false);
   const [overrideReason, setOverrideReason] = useState("");
   const [overrideLock, setOverrideLock] = useState(true);
   const [scorePreview, setScorePreview] = useState<any>(null);
@@ -556,9 +563,20 @@ export const TournamentPage: React.FC = () => {
     </div>
   );
 
+  useEffect(() => {
+    setScoreValidationShown(false);
+  }, [scoreParticipantId, scoreGame, scoreTask]);
+
   const handleCreateSubmit = async (values: any) => {
     if (createRuleJsonError) {
       message.error(`规则 JSON 存在错误，无法创建赛事：${createRuleJsonError}`);
+      return;
+    }
+    if (createRuleErrors.length > 0) {
+      const first = createRuleErrors[0];
+      message.error(
+        `规则配置存在 ${createRuleErrors.length} 处错误，请先修正：${first.location} — ${first.message}`,
+      );
       return;
     }
     setCreating(true);
@@ -614,6 +632,13 @@ export const TournamentPage: React.FC = () => {
     if (!detail) return;
     if (ruleJsonError) {
       message.error(`规则 JSON 存在错误，已阻止保存：${ruleJsonError}`);
+      return;
+    }
+    if (ruleErrors.length > 0) {
+      const first = ruleErrors[0];
+      message.error(
+        `规则配置存在 ${ruleErrors.length} 处错误，已阻止保存：${first.location} — ${first.message}`,
+      );
       return;
     }
     setSavingRule(true);
@@ -957,6 +982,7 @@ export const TournamentPage: React.FC = () => {
                             value={ruleDraft}
                             onChange={setRuleDraft}
                             onJsonErrorChange={setRuleJsonError}
+                            onValidationChange={setRuleErrors}
                             providers={listData?.providers || []}
                             catalogGames={catalogGames}
                             onSearchCatalog={handleSearchCatalog}
@@ -1724,138 +1750,189 @@ export const TournamentPage: React.FC = () => {
                           </div>
                         ) : null}
 
-                        <Row gutter={[12, 12]}>
-                          {activeInputFields.map((f) => {
-                            const bounds: string[] = [];
-                            if (f.min_value !== null && f.min_value !== undefined) bounds.push(`≥ ${f.min_value}`);
-                            if (f.max_value !== null && f.max_value !== undefined) bounds.push(`≤ ${f.max_value}`);
-                            return (
-                              <Col xs={24} sm={8} key={f.key}>
-                                <Space size={4} style={{ marginBottom: 4 }}>
-                                  <Text strong style={{ fontSize: 12 }}>
-                                    {f.required !== false ? "* " : ""}
-                                    {f.label || f.key}
-                                  </Text>
-                                  <Text type="secondary" style={{ fontSize: 11 }}>
-                                    ({f.key}{bounds.length ? `，${bounds.join(" 且 ")}` : ""})
-                                  </Text>
-                                </Space>
-                                {f.field_type === "enum" ? (
-                                  <Select
-                                    style={{ width: "100%" }}
-                                    placeholder={`请选择${f.label || f.key}`}
-                                    value={scorePayload[f.key]}
-                                    onChange={(v) =>
-                                      setScorePayload((p) => ({ ...p, [f.key]: v }))
-                                    }
-                                    options={(f.options || []).map((o: string) => ({
-                                      value: o,
-                                      label: o,
-                                    }))}
-                                  />
-                                ) : f.field_type === "boolean" ? (
-                                  <div style={{ paddingTop: 4 }}>
-                                    <Switch
-                                      checked={Boolean(scorePayload[f.key])}
-                                      onChange={(v) =>
-                                        setScorePayload((p) => ({ ...p, [f.key]: v }))
-                                      }
+                        {(() => {
+                          const scoreFieldErrors = validateScorePayload(
+                            activeInputFields,
+                            scorePayload,
+                          );
+                          const validateBeforeScoreAction = (): boolean => {
+                            if (!scoreParticipantId || !scoreGame || !scoreTask) {
+                              message.warning("请先选择选手、游戏和课题曲");
+                              return false;
+                            }
+                            const firstKey = Object.keys(scoreFieldErrors)[0];
+                            if (firstKey) {
+                              setScoreValidationShown(true);
+                              const fieldObj = activeInputFields.find((item) => item.key === firstKey);
+                              message.error(
+                                `录分字段「${fieldObj?.label || firstKey}」有误：${scoreFieldErrors[firstKey]}`,
+                              );
+                              return false;
+                            }
+                            return true;
+                          };
+                          return (
+                            <>
+                              <Row gutter={[12, 12]}>
+                                {activeInputFields.map((f) => {
+                                  const bounds: string[] = [];
+                                  if (f.min_value !== null && f.min_value !== undefined) bounds.push(`≥ ${f.min_value}`);
+                                  if (f.max_value !== null && f.max_value !== undefined) bounds.push(`≤ ${f.max_value}`);
+                                  const rawVal = scorePayload[f.key];
+                                  const hasValue =
+                                    rawVal !== undefined && rawVal !== null && rawVal !== "";
+                                  const fieldErr =
+                                    scoreValidationShown || hasValue
+                                      ? scoreFieldErrors[f.key]
+                                      : undefined;
+                                  return (
+                                    <Col xs={24} sm={8} key={f.key}>
+                                      <Space size={4} style={{ marginBottom: 4 }}>
+                                        <Text strong style={{ fontSize: 12 }}>
+                                          {f.required !== false ? "* " : ""}
+                                          {f.label || f.key}
+                                        </Text>
+                                        <Text type="secondary" style={{ fontSize: 11 }}>
+                                          ({f.key}{bounds.length ? `，${bounds.join(" 且 ")}` : ""})
+                                        </Text>
+                                      </Space>
+                                      {f.field_type === "enum" ? (
+                                        <Select
+                                          style={{ width: "100%" }}
+                                          status={fieldErr ? "error" : undefined}
+                                          placeholder={`请选择${f.label || f.key}`}
+                                          value={scorePayload[f.key]}
+                                          onChange={(v) =>
+                                            setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                          }
+                                          options={(f.options || []).map((o: string) => ({
+                                            value: o,
+                                            label: o,
+                                          }))}
+                                        />
+                                      ) : f.field_type === "boolean" ? (
+                                        <div style={{ paddingTop: 4 }}>
+                                          <Switch
+                                            checked={Boolean(scorePayload[f.key])}
+                                            onChange={(v) =>
+                                              setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                            }
+                                          />
+                                        </div>
+                                      ) : (
+                                        <InputNumber
+                                          style={{ width: "100%" }}
+                                          status={fieldErr ? "error" : undefined}
+                                          placeholder={`输入${f.label || f.key}`}
+                                          min={f.min_value ?? undefined}
+                                          max={f.max_value ?? undefined}
+                                          precision={f.field_type === "integer" ? 0 : undefined}
+                                          value={scorePayload[f.key]}
+                                          onChange={(v) =>
+                                            setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                          }
+                                        />
+                                      )}
+                                      {fieldErr ? (
+                                        <div
+                                          style={{
+                                            color: "#ff4d4f",
+                                            fontSize: 11,
+                                            marginTop: 2,
+                                          }}
+                                        >
+                                          {fieldErr}
+                                        </div>
+                                      ) : null}
+                                    </Col>
+                                  );
+                                })}
+                              </Row>
+
+                              {canOverride ? (
+                                <Row gutter={[12, 8]} align="middle">
+                                  <Col xs={24} sm={14}>
+                                    <Input
+                                      placeholder="强改原因（仅管理员强改时必填）"
+                                      value={overrideReason}
+                                      onChange={(e) => setOverrideReason(e.target.value)}
                                     />
-                                  </div>
-                                ) : (
-                                  <InputNumber
-                                    style={{ width: "100%" }}
-                                    placeholder={`输入${f.label || f.key}`}
-                                    min={f.min_value ?? undefined}
-                                    max={f.max_value ?? undefined}
-                                    precision={f.field_type === "integer" ? 0 : undefined}
-                                    value={scorePayload[f.key]}
-                                    onChange={(v) =>
-                                      setScorePayload((p) => ({ ...p, [f.key]: v }))
+                                  </Col>
+                                  <Col xs={24} sm={10}>
+                                    <Checkbox
+                                      checked={overrideLock}
+                                      onChange={(e) => setOverrideLock(e.target.checked)}
+                                    >
+                                      强改后锁定记录（防止自动同步覆盖）
+                                    </Checkbox>
+                                  </Col>
+                                </Row>
+                              ) : null}
+
+                              <Space wrap>
+                                <Button
+                                  onClick={async () => {
+                                    if (!validateBeforeScoreAction()) return;
+                                    try {
+                                      const res = await tourApi("score-preview", scoreRequestBody());
+                                      setScorePreview(res);
+                                    } catch (err: any) {
+                                      message.error(err.message);
                                     }
-                                  />
-                                )}
-                              </Col>
-                            );
-                          })}
-                        </Row>
-
-                        {canOverride ? (
-                          <Row gutter={[12, 8]} align="middle">
-                            <Col xs={24} sm={14}>
-                              <Input
-                                placeholder="强改原因（仅管理员强改时必填）"
-                                value={overrideReason}
-                                onChange={(e) => setOverrideReason(e.target.value)}
-                              />
-                            </Col>
-                            <Col xs={24} sm={10}>
-                              <Checkbox
-                                checked={overrideLock}
-                                onChange={(e) => setOverrideLock(e.target.checked)}
-                              >
-                                强改后锁定记录（防止自动同步覆盖）
-                              </Checkbox>
-                            </Col>
-                          </Row>
-                        ) : null}
-
-                        <Space wrap>
-                          <Button
-                            onClick={async () => {
-                              try {
-                                const res = await tourApi("score-preview", scoreRequestBody());
-                                setScorePreview(res);
-                              } catch (err: any) {
-                                message.error(err.message);
-                              }
-                            }}
-                          >
-                            试算预览
-                          </Button>
-                          <Button
-                            type="primary"
-                            onClick={async () => {
-                              try {
-                                const res = await tourApi<any>("score-submit", scoreRequestBody());
-                                message.success(
-                                  `已提交：总分 ${res.total_points}，剩余更新 ${res.remaining_quota_after ?? "不限"}`,
-                                );
-                                setScorePreview(res);
-                                loadScoresAndLogs();
-                              } catch (err: any) {
-                                message.error(err.message);
-                              }
-                            }}
-                          >
-                            提交成绩
-                          </Button>
-                          {canOverride ? (
-                            <Button
-                              danger
-                              onClick={async () => {
-                                if (!overrideReason.trim()) {
-                                  message.warning("请填写强改原因");
-                                  return;
-                                }
-                                try {
-                                  const res = await tourApi<any>("score-override", {
-                                    ...scoreRequestBody(),
-                                    reason: overrideReason.trim(),
-                                    lock_record: overrideLock,
-                                  });
-                                  message.success(`强改完成：总分 ${res.total_points}`);
-                                  setScorePreview(res);
-                                  loadScoresAndLogs();
-                                } catch (err: any) {
-                                  message.error(err.message);
-                                }
-                              }}
-                            >
-                              管理员强改
-                            </Button>
-                          ) : null}
-                        </Space>
+                                  }}
+                                >
+                                  试算预览
+                                </Button>
+                                <Button
+                                  type="primary"
+                                  onClick={async () => {
+                                    if (!validateBeforeScoreAction()) return;
+                                    try {
+                                      const res = await tourApi<any>("score-submit", scoreRequestBody());
+                                      message.success(
+                                        `已提交：总分 ${res.total_points}，剩余更新 ${res.remaining_quota_after ?? "不限"}`,
+                                      );
+                                      setScorePreview(res);
+                                      setScoreValidationShown(false);
+                                      loadScoresAndLogs();
+                                    } catch (err: any) {
+                                      message.error(err.message);
+                                    }
+                                  }}
+                                >
+                                  提交成绩
+                                </Button>
+                                {canOverride ? (
+                                  <Button
+                                    danger
+                                    onClick={async () => {
+                                      if (!validateBeforeScoreAction()) return;
+                                      if (!overrideReason.trim()) {
+                                        message.warning("请填写强改原因");
+                                        return;
+                                      }
+                                      try {
+                                        const res = await tourApi<any>("score-override", {
+                                          ...scoreRequestBody(),
+                                          reason: overrideReason.trim(),
+                                          lock_record: overrideLock,
+                                        });
+                                        message.success(`强改完成：总分 ${res.total_points}`);
+                                        setScorePreview(res);
+                                        setScoreValidationShown(false);
+                                        loadScoresAndLogs();
+                                      } catch (err: any) {
+                                        message.error(err.message);
+                                      }
+                                    }}
+                                  >
+                                    管理员强改
+                                  </Button>
+                                ) : null}
+                              </Space>
+                            </>
+                          );
+                        })()}
 
                         {scorePreview ? (
                           <Alert
@@ -2276,6 +2353,7 @@ export const TournamentPage: React.FC = () => {
             value={createRuleSpec}
             onChange={setCreateRuleSpec}
             onJsonErrorChange={setCreateRuleJsonError}
+            onValidationChange={setCreateRuleErrors}
             template={TEMPLATE_8_PICK_3}
             providers={listData?.providers || []}
             catalogGames={catalogGames}
