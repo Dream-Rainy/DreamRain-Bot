@@ -393,6 +393,7 @@ def attach_management(
                 if isinstance(exc, UplinkOfflineError):
                     raise HTTPException(503, "Bot 当前离线，请稍后重试")
                 raise
+            online_now = False if isinstance(exc, UplinkOfflineError) else hub.connected
             within_offline_limit = (
                 cached_snapshot is not None
                 and (
@@ -406,10 +407,10 @@ def attach_management(
                     if row is not None:
                         row.stale = True
                         await session.commit()
-                return cached_snapshot, True, False
+                return cached_snapshot, True, online_now
             if max_offline_age is not None:
                 raise HTTPException(503, "Bot 当前离线，请稍后重试")
-            return _empty_permissions(), True, False
+            return _empty_permissions(), True, online_now
 
         if status != 200 or not isinstance(data, dict):
             raise HTTPException(503, "Bot 权限核验失败，请稍后重试")

@@ -921,3 +921,278 @@ async def test_health_uplink_diagnostics_and_sse_event_broadcasts(tmp_path):
                 assert ev3["data"]["bot_online"] is False
         finally:
             await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_clanbattle_build_snapshots_handles_official_qq_group_and_discovers_db_groups(
+    app, monkeypatch
+):
+    # Arrange
+    import nonebot
+
+    nonebot.require("src.plugins.management")
+    from src.plugins.platform_adapter.legacy import OfficialGroupMembers
+    from src.plugins.priconne.clanbattle import web as cb_web
+
+    group_uuid = "d0264df8-785d-4d18-90a9-abc889da9a16"
+
+    class _FakeQQBot:
+        def __init__(self, self_id: str):
+            self.self_id = self_id
+
+    bot1 = _FakeQQBot("app-1")
+    bot2 = _FakeQQBot("app-2")
+
+    async def fake_transports(gid):
+        assert str(gid) == group_uuid
+        return 123456, "app-2", "qq-openid-1"
+
+    async def fake_push_settings(gid):
+        return {"broadcast": True, "rankline": False}
+
+    async def fake_battle_group(gid):
+        return group_uuid
+
+    seen_bots: list[object] = []
+
+    async def fake_query_report(bot, battle_gid, report_kind, *, group_number=None):
+        seen_bots.append(bot)
+        return {
+            "title": f"report:{report_kind}",
+            "metadata": "test",
+            "cards": [],
+            "sections": [],
+            "freshness": {"period_id": 1},
+        }
+
+    async def fake_db_groups():
+        return [(group_uuid, "qq-openid-1", "123456")]
+
+    async def fake_cap_groups():
+        return {}, []
+
+    monkeypatch.setattr(cb_web, "_resolve_group_transports", fake_transports)
+    monkeypatch.setattr(cb_web, "_all_bots", lambda: [bot1, bot2])
+    monkeypatch.setattr(cb_web, "_is_qq_bot", lambda b: isinstance(b, _FakeQQBot))
+    monkeypatch.setattr(cb_web, "_is_onebot_bot", lambda b: False)
+    monkeypatch.setattr(cb_web, "push_settings", fake_push_settings)
+    monkeypatch.setattr(cb_web, "battle_group", fake_battle_group)
+    monkeypatch.setattr(cb_web, "query_report", fake_query_report)
+    monkeypatch.setattr(cb_web, "discover_clanbattle_groups", lambda: [])
+    monkeypatch.setattr(cb_web, "_discover_db_clanbattle_groups", fake_db_groups)
+    monkeypatch.setattr(cb_web, "_clanbattle_capability_groups", fake_cap_groups)
+
+    # Act
+    discovered = await cb_web._snapshot_group_targets(None)
+    items = await cb_web.build_snapshots(group_uuid)
+
+    # Assert
+    assert group_uuid in [str(t) for t in discovered]
+    assert seen_bots
+    assert all(isinstance(b, OfficialGroupMembers) for b in seen_bots)
+    assert all(b.group_openid == "qq-openid-1" and b.self_id == "app-2" for b in seen_bots)
+    keys = {item["resource_key"] for item in items}
+    assert f"settings:{group_uuid}" in keys
+    assert f"status:{group_uuid}" in keys
+    assert "status:123456" in keys
+    json.dumps(items, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_tournament_wire_and_push_snapshots_isolate_non_serializable_items(app):
+    # Arrange
+    import nonebot
+
+    nonebot.require("src.plugins.management")
+    from src.plugins.management.uplink import ManagementUplink
+    from src.plugins.tournament.domain import LeaderboardSpec
+    from src.plugins.tournament.web.adapter import _wire
+
+    board = LeaderboardSpec(leaderboard_id="overall", title="总榜", stage_ids=["s1"])
+
+    # Act 1: _wire must serialize Pydantic models cleanly
+    wired_board = _wire(board)
+    encoded_board = json.dumps(wired_board, ensure_ascii=False)
+
+    # Assert 1
+    assert isinstance(wired_board, dict)
+    assert wired_board["leaderboard_id"] == "overall"
+    assert '"overall"' in encoded_board
+
+    # Act 2: push_snapshots must skip unserializable items instead of crashing on_connected
+    sent_events: list[tuple[str, dict]] = []
+    uplink = ManagementUplink(portal=None, relay_url=PUBLIC_URL, token=TOKEN)
+    uplink._ws = object()
+    uplink._ready = True
+
+    async def fake_send_event(event_name: str, payload: dict, *, timeout=None):
+        sent_events.append((event_name, payload))
+        return {"ok": True, "data": {}, "detail": ""}
+
+    uplink.send_event = fake_send_event  # type: ignore[method-assign]
+    ok = await uplink.push_snapshots(
+        [
+            {"module": "tournament", "resource_key": "leaderboard:1:bad", "payload": {"x": object()}},
+            {"module": "ops", "resource_key": "arena/status", "payload": {"ok": True}},
+        ]
+    )
+
+    # Assert 2
+    assert ok is True
+    assert len(sent_events) == 1
+    assert sent_events[0][0] == "snapshot.upsert"
+    assert sent_events[0][1]["items"] == [
+        {"module": "ops", "resource_key": "arena/status", "payload": {"ok": True}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_clanbattle_snapshot_matches_real_accessible_group_id_and_editable_fields(tmp_path):
+    # Arrange
+    group_uuid = "d0264df8-785d-4d18-90a9-abc889da9a16"
+    harness = _ScriptedBotHub(tmp_path)
+    harness.permissions_by_subject["subj-cb-admin"] = {
+        "is_superuser": False,
+        "blocked": False,
+        "capabilities": ["clanbattle.manage"],
+        "modules": ["clanbattle"],
+        "clanbattle_groups": [
+            {
+                "id": group_uuid,
+                "label": "官方会战群",
+                "editable": True,
+                "group_openid": "qq-room-1",
+                "legacy_group": "123456",
+            }
+        ],
+    }
+    harness.permissions_by_subject["subj-cb-viewer"] = {
+        "is_superuser": False,
+        "blocked": False,
+        "capabilities": ["clanbattle.view"],
+        "modules": ["clanbattle"],
+        "clanbattle_groups": [
+            {
+                "id": group_uuid,
+                "label": "官方会战群",
+                "editable": False,
+                "group_openid": "qq-room-1",
+                "legacy_group": "123456",
+            }
+        ],
+    }
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(harness.app.router.lifespan_context(harness.app))
+        await harness.start()
+        try:
+            admin_client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            viewer_client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            await _register_and_bind(harness, admin_client, "real_cb_admin", "subj-cb-admin")
+            await _register_and_bind(harness, viewer_client, "real_cb_viewer", "subj-cb-viewer")
+
+            await harness.send_event(
+                "snapshot.upsert",
+                {
+                    "items": [
+                        {
+                            "module": "clanbattle",
+                            "resource_key": f"status:{group_uuid}",
+                            "payload": {"report": {"title": "实时状态", "sections": []}, "freshness": None},
+                        },
+                        {
+                            "module": "clanbattle",
+                            "resource_key": f"settings:{group_uuid}",
+                            "payload": {"settings": {"broadcast": True, "rankline": True}},
+                        },
+                    ]
+                },
+            )
+
+            # Act
+            admin_status = await admin_client.get(f"/manage/api/clanbattle/status?group={group_uuid}")
+            viewer_status = await viewer_client.get(f"/manage/api/clanbattle/status?group={group_uuid}")
+            admin_settings = await admin_client.get("/manage/api/clanbattle/settings?group=123456")
+
+            # Assert
+            assert admin_status.status_code == 200, admin_status.text
+            assert admin_status.headers["X-Data-Source"] == "snapshot"
+            assert admin_status.json()["editable"] is True
+
+            assert viewer_status.status_code == 200, viewer_status.text
+            assert viewer_status.headers["X-Data-Source"] == "snapshot"
+            assert viewer_status.json()["editable"] is False
+
+            assert admin_settings.status_code == 200, admin_settings.text
+            assert admin_settings.headers["X-Data-Source"] == "snapshot"
+            assert admin_settings.json()["editable"] is True
+            assert admin_settings.json()["settings"] == {"broadcast": True, "rankline": True}
+            assert len(harness.dispatch_calls) == 0
+        finally:
+            await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_me_keeps_bot_online_true_with_permissions_stale_on_504_timeout(tmp_path):
+    # Arrange
+    harness = _ScriptedBotHub(tmp_path)
+    harness.permissions_by_subject["subj-timeout"] = {
+        "is_superuser": True,
+        "blocked": False,
+        "capabilities": [],
+        "modules": ["ops"],
+        "clanbattle_groups": [],
+    }
+    slow_perms = False
+
+    async def scripted_bot_loop():
+        while True:
+            msg = await harness.client_inbox.get()
+            if msg["type"] == "websocket.disconnect":
+                return
+            frame = json.loads(msg["text"])
+            if frame.get("type") == "rpc" and frame.get("action") == "auth.resolve_permissions":
+                if slow_perms:
+                    await asyncio.sleep(2.0)
+                    continue
+                subj = frame["payload"]["subject_uuid"]
+                data = harness.permissions_by_subject[subj]
+                await harness.server_inbox.put(
+                    {
+                        "type": "websocket.receive",
+                        "text": json.dumps(
+                            {"type": "rpc_result", "id": frame["id"], "status": 200, "data": data}
+                        ),
+                    }
+                )
+
+    harness._bot_loop = scripted_bot_loop  # type: ignore[method-assign]
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(harness.app.router.lifespan_context(harness.app))
+        await harness.start()
+        try:
+            client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            await _register_and_bind(harness, client, "timeout_user", "subj-timeout")
+            first = await client.get("/manage/api/me")
+            assert first.status_code == 200
+            assert first.json()["bot_online"] is True
+            assert first.json()["permissions_stale"] is False
+
+            # Act: permission RPC times out (> 1.0s rpc_timeout) while WebSocket stays connected
+            slow_perms = True
+            second = await client.get("/manage/api/me?refresh=1")
+
+            # Assert
+            assert second.status_code == 200, second.text
+            body = second.json()
+            assert body["bot_online"] is True
+            assert body["permissions_stale"] is True
+        finally:
+            await harness.close()

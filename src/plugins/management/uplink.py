@@ -89,7 +89,7 @@ class ManagementUplink:
             except Exception as exc:
                 if not self._closed:
                     logger.warning(
-                        f"Management uplink connection failed: {type(exc).__name__}"
+                        f"Management uplink connection failed: {type(exc).__name__}: {exc}"
                     )
             if self._closed:
                 break
@@ -137,6 +137,7 @@ class ManagementUplink:
                 if frame_type == "hello_ack":
                     self._ready = True
                     hello_received = True
+                    logger.info("Management uplink connected")
                     modules = (
                         sorted(self.portal.modules.keys())
                         if self.portal is not None and hasattr(self.portal, "modules")
@@ -171,7 +172,7 @@ class ManagementUplink:
         except Exception as exc:
             if not self._closed:
                 logger.warning(
-                    f"Management uplink connection closed: {type(exc).__name__}"
+                    f"Management uplink connection closed: {type(exc).__name__}: {exc}"
                 )
         finally:
             if self._ws is websocket:
@@ -206,7 +207,9 @@ class ManagementUplink:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning(f"Management uplink on_connected hook failed: {type(exc).__name__}")
+            logger.warning(
+                f"Management uplink on_connected hook failed: {type(exc).__name__}: {exc}"
+            )
 
     async def _heartbeat(self, websocket, pong_event: asyncio.Event) -> None:
         try:
@@ -372,7 +375,14 @@ class ManagementUplink:
         current: list[dict[str, Any]] = []
         current_bytes = 64
         for item in items:
-            encoded = json.dumps(item, ensure_ascii=False).encode("utf-8")
+            try:
+                encoded = json.dumps(item, ensure_ascii=False).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    "Management snapshot skipped because payload is not JSON-serializable: "
+                    f"{item.get('module')}:{item.get('resource_key')} ({type(exc).__name__}: {exc})"
+                )
+                continue
             size = len(encoded) + 2
             if size > max_batch_bytes:
                 logger.warning(

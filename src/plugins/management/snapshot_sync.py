@@ -110,12 +110,20 @@ class SnapshotSync:
             raise
         except Exception as exc:
             logger.warning(
-                f"Management snapshot build failed for {module}({scope or 'all'}): {type(exc).__name__}"
+                f"Management snapshot build failed for {module}({scope or 'all'}): {type(exc).__name__}: {exc}"
             )
             return False
         if not items:
             return True
-        return await uplink.push_snapshots(items)
+        try:
+            return await uplink.push_snapshots(items)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"Management snapshot push failed for {module}({scope or 'all'}): {type(exc).__name__}: {exc}"
+            )
+            return False
 
     async def push_all(self) -> None:
         for module in list(self._providers):

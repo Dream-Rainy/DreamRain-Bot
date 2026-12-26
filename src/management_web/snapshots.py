@@ -138,6 +138,19 @@ async def get_snapshot(
         )
 
 
+def _clanbattle_group_id(item: dict[str, Any]) -> str:
+    raw = item.get("id")
+    if raw is None or str(raw).strip() == "":
+        raw = item.get("group_id")
+    return str(raw).strip() if raw is not None else ""
+
+
+def _clanbattle_group_editable(item: dict[str, Any]) -> bool:
+    if "editable" in item:
+        return bool(item.get("editable"))
+    return bool(item.get("admin"))
+
+
 def _match_clanbattle_group(
     groups: list[dict[str, Any]],
     raw_group: str,
@@ -148,7 +161,7 @@ def _match_clanbattle_group(
     for item in groups:
         if not isinstance(item, dict):
             continue
-        for key in ("group_id", "legacy_group", "group_openid"):
+        for key in ("id", "group_id", "legacy_group", "group_openid"):
             val = item.get(key)
             if val is not None and str(val) == target:
                 return item
@@ -272,8 +285,10 @@ def resolve_snapshot_target(
                 if is_superuser:
                     return None
                 raise HTTPException(403, "没有该群的访问权限")
-            canonical_id = str(matched["group_id"])
-            editable = bool(matched.get("admin"))
+            canonical_id = _clanbattle_group_id(matched)
+            if not canonical_id:
+                return None
+            editable = _clanbattle_group_editable(matched)
             return SnapshotTarget(
                 module="clanbattle",
                 resource_key=f"settings:{canonical_id}",
@@ -296,8 +311,10 @@ def resolve_snapshot_target(
                 if is_superuser:
                     return None
                 raise HTTPException(403, "没有该群的访问权限")
-            canonical_id = str(matched["group_id"])
-            editable = bool(matched.get("admin"))
+            canonical_id = _clanbattle_group_id(matched)
+            if not canonical_id:
+                return None
+            editable = _clanbattle_group_editable(matched)
 
             def _cache_report(data: Any) -> Any:
                 if (

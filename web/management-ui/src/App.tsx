@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   App as AntdApp,
@@ -94,6 +94,8 @@ export default function App() {
 
   const [booting, setBooting] = useState(true);
   const [profile, setProfile] = useState<Profile | null>(null);
+  const profileRef = useRef<Profile | null>(null);
+  profileRef.current = profile;
   const [authNotice, setAuthNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const [route, setRoute] = useState<ModuleId | "login" | "root" | "unknown">(() =>
     parseRoute(window.location.pathname),
@@ -134,9 +136,20 @@ export default function App() {
     }
     startEventStream();
     const offStatus = onManagementEvent("bot_status", (ev) => {
-      setProfile((prev) =>
-        prev && prev.bot_online !== ev.bot_online ? { ...prev, bot_online: ev.bot_online } : prev,
+      const current = profileRef.current;
+      const shouldRefreshProfile = Boolean(
+        current && ev.bot_online && (!current.bot_online || current.permissions_stale),
       );
+      setProfile((prev) =>
+        prev && prev.bot_online !== ev.bot_online
+          ? { ...prev, bot_online: ev.bot_online }
+          : prev,
+      );
+      if (shouldRefreshProfile) {
+        apiRequest<Profile>("me", undefined, { silentAuth: true })
+          .then((next) => setProfile(next))
+          .catch(() => {});
+      }
     });
     const offPerms = onManagementEvent("permissions", () => {
       apiRequest<Profile>("me", undefined, { silentAuth: true })
@@ -484,6 +497,13 @@ export default function App() {
               type="warning"
               showIcon
               message="Bot 当前离线：已同步页面仍可只读查看本地快照，实时查询与写操作暂不可用。"
+              style={{ marginBottom: 16 }}
+            />
+          ) : profile.permissions_stale ? (
+            <Alert
+              type="info"
+              showIcon
+              message="Bot 已在线，但权限刷新超时，当前使用缓存权限；可点击右上角「刷新权限」重试。"
               style={{ marginBottom: 16 }}
             />
           ) : null}

@@ -49,6 +49,8 @@ def _wire(value: Any) -> Any:
         return value.value
     if isinstance(value, datetime):
         return value.isoformat()
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        return value.model_dump(mode="json")
     if is_dataclass(value):
         return _wire(asdict(value))
     if isinstance(value, dict):
@@ -1415,7 +1417,7 @@ async def build_snapshots(scope: str | None = None) -> list[dict[str, Any]]:
                     "module": "tournament",
                     "resource_key": f"leaderboard:{event.id}:{board.leaderboard_id}",
                     "payload": {
-                        "leaderboard": _wire(board),
+                        "leaderboard": board.model_dump(mode="json"),
                         "rows": _wire(rows),
                     },
                 }

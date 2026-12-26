@@ -180,13 +180,13 @@ def _register_management(alias):
 
             old = alias.client.data.aliases
             service = AliasService(
-                alias.client.identities,
+                old.catalog_store,
                 policy=_SnapshotPolicy(),
                 daily_limit=old.daily_limit,
                 pending_limit=old.pending_limit,
             )
             review_page = await service.list_requests(
-                actor_id=0, status="pending", after_id=0, limit=30, include_details=False
+                actor_id=1, status="pending", after_id=0, limit=30, include_details=False
             )
             sanitized_items = [
                 {**item, "can_withdraw": False} if isinstance(item, dict) else item
@@ -199,7 +199,7 @@ def _register_management(alias):
                     "payload": {**review_page, "items": sanitized_items},
                 }
             )
-            cand_rows = await service.list_candidates(actor_id=0, after_id=0, limit=30)
+            cand_rows = await service.list_candidates(actor_id=1, after_id=0, limit=30)
             metadata = await alias.songs([sid for row in cand_rows for sid in row["song_ids"]])
             for row in cand_rows:
                 row["songs"] = [metadata.get(sid) for sid in row["song_ids"]]

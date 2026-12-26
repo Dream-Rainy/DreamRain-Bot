@@ -1202,22 +1202,34 @@ async def _snapshot_group_targets(scope: str | None) -> list[int | str]:
     targets: list[int | str] = []
     seen: set[str] = set()
     try:
-        from .. import monitor_accounts
-
-        for row in await monitor_accounts.list_active():
-            key = str(row.room)
+        for gid in discover_clanbattle_groups():
+            key = str(gid)
             if key and key not in seen:
                 seen.add(key)
-                targets.append(key)
+                targets.append(gid)
+    except Exception:
+        pass
+    try:
+        for gid, _, legacy in await _discover_db_clanbattle_groups():
+            key = str(gid)
+            if not key or key in seen or (legacy and legacy in seen):
+                continue
+            seen.add(key)
+            if legacy:
+                seen.add(legacy)
+            targets.append(gid)
     except Exception:
         pass
     try:
         _, cap_candidates = await _clanbattle_capability_groups()
-        for gid, _, _ in cap_candidates:
+        for gid, _, legacy in cap_candidates:
             key = str(gid)
-            if key not in seen:
-                seen.add(key)
-                targets.append(gid)
+            if not key or key in seen or (legacy and legacy in seen):
+                continue
+            seen.add(key)
+            if legacy:
+                seen.add(legacy)
+            targets.append(gid)
     except Exception:
         pass
     return targets
@@ -1232,33 +1244,53 @@ async def build_snapshots(scope: str | None = None) -> list[dict]:
     fallback_bot = onebots[0] if onebots else None
 
     for raw_gid in targets:
-        canonical = str(raw_gid)
         try:
-            settings = await push_settings(raw_gid)
-            items.append(
-                {
-                    "module": "clanbattle",
-                    "resource_key": f"settings:{canonical}",
-                    "payload": {"settings": settings},
-                }
-            )
+            onebot_gid, qq_app, qq_room = await _resolve_group_transports(raw_gid)
         except Exception:
-            pass
-
-        try:
-            onebot_gid, _, qq_room = await _resolve_group_transports(raw_gid)
-        except Exception:
-            onebot_gid, qq_room = None, None
+            onebot_gid, qq_app, qq_room = None, None, None
         bot_for_group = fallback_bot
         group_number: int | str = onebot_gid if onebot_gid is not None else raw_gid
         if qq_room:
             qq_bots = [b for b in _all_bots() if _is_qq_bot(b)]
-            if qq_bots:
-                bot_for_group = OfficialGroupMembers(qq_bots[0], qq_room)
+            selected_qq = next(
+                (b for b in qq_bots if qq_app and str(b.self_id) == str(qq_app)),
+                qq_bots[0] if qq_bots else None,
+            )
+            if selected_qq is not None:
+                bot_for_group = OfficialGroupMembers(selected_qq, group_openid=qq_room)
 
+        resolved_battle_gid: int | str | None = None
         try:
             resolved_battle_gid = await battle_group(raw_gid)
         except Exception:
+            resolved_battle_gid = None
+
+        resource_ids = list(
+            dict.fromkeys(
+                key
+                for key in (
+                    str(raw_gid),
+                    str(resolved_battle_gid) if resolved_battle_gid is not None else "",
+                    str(onebot_gid) if onebot_gid is not None else "",
+                )
+                if key
+            )
+        )
+
+        try:
+            settings = await push_settings(raw_gid)
+            for rid in resource_ids:
+                items.append(
+                    {
+                        "module": "clanbattle",
+                        "resource_key": f"settings:{rid}",
+                        "payload": {"settings": settings},
+                    }
+                )
+        except Exception:
+            pass
+
+        if resolved_battle_gid is None:
             continue
 
         for report_kind in _CLANBATTLE_SNAPSHOT_REPORTS:
@@ -1281,13 +1313,14 @@ async def build_snapshots(scope: str | None = None) -> list[dict]:
             }
             if raw_items is not None:
                 payload["items"] = wire_data(raw_items)
-            items.append(
-                {
-                    "module": "clanbattle",
-                    "resource_key": f"{report_kind}:{canonical}",
-                    "payload": payload,
-                }
-            )
+            for rid in resource_ids:
+                items.append(
+                    {
+                        "module": "clanbattle",
+                        "resource_key": f"{report_kind}:{rid}",
+                        "payload": payload,
+                    }
+                )
     return items
 
 
