@@ -11,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
@@ -28,6 +28,7 @@ from .db import (
     _as_utc,
     utcnow,
 )
+from .events import EventBroker
 from .snapshots import (
     get_snapshot,
     invalidate_snapshots,
@@ -202,10 +203,17 @@ def attach_management(
     hub = uplink_hub if uplink_hub is not None else UplinkHub(token)
     db = ManagementDatabase(db_url)
     rate_limiter = RateLimiter()
+    event_broker = EventBroker()
+    inflight_permissions: dict[str, asyncio.Task[tuple[int, Any]]] = {}
+
+    hub.set_status_callback(
+        lambda online: event_broker.publish("bot_status", {"bot_online": online})
+    )
 
     app.state.db = db
     app.state.uplink = hub
     app.state.rate_limiter = rate_limiter
+    app.state.event_broker = event_broker
 
     previous_lifespan = app.router.lifespan_context
 
@@ -216,6 +224,7 @@ def attach_management(
             async with previous_lifespan(application) as state:
                 yield state
         finally:
+            event_broker.close()
             await hub.close()
             await db.close()
 
@@ -358,8 +367,24 @@ def attach_management(
             "platform_id": binding.platform_id,
             "legacy_qq": binding.legacy_qq,
         }
+        async def _call_permissions_single_flight() -> tuple[int, Any]:
+            key = binding.subject_uuid
+            existing = inflight_permissions.get(key)
+            if existing is None or existing.done():
+                existing = asyncio.create_task(
+                    hub.call_rpc("auth.resolve_permissions", payload)
+                )
+                inflight_permissions[key] = existing
+
+                def _cleanup(done_task: asyncio.Task) -> None:
+                    if inflight_permissions.get(key) is done_task:
+                        inflight_permissions.pop(key, None)
+
+                existing.add_done_callback(_cleanup)
+            return await asyncio.shield(existing)
+
         try:
-            status, data = await hub.call_rpc("auth.resolve_permissions", payload)
+            status, data = await _call_permissions_single_flight()
         except (UplinkOfflineError, HTTPException) as exc:
             is_transient = isinstance(exc, UplinkOfflineError) or exc.status_code in {503, 504}
             if not is_transient:
@@ -491,7 +516,42 @@ def attach_management(
 
     @app.get("/manage/api/health")
     async def health():
-        return {"ok": True, "bot_online": hub.connected}
+        return {
+            "ok": True,
+            "bot_online": hub.connected,
+            "uplink": hub.diagnostics(),
+        }
+
+    @app.get("/manage/api/events/stream")
+    async def events_stream(request: Request):
+        await _authenticate(request)
+
+        async def _generator():
+            initial = json.dumps({"bot_online": hub.connected}, ensure_ascii=False)
+            yield f"event: bot_status\ndata: {initial}\n\n"
+            with event_broker.subscribe() as queue:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=25.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if item is None:
+                        break
+                    payload_text = json.dumps(item["data"], ensure_ascii=False)
+                    yield f"event: {item['event']}\ndata: {payload_text}\n\n"
+
+        return StreamingResponse(
+            _generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/manage/api/auth/register", status_code=201)
     async def auth_register(request: Request):
@@ -1094,6 +1154,7 @@ def attach_management(
                 )
             await session.execute(statement)
             await session.commit()
+        event_broker.publish("permissions", {"subject_uuid": subject_uuid})
         return {"ok": True}
 
     async def handle_snapshot_upsert(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1101,6 +1162,25 @@ def attach_management(
         if not isinstance(items, list):
             return {"ok": False, "detail": "快照列表格式不正确"}
         written = await upsert_snapshots(db, items)
+        if written > 0:
+            modules: list[str] = []
+            resource_keys: list[str] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mod = item.get("module")
+                rkey = item.get("resource_key")
+                if isinstance(mod, str) and isinstance(rkey, str):
+                    if mod not in modules:
+                        modules.append(mod)
+                    full_key = f"{mod}:{rkey}"
+                    if full_key not in resource_keys:
+                        resource_keys.append(full_key)
+            if modules:
+                event_broker.publish(
+                    "snapshot",
+                    {"modules": modules, "resource_keys": resource_keys},
+                )
         return {"ok": True, "count": written}
 
     async def handle_snapshot_invalidate(payload: dict[str, Any]) -> dict[str, Any]:

@@ -1226,7 +1226,10 @@ async def test_management_relay_health_endpoint_reports_ok_and_bot_status():
 
     # Assert
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"ok": True, "bot_online": False}
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["bot_online"] is False
+    assert body["uplink"]["connected"] is False
 
 
 async def test_clanbattle_excludes_unrelated_official_groups_and_supports_onebot_cross_adapter_and_offline_admin(

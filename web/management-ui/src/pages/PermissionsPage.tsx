@@ -27,6 +27,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta, formatDateTime, shortUuid } from "../api/client";
+import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
 
@@ -102,6 +103,16 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
     if (activeTab === "users") loadUsers();
     else loadOverview();
   }, [activeTab, loadOverview, loadUsers]);
+
+  useEffect(
+    () =>
+      onManagementEvent("snapshot", (ev) => {
+        if (ev.modules.includes("permissions") && activeTab !== "users") {
+          loadOverview(false);
+        }
+      }),
+    [activeTab, loadOverview],
+  );
 
   const writePermission = async (
     key: string,

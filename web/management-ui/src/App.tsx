@@ -30,6 +30,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { apiRequest, setUnauthorizedHandler } from "./api/client";
+import { onManagementEvent, startEventStream, stopEventStream } from "./api/events";
 import { AuthPage } from "./pages/AuthPage";
 import { AccountPage } from "./pages/AccountPage";
 import { SelfServicePage } from "./pages/SelfServicePage";
@@ -124,6 +125,30 @@ export default function App() {
     setUnauthorizedHandler((reason) => enterUnauthenticated(reason || "登录已过期，请重新登录。", true));
     return () => setUnauthorizedHandler(null);
   }, [enterUnauthenticated]);
+
+  const authenticated = Boolean(profile);
+  useEffect(() => {
+    if (!authenticated) {
+      stopEventStream();
+      return;
+    }
+    startEventStream();
+    const offStatus = onManagementEvent("bot_status", (ev) => {
+      setProfile((prev) =>
+        prev && prev.bot_online !== ev.bot_online ? { ...prev, bot_online: ev.bot_online } : prev,
+      );
+    });
+    const offPerms = onManagementEvent("permissions", () => {
+      apiRequest<Profile>("me", undefined, { silentAuth: true })
+        .then((next) => setProfile(next))
+        .catch(() => {});
+    });
+    return () => {
+      offStatus();
+      offPerms();
+      stopEventStream();
+    };
+  }, [authenticated]);
 
   const reloadProfile = useCallback(
     async (force = false) => {

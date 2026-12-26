@@ -34,6 +34,7 @@ import {
   WarningOutlined,
 } from "@ant-design/icons";
 import { apiRequest, copyText, type DataSourceMeta, shortUuid } from "../api/client";
+import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import type { Profile } from "../types";
 
@@ -157,6 +158,18 @@ export const OpsPage: React.FC<OpsPageProps> = ({ profile }) => {
     else if (activeTab === "priconne") loadPriconne();
     else if (activeTab === "arena") loadArena();
   }, [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena]);
+
+  useEffect(
+    () =>
+      onManagementEvent("snapshot", (ev) => {
+        if (!ev.modules.includes("ops")) return;
+        if (activeTab === "openid") loadOpenId(false);
+        else if (activeTab === "maintenance") loadMaint(false);
+        else if (activeTab === "priconne") loadPriconne(false);
+        else if (activeTab === "arena") loadArena(false);
+      }),
+    [activeTab, loadOpenId, loadMaint, loadPriconne, loadArena],
+  );
 
   const runAction = async (
     key: string,

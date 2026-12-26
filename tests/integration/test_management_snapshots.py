@@ -765,3 +765,159 @@ async def test_offline_bot_serves_cached_snapshots_readonly_and_blocks_writes_an
             assert expired_res.status_code == 503
         finally:
             await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_single_flight_coalesces_concurrent_permission_resolves(tmp_path):
+    # Arrange
+    harness = _ScriptedBotHub(tmp_path)
+    harness.permissions_by_subject["subj-sf"] = {
+        "is_superuser": True,
+        "blocked": False,
+        "capabilities": [],
+        "modules": ["ops", "permissions"],
+        "clanbattle_groups": [],
+    }
+    perm_calls = 0
+    original_bot_loop = harness._bot_loop
+
+    async def slow_perm_bot_loop():
+        nonlocal perm_calls
+        while True:
+            msg = await harness.client_inbox.get()
+            if msg["type"] == "websocket.disconnect":
+                return
+            frame = json.loads(msg["text"])
+            if frame.get("type") != "rpc":
+                continue
+            if frame.get("action") == "auth.resolve_permissions":
+                perm_calls += 1
+                req_id = frame["id"]
+                subj = frame["payload"]["subject_uuid"]
+
+                async def _reply(rid=req_id, s=subj):
+                    await asyncio.sleep(0.08)
+                    await harness.server_inbox.put(
+                        {
+                            "type": "websocket.receive",
+                            "text": json.dumps(
+                                {
+                                    "type": "rpc_result",
+                                    "id": rid,
+                                    "status": 200,
+                                    "data": harness.permissions_by_subject[s],
+                                }
+                            ),
+                        }
+                    )
+
+                asyncio.create_task(_reply())
+
+    harness._bot_loop = slow_perm_bot_loop
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(harness.app.router.lifespan_context(harness.app))
+        await harness.start()
+        try:
+            client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            await _register_and_bind(harness, client, "sf_admin", "subj-sf")
+            await harness.send_event(
+                "snapshot.upsert",
+                {
+                    "items": [
+                        {"module": "ops", "resource_key": "maintenance/status", "payload": {"ok": 1}},
+                        {"module": "ops", "resource_key": "arena/status", "payload": {"ok": 2}},
+                        {"module": "permissions", "resource_key": "groups", "payload": {"groups": []}},
+                        {"module": "permissions", "resource_key": "overview", "payload": {"capabilities": []}},
+                    ]
+                },
+            )
+            perm_calls = 0
+
+            # Act: fire 4 concurrent GET requests for the same user
+            responses = await asyncio.gather(
+                client.get("/manage/api/ops/maintenance/status"),
+                client.get("/manage/api/ops/arena/status"),
+                client.get("/manage/api/permissions/groups"),
+                client.get("/manage/api/permissions/overview"),
+            )
+
+            # Assert: all 4 succeed while sharing 1 single-flight permission RPC
+            assert [r.status_code for r in responses] == [200, 200, 200, 200]
+            assert perm_calls == 1
+        finally:
+            await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_health_uplink_diagnostics_and_sse_event_broadcasts(tmp_path):
+    # Arrange
+    harness = _ScriptedBotHub(tmp_path)
+    harness.permissions_by_subject["subj-sse"] = {
+        "is_superuser": True,
+        "blocked": False,
+        "capabilities": [],
+        "modules": ["ops"],
+        "clanbattle_groups": [],
+    }
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(harness.app.router.lifespan_context(harness.app))
+        await harness.start()
+        try:
+            anon_client = await stack.enter_async_context(
+                AsyncClient(transport=ASGITransport(app=harness.app), base_url=PUBLIC_URL)
+            )
+            # Unauthenticated SSE stream must return 401
+            unauth = await anon_client.get("/manage/api/events/stream")
+            assert unauth.status_code == 401
+
+            # Bot sends hello metadata frame
+            await harness.server_inbox.put(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps({"type": "hello", "modules": ["ops", "clanbattle"]}),
+                }
+            )
+            await asyncio.sleep(0.05)
+
+            health = await anon_client.get("/manage/api/health")
+            assert health.status_code == 200
+            hdata = health.json()
+            assert hdata["bot_online"] is True
+            assert hdata["uplink"]["connected"] is True
+            assert hdata["uplink"]["connected_at"] is not None
+            assert hdata["uplink"]["modules"] == ["ops", "clanbattle"]
+
+            # Subscribe to event broker and verify snapshot / permissions / bot_status broadcasts
+            broker = harness.app.state.event_broker
+            with broker.subscribe() as queue:
+                await harness.send_event(
+                    "snapshot.upsert",
+                    {
+                        "items": [
+                            {
+                                "module": "ops",
+                                "resource_key": "maintenance/status",
+                                "payload": {"secret": "not-in-sse"},
+                            }
+                        ]
+                    },
+                )
+                ev1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev1["event"] == "snapshot"
+                assert ev1["data"] == {"modules": ["ops"], "resource_keys": ["ops:maintenance/status"]}
+                assert "secret" not in json.dumps(ev1)
+
+                await harness.send_event("permissions.invalidated", {"subject_uuid": "subj-sse"})
+                ev2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev2["event"] == "permissions"
+
+                await harness.disconnect_bot()
+                ev3 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev3["event"] == "bot_status"
+                assert ev3["data"]["bot_online"] is False
+        finally:
+            await harness.close()

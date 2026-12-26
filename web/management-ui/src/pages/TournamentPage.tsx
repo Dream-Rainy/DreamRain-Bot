@@ -35,6 +35,7 @@ import {
   TrophyOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta, safeImageUrl, splitList } from "../api/client";
+import { onManagementEvent } from "../api/events";
 import { RuleSchemaEditor } from "../components/RuleSchemaEditor";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import {
@@ -337,6 +338,18 @@ export const TournamentPage: React.FC = () => {
       }
     },
     [detail, rankingId, tourApi, message],
+  );
+
+  useEffect(
+    () =>
+      onManagementEvent("snapshot", (ev) => {
+        if (!ev.modules.includes("tournament")) return;
+        loadList(undefined, false);
+        if (activeTab === "rankings") {
+          loadRanking(false);
+        }
+      }),
+    [activeTab, loadList, loadRanking],
   );
 
   useEffect(() => {

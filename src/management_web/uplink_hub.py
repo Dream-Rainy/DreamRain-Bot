@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import json
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -30,10 +31,36 @@ class UplinkHub:
         self._event_handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {}
         self._send_lock = asyncio.Lock()
         self._connection_lock = asyncio.Lock()
+        self._connected_at: datetime | None = None
+        self._last_pong_at: datetime | None = None
+        self._last_rtt_ms: float | None = None
+        self._modules: list[str] = []
+        self._on_status_change: Callable[[bool], None] | None = None
 
     @property
     def connected(self) -> bool:
         return self._websocket is not None
+
+    def set_status_callback(self, callback: Callable[[bool], None] | None) -> None:
+        self._on_status_change = callback
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "connected": self.connected,
+            "connected_at": self._connected_at.isoformat() if self._connected_at is not None else None,
+            "last_pong_at": self._last_pong_at.isoformat() if self._last_pong_at is not None else None,
+            "last_rtt_ms": self._last_rtt_ms,
+            "modules": list(self._modules),
+            "pending_rpcs": len(self._pending),
+        }
+
+    def _emit_status(self, online: bool) -> None:
+        cb = self._on_status_change
+        if cb is not None:
+            try:
+                cb(online)
+            except Exception:
+                pass
 
     def register_event_handler(
         self,
@@ -55,6 +82,11 @@ class UplinkHub:
             if stale is not None and stale is not websocket:
                 self._fail_pending()
             self._websocket = websocket
+            self._connected_at = datetime.now(timezone.utc)
+            self._last_pong_at = None
+            self._last_rtt_ms = None
+            self._modules = []
+        self._emit_status(True)
 
         try:
             if stale is not None and stale is not websocket:
@@ -93,10 +125,15 @@ class UplinkHub:
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            disconnected = False
             async with self._connection_lock:
                 if self._websocket is websocket:
                     self._websocket = None
+                    self._connected_at = None
                     self._fail_pending()
+                    disconnected = True
+            if disconnected:
+                self._emit_status(False)
 
     async def call_rpc(
         self,
@@ -162,7 +199,19 @@ class UplinkHub:
 
     async def _handle_frame(self, websocket: WebSocket, frame: dict[str, Any]) -> None:
         frame_type = frame.get("type")
+        if frame_type == "hello":
+            raw_modules = frame.get("modules")
+            if isinstance(raw_modules, list):
+                self._modules = [
+                    str(item) for item in raw_modules if isinstance(item, str) and item.strip()
+                ]
+            return
+
         if frame_type == "ping":
+            self._last_pong_at = datetime.now(timezone.utc)
+            raw_rtt = frame.get("last_rtt_ms")
+            if isinstance(raw_rtt, (int, float)) and not isinstance(raw_rtt, bool) and raw_rtt >= 0:
+                self._last_rtt_ms = round(float(raw_rtt), 1)
             await self._send_json(websocket, {"type": "pong"})
             return
 

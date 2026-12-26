@@ -442,3 +442,24 @@ async def test_priconne_login_arena_autopcr_tarot_fortune_clickable_on_qq(
 
     theme_cmds = [cmd for _, cmd, _ in _parse_cmd_tags(messages[5]["markdown"]["content"])]
     assert any(cmd.endswith("抽签") for cmd in theme_cmds), theme_cmds
+
+
+def test_suspended_event_handler_has_valid_typed_signature(loaded_chiffon_bot):
+    # Arrange
+    from nonebot.adapters import Event
+    from nonebot.dependencies.utils import get_typed_signature
+    from src.plugins.chiffon_bot.app.commands import event as event_module
+
+    # Act: locate the suspended /event handler registered by chiffon_bot
+    paused_handlers = [
+        dep.call
+        for matcher in loaded_chiffon_bot.matcher
+        for dep in matcher.handlers
+        if getattr(dep.call, "__name__", "") == "paused"
+        and getattr(dep.call, "__module__", "") == event_module.__name__
+    ]
+
+    # Assert: annotation resolves cleanly to Event (no unresolved ForwardRef NameError)
+    assert paused_handlers
+    sig = get_typed_signature(paused_handlers[0])
+    assert sig.parameters["event"].annotation is Event

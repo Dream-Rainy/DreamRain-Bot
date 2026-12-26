@@ -34,6 +34,7 @@ import {
   TeamOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta, formatDateTime, formatNumber } from "../api/client";
+import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 import { useThemeMode } from "../theme";
 import type { GroupEntry, Profile } from "../types";
@@ -237,6 +238,21 @@ export const ClanbattlePage: React.FC<ClanbattlePageProps> = ({ profile }) => {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(
+    () =>
+      onManagementEvent("snapshot", (ev) => {
+        if (
+          ev.modules.includes("clanbattle") &&
+          view !== "settings" &&
+          view !== "people" &&
+          view !== "records"
+        ) {
+          load(false);
+        }
+      }),
+    [load, view],
+  );
 
   const handleGroupSwitch = (next: string) => {
     const clean = next.trim();

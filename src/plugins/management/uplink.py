@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import json
 from contextlib import suppress
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -62,6 +63,7 @@ class ManagementUplink:
         self._pending_events: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._rpc_tasks: set[asyncio.Task] = set()
         self._bg_tasks: set[asyncio.Task] = set()
+        self._last_rtt_ms: float | None = None
 
     @property
     def connected(self) -> bool:
@@ -135,6 +137,15 @@ class ManagementUplink:
                 if frame_type == "hello_ack":
                     self._ready = True
                     hello_received = True
+                    modules = (
+                        sorted(self.portal.modules.keys())
+                        if self.portal is not None and hasattr(self.portal, "modules")
+                        else []
+                    )
+                    try:
+                        await self._send_frame(websocket, {"type": "hello", "modules": modules})
+                    except Exception:
+                        pass
                     if heartbeat_task is None or heartbeat_task.done():
                         heartbeat_task = asyncio.create_task(
                             self._heartbeat(websocket, pong_event),
@@ -204,9 +215,14 @@ class ManagementUplink:
                 if self._ws is not websocket or not self._ready:
                     return
                 pong_event.clear()
-                await self._send_frame(websocket, {"type": "ping"})
+                ping_frame: dict[str, Any] = {"type": "ping"}
+                if self._last_rtt_ms is not None:
+                    ping_frame["last_rtt_ms"] = self._last_rtt_ms
+                started = monotonic()
+                await self._send_frame(websocket, ping_frame)
                 try:
                     await asyncio.wait_for(pong_event.wait(), timeout=self.pong_timeout)
+                    self._last_rtt_ms = round((monotonic() - started) * 1000, 1)
                 except asyncio.TimeoutError:
                     logger.warning("Management uplink heartbeat pong timed out; closing connection")
                     await self._close_socket(websocket)

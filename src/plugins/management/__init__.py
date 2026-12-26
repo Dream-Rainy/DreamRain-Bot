@@ -31,7 +31,6 @@ __plugin_meta__ = PluginMetadata(
 driver = get_driver()
 config = get_plugin_config(Config)
 portal = Portal(Sessions(superusers=lambda: driver.config.superusers))
-bridge = None
 uplink: ManagementUplink | None = None
 snapshot_sync = SnapshotSync(lambda: uplink)
 permissions_adapter.register()
@@ -389,6 +388,4 @@ async def close():
     if uplink is not None:
         await uplink.close()
         uplink = None
-    if hasattr(bridge, "close"):
-        await bridge.close()
     portal.sessions.clear()

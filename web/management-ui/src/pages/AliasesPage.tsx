@@ -31,6 +31,7 @@ import {
   TagsOutlined,
 } from "@ant-design/icons";
 import { apiRequest, type DataSourceMeta } from "../api/client";
+import { onManagementEvent } from "../api/events";
 import { SnapshotStatusTag } from "../components/SnapshotStatusTag";
 
 const { Text, Paragraph } = Typography;
@@ -272,10 +273,23 @@ export const AliasesPage: React.FC = () => {
           onMeta: setSnapshotMeta,
         });
         setImports(Array.isArray(rows) ? rows : []);
-    } catch (err: any) {
-      message.error(err.message);
-    }
-  }, [aliasApi, message]);
+      } catch (err: any) {
+        message.error(err.message);
+      }
+    },
+    [aliasApi, message],
+  );
+
+  useEffect(
+    () =>
+      onManagementEvent("snapshot", (ev) => {
+        if (!ev.modules.includes("aliases")) return;
+        if (activeTab === "review") loadRequests("review", false, false);
+        else if (activeTab === "candidates") loadCandidates(false, false);
+        else if (activeTab === "imports") loadImports(false);
+      }),
+    [activeTab, loadRequests, loadCandidates, loadImports],
+  );
 
   useEffect(() => {
     let alive = true;
