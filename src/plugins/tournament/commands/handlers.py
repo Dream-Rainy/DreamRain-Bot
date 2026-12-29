@@ -47,6 +47,7 @@ from .formatter import (
     RenderedView,
     render_help,
     render_leaderboard,
+    render_leaderboard_actions_markdown,
     render_participant_me,
     render_pick_panel,
     render_score_guide,
@@ -55,6 +56,7 @@ from .formatter import (
     render_tournament_info,
     render_tournament_list,
 )
+from .render import render_leaderboard_image
 
 SessionFactory = Callable[[], AsyncSession]
 
@@ -867,12 +869,13 @@ def _pop_stage_option(tokens: list[_Token]) -> tuple[list[_Token], str | None]:
 
 
 async def _reply(bot: Any, event: Any, view: RenderedView) -> None:
-    await send_rendered(
-        bot,
-        event,
-        plain_text=view.plain_text,
-        markdown=view.markdown,
-    )
+    kwargs: dict[str, Any] = {
+        "plain_text": view.plain_text,
+        "markdown": view.markdown,
+    }
+    if view.image is not None:
+        kwargs["image"] = view.image
+    await send_rendered(bot, event, **kwargs)
     await tour_command.finish()
 
 
@@ -1062,8 +1065,10 @@ async def _handle_rank(
     actor: ActorContext,
     tokens: list[_Token],
 ) -> RenderedView:
-    if tokens:
-        tournament = await _resolve_tournament(runtime, actor, tokens[0].text)
+    force_text = any(token.text.lower() == "--text" for token in tokens)
+    filtered = [token for token in tokens if token.text.lower() != "--text"]
+    if filtered:
+        tournament = await _resolve_tournament(runtime, actor, filtered[0].text)
     else:
         tournament = None
         for candidate in await runtime.tournaments.list_visible_tournaments(actor):
@@ -1076,7 +1081,9 @@ async def _handle_rank(
     rule = RuleSpec.model_validate(tournament.rule_spec)
     if not rule.leaderboards:
         raise InvalidStateError("该赛事没有配置榜单")
-    reference = tokens[1].text if len(tokens) > 1 else rule.leaderboards[0].leaderboard_id
+    reference = (
+        filtered[1].text if len(filtered) > 1 else rule.leaderboards[0].leaderboard_id
+    )
     board = next(
         (
             item
@@ -1090,13 +1097,25 @@ async def _handle_rank(
     rows = await runtime.tournaments.get_leaderboard(
         actor, tournament.id, board.leaderboard_id
     )
-    return render_leaderboard(
+    is_group = actor.group_id is not None
+    text_view = render_leaderboard(
         tournament,
         board,
         rows,
         rule=rule,
-        group=actor.group_id is not None,
+        group=is_group,
     )
+    if not force_text:
+        image = await render_leaderboard_image(tournament, rule, board, rows)
+        if image is not None:
+            return RenderedView(
+                plain_text=text_view.plain_text,
+                markdown=render_leaderboard_actions_markdown(
+                    tournament, board, group=is_group
+                ),
+                image=image,
+            )
+    return text_view
 
 
 async def _dispatch(

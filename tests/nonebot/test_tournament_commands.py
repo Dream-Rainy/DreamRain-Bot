@@ -225,10 +225,12 @@ def _capture(monkeypatch) -> list[Any]:
 
     views: list[Any] = []
 
-    async def send(bot, event, *, plain_text, markdown=None, at_sender=False):
+    async def send(
+        bot, event, *, plain_text, markdown=None, image=None, at_sender=False
+    ):
         from src.plugins.tournament.commands.formatter import RenderedView
 
-        views.append(RenderedView(plain_text, markdown or plain_text))
+        views.append(RenderedView(plain_text, markdown or plain_text, image=image))
         raise FinishedException
 
     monkeypatch.setattr(handlers, "send_rendered", send)
@@ -362,8 +364,9 @@ async def test_me_and_rank_show_components_and_leaderboard(
     await _dispatch(app, "/tour me star-cup qual", 11)
     await _dispatch(app, "/tour rank star-cup individual", 12)
 
-    assert "已选游戏：g1" in views[3].plain_text
-    assert "难度底分 2" in views[3].plain_text
+    assert "总分：3" in views[3].plain_text
+    assert "- 舞萌：3分（1首）" in views[3].plain_text
+    assert "难度底分" not in views[3].plain_text
     assert "剩余更新次数：3（已用 0）" in views[3].plain_text
     assert "1. tester — 总分3" in views[4].plain_text
     assert "[舞萌3]" in views[4].plain_text
@@ -1479,6 +1482,26 @@ async def test_tour_rank_shows_per_game_scores_unsubmitted_games_and_cutoff_scor
     assert "2. 秤秤秤砣子 — 总分3" in rank_view.plain_text
     assert "[中二 未上传  SDVX3  IIDX 未上传]" in rank_view.plain_text
     assert "晋级线：前2名（目前第2名3分）" in rank_view.plain_text
+
+    # Act 2: When Playwright image rendering succeeds, /tour rank attaches PNG + action buttons,
+    # while --text skips image rendering.
+    from src.plugins.tournament.commands import handlers
+
+    render_calls: list[str] = []
+
+    async def fake_render_image(ev, rl, bd, rws):
+        render_calls.append(bd.leaderboard_id)
+        return b"\x89PNG\r\n\x1a\nboard-img"
+
+    monkeypatch.setattr(handlers, "render_leaderboard_image", fake_render_image)
+    await _dispatch(app, "/tour rank tri-cup", 114)
+    await _dispatch(app, "/tour rank tri-cup --text", 115)
+
+    assert render_calls == ["individual"]
+    assert views[-2].image == b"\x89PNG\r\n\x1a\nboard-img"
+    assert "刷新榜单" in views[-2].markdown or "%E5%88%B7%E6%96%B0%E6%A6%9C%E5%8D%95" in views[-2].markdown
+    assert views[-1].image is None
+    assert "1. **雪里屋里**" in views[-1].markdown
 
 
 

@@ -212,12 +212,15 @@ def test_tournament_info_overview_shows_game_buttons_and_game_view_shows_tasks_a
 
 def test_participant_me_shows_components_total_and_remaining_quota():
     rule = _rule()
+    g1 = rule.games[0]
+    g2 = g1.model_copy(update={"game_id": "g2", "name": "SDVX"})
+    multi_rule = rule.model_copy(update={"games": [g1, g2]})
     detail = SimpleNamespace(
         participant_id=7,
         display_name="小明",
         stage_id="qual",
         track_id="default",
-        selected_games=("g1",),
+        selected_games=("g1", "g2"),
         selection_locked=False,
         advancement_status="active",
         scores=(
@@ -246,19 +249,22 @@ def test_participant_me_shows_components_total_and_remaining_quota():
 
     view = render_participant_me(
         _event(),
-        rule,
+        multi_rule,
         detail,
         summary=summary,
         used_updates=1,
         remaining_updates=2,
     )
 
-    assert "已选游戏：g1" in view.plain_text
-    assert "难度底分 3" in view.plain_text
-    assert "分数底分 1" in view.plain_text
     assert "总分：4" in view.plain_text
     assert "剩余更新次数：2（已用 1）" in view.plain_text
-    assert "难度底分 3，分数底分 1" in view.markdown
+    assert "- 舞萌：4分（1首）" in view.plain_text
+    assert "- SDVX：未上传" in view.plain_text
+    assert "难度底分" not in view.plain_text
+    assert "原始" not in view.plain_text
+    assert "- **舞萌**：4分（1首）" in view.markdown
+    assert "- **SDVX**：未上传" in view.markdown
+    assert "难度底分" not in view.markdown
 
 
 def test_leaderboard_renders_ranks_totals_and_cutoff():

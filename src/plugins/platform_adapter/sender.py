@@ -50,9 +50,31 @@ async def send_rendered(
     *,
     plain_text: str,
     markdown: str | None = None,
+    image: bytes | None = None,
     at_sender: bool = False,
 ) -> Any:
-    if markdown and AdapterCapability.MARKDOWN in get_capabilities(bot):
+    has_markdown = AdapterCapability.MARKDOWN in get_capabilities(bot)
+    if image is not None:
+        if has_markdown:
+            try:
+                message = QQMessage(QQSegment.file_image(image))
+                if markdown:
+                    message += _build_markdown_message(bot, markdown)
+                return await bot.send(event=event, message=message)
+            except Exception as exc:
+                logger.warning(
+                    "图片 Markdown 消息发送失败，已回退文本: {}", type(exc).__name__
+                )
+        else:
+            try:
+                return await send_to_event(
+                    bot, event, MessageSegment.image(image), at_sender=at_sender
+                )
+            except Exception as exc:
+                logger.warning(
+                    "图片消息发送失败，已回退文本: {}", type(exc).__name__
+                )
+    if markdown and has_markdown:
         try:
             message = _build_markdown_message(bot, markdown)
             return await bot.send(event=event, message=message)

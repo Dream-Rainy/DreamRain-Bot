@@ -710,6 +710,7 @@ async def html_to_pic(
     render_ready_timeout_ms: float | None = None,
     fallback_networkidle_on_ready_timeout: bool = True,
     log_render_phases: bool = True,
+    full_page: bool = False,
     **kwargs,
 ) -> bytes:
     """html转图片
@@ -793,7 +794,7 @@ async def html_to_pic(
 
                 t_d = time.perf_counter()
                 shot = await _screenshot(page,
-                    full_page=False,
+                    full_page=full_page,
                     type=type,
                     quality=quality,
                     timeout=screenshot_timeout,
@@ -837,6 +838,7 @@ async def template_to_pic(
     render_ready_timeout_ms: float | None = None,
     fallback_networkidle_on_ready_timeout: bool = True,
     log_render_phases: bool = True,
+    full_page: bool = False,
 ) -> bytes:
     """使用jinja2模板引擎通过html生成图片
 
@@ -902,6 +904,7 @@ async def template_to_pic(
         render_ready_timeout_ms=render_ready_timeout_ms,
         fallback_networkidle_on_ready_timeout=fallback_networkidle_on_ready_timeout,
         log_render_phases=log_render_phases,
+        full_page=full_page,
         _reuse_page=True,
         **pages,
     )

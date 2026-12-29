@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 class RenderedView:
     plain_text: str
     markdown: str
+    image: bytes | None = None
 
 
 _STATUS_LABELS = {
@@ -49,20 +50,10 @@ def _task_name(task: TaskSpec) -> str:
     return task.title or task.task_id
 
 
-def _task_parts(rule: RuleSpec, game_id: str, task: TaskSpec) -> list[tuple[str, str]]:
-    game = rule.get_game(game_id)
-    scoring = task.scoring_override or game.scoring
-    return [(component.key, component.label) for component in scoring.components]
-
-
 def _format_components(components: dict[str, float], labels: dict[str, str]) -> str:
     return "，".join(
         f"{labels.get(key, key)} {value:g}" for key, value in components.items()
     )
-
-
-def _format_payload(payload: dict[str, Any]) -> str:
-    return "，".join(f"{key}={value}" for key, value in payload.items())
 
 
 def _format_game_count(min_games: int, max_games: int) -> str:
@@ -477,65 +468,79 @@ def render_participant_me(
 
     stage_flag = f" --stage={stage_option}" if stage_option else ""
     show_score_entry = can_submit_score or group
+    hide_track = _hide_default_track(rule, detail.track_id)
     track_label = _track_label(rule, detail.track_id)
+
     plain_lines = [
         f"{event.name} · {detail.display_name} · 阶段 {detail.stage_id}",
-        f"赛道：{track_label} · 总分：{total:g}",
-        f"已选游戏：{', '.join(detail.selected_games) or '未选择'}",
+        (
+            f"总分：{total:g}"
+            if hide_track
+            else f"赛道：{track_label} · 总分：{total:g}"
+        ),
         quota_text,
     ]
     markdown_lines = [
         f"## {event.name} · {detail.display_name}",
-        f"阶段 `{detail.stage_id}` · 赛道 **{track_label}** · 总分 **{total:g}**",
-        f"已选游戏：{', '.join(detail.selected_games) or '未选择'}",
+        (
+            f"阶段 `{detail.stage_id}` · 总分 **{total:g}**"
+            if hide_track
+            else f"阶段 `{detail.stage_id}` · 赛道 **{track_label}** · 总分 **{total:g}**"
+        ),
         quota_text,
         "",
     ]
 
+    try:
+        stage_spec = rule.get_stage(detail.stage_id)
+    except KeyError:
+        stage_spec = None
+
     scores_by_game: dict[str, list[Any]] = {}
     for score in detail.scores:
         scores_by_game.setdefault(score.game_id, []).append(score)
-    for game_id in detail.selected_games:
-        game = rule.get_game(game_id)
-        plain_lines.append(f"{game.name}：")
-        markdown_lines.append(f"### {game.name}")
-        game_scores = scores_by_game.get(game_id, [])
-        if not game_scores:
-            plain_lines.append("  - 暂无成绩")
-            markdown_lines.append("- 暂无成绩")
-        else:
-            for score in game_scores:
-                try:
-                    task = rule.get_task(
-                        detail.stage_id, detail.track_id, game_id, score.task_id
-                    )
-                    labels = dict(_task_parts(rule, game_id, task))
-                    title = _task_name(task)
-                except KeyError:
-                    labels = {}
-                    title = score.task_id
-                plain_lines.append(
-                    f"  - {title}：原始 {_format_payload(score.raw_payload)}；"
-                    f"{_format_components(score.computed_components, labels)}；"
-                    f"单曲 {score.total_points:g}"
+
+    if not detail.selected_games:
+        plain_lines.append("尚未选报游戏")
+        markdown_lines.append("尚未选报游戏")
+    else:
+        for game_id in detail.selected_games:
+            game = rule.get_game(game_id)
+            active_scores = [
+                score
+                for score in scores_by_game.get(game_id, [])
+                if score.status == "active"
+            ]
+            game_summary = (
+                summary.game_scores.get(game_id) if summary is not None else None
+            )
+            if game_summary is not None and game_summary.task_count > 0:
+                weight = (
+                    game.weight
+                    if stage_spec is not None
+                    and stage_spec.game_aggregation.mode == "weighted_sum"
+                    else 1.0
                 )
-                markdown_lines.append(
-                    f"- **{title}**：`{_format_payload(score.raw_payload)}` · "
-                    f"{_format_components(score.computed_components, labels)} · "
-                    f"单曲 **{score.total_points:g}**"
-                )
-                if score.status != "active":
-                    plain_lines[-1] += f"（{score.status}）"
-                    markdown_lines[-1] += f"（{score.status}）"
-        if show_score_entry:
-            markdown_lines.append(
-                markdown_command_action(
+                game_total = game_summary.total_points * weight
+                game_count = game_summary.task_count
+                status_text = f"{game_total:g}分（{game_count}首）"
+            elif active_scores:
+                game_total = sum(score.total_points for score in active_scores)
+                game_count = len(active_scores)
+                status_text = f"{game_total:g}分（{game_count}首）"
+            else:
+                status_text = "未上传"
+
+            plain_lines.append(f"- {game.name}：{status_text}")
+            md_line = f"- **{game.name}**：{status_text}"
+            if show_score_entry:
+                md_line += " · " + markdown_command_action(
                     f"/tour score {event.slug} {detail.participant_id} {game_id}{stage_flag}",
-                    f"录入 {game.name} 成绩",
+                    "录入成绩",
                     group=group,
                     auto_send=True,
                 )
-            )
+            markdown_lines.append(md_line)
 
     quick_actions: list[str] = []
     if show_score_entry:
@@ -868,6 +873,37 @@ def render_score_guide(
     return RenderedView("\n".join(plain_lines), "\n".join(md_lines))
 
 
+def render_leaderboard_actions_markdown(
+    event: TournamentEvent,
+    leaderboard_spec: LeaderboardSpec,
+    *,
+    group: bool = True,
+) -> str:
+    from src.qq_markdown import markdown_command_action
+
+    quick_actions = [
+        markdown_command_action(
+            f"/tour rank {event.slug} {leaderboard_spec.leaderboard_id}",
+            "刷新榜单",
+            group=group,
+            auto_send=True,
+        ),
+        markdown_command_action(
+            f"/tour me {event.slug}",
+            "我的进度",
+            group=group,
+            auto_send=True,
+        ),
+        markdown_command_action(
+            f"/tour info {event.slug}",
+            "赛事详情",
+            group=group,
+            auto_send=True,
+        ),
+    ]
+    return " · ".join(quick_actions)
+
+
 def render_leaderboard(
     event: TournamentEvent,
     leaderboard_spec: LeaderboardSpec,
@@ -876,8 +912,6 @@ def render_leaderboard(
     rule: RuleSpec | None = None,
     group: bool = True,
 ) -> RenderedView:
-    from src.qq_markdown import markdown_command_action
-
     row_list = list(rows)
     subject = "团队" if leaderboard_spec.subject == "team" else "个人"
     game_names: dict[str, str] = (
@@ -944,27 +978,13 @@ def render_leaderboard(
         plain_lines.extend(["", cutoff_text])
         markdown_lines.extend(["", f"**{cutoff_text}**"])
 
-    quick_actions = [
-        markdown_command_action(
-            f"/tour rank {event.slug} {leaderboard_spec.leaderboard_id}",
-            "刷新榜单",
-            group=group,
-            auto_send=True,
-        ),
-        markdown_command_action(
-            f"/tour me {event.slug}",
-            "我的进度",
-            group=group,
-            auto_send=True,
-        ),
-        markdown_command_action(
-            f"/tour info {event.slug}",
-            "赛事详情",
-            group=group,
-            auto_send=True,
-        ),
-    ]
-    markdown_lines.extend(["", "### 快捷操作", " · ".join(quick_actions)])
+    markdown_lines.extend(
+        [
+            "",
+            "### 快捷操作",
+            render_leaderboard_actions_markdown(event, leaderboard_spec, group=group),
+        ]
+    )
     return RenderedView("\n".join(plain_lines), "\n".join(markdown_lines))
 
 
