@@ -927,11 +927,27 @@ def render_leaderboard(
         "",
     ]
     cutoff = leaderboard_spec.cutoff
+    completed_rows = [row for row in row_list if row.is_complete]
+    incomplete_rows = [row for row in row_list if not row.is_complete]
+
     if not row_list:
         plain_lines.append("暂无排名。")
         markdown_lines.append("暂无排名。")
 
-    for idx, row in enumerate(row_list):
+    def _format_games(row: LeaderboardRow) -> str | None:
+        ordered_games = list(row.selected_games) or list(row.game_points)
+        if not ordered_games:
+            return None
+        game_parts: list[str] = []
+        for gid in ordered_games:
+            gname = game_names.get(gid, gid)
+            if gid in row.game_points:
+                game_parts.append(f"{gname}{row.game_points[gid]:g}")
+            else:
+                game_parts.append(f"{gname} 未上传")
+        return f"[{'  '.join(game_parts)}]"
+
+    for idx, row in enumerate(completed_rows):
         team_suffix = f" · {len(row.member_ids)} 人" if row.member_ids else ""
         plain_lines.append(
             f"{row.rank}. {row.display_name} — 总分{row.total_points:g}{team_suffix}"
@@ -939,21 +955,12 @@ def render_leaderboard(
         markdown_lines.append(
             f"{row.rank}. **{row.display_name}** — 总分 **{row.total_points:g}**{team_suffix}"
         )
-
-        ordered_games = list(row.selected_games) or list(row.game_points)
-        if ordered_games:
-            game_parts: list[str] = []
-            for gid in ordered_games:
-                gname = game_names.get(gid, gid)
-                if gid in row.game_points:
-                    game_parts.append(f"{gname}{row.game_points[gid]:g}")
-                else:
-                    game_parts.append(f"{gname} 未上传")
-            breakdown = f"[{'  '.join(game_parts)}]"
+        breakdown = _format_games(row)
+        if breakdown:
             plain_lines.append(breakdown)
             markdown_lines.append(breakdown)
 
-        is_last = idx == len(row_list) - 1
+        is_last = idx == len(completed_rows) - 1
         if cutoff is not None and row.rank == cutoff.rank and not is_last:
             plain_lines.extend(["", f"--- {cutoff.label} ---", ""])
             markdown_lines.extend(["", f"--- **{cutoff.label}** ---", ""])
@@ -962,21 +969,40 @@ def render_leaderboard(
             markdown_lines.append("")
 
     if cutoff is not None:
-        if len(row_list) >= cutoff.rank:
-            cutoff_score = row_list[cutoff.rank - 1].total_points
+        if len(completed_rows) >= cutoff.rank:
+            cutoff_score = completed_rows[cutoff.rank - 1].total_points
             cutoff_text = (
                 f"{cutoff.label}：前{cutoff.rank}名（目前第{cutoff.rank}名{cutoff_score:g}分）"
             )
-        elif row_list:
-            last_row = row_list[-1]
+        elif completed_rows:
+            last_row = completed_rows[-1]
             cutoff_text = (
                 f"{cutoff.label}：前{cutoff.rank}名"
                 f"（目前不足{cutoff.rank}人，当前第{last_row.rank}名{last_row.total_points:g}分）"
             )
         else:
-            cutoff_text = f"{cutoff.label}：前{cutoff.rank}名（暂无成绩）"
+            cutoff_text = f"{cutoff.label}：前{cutoff.rank}名（暂无完赛成绩）"
         plain_lines.extend(["", cutoff_text])
         markdown_lines.extend(["", f"**{cutoff_text}**"])
+
+    if incomplete_rows:
+        plain_lines.extend(["", "【未完赛 · 暂不计入晋级】"])
+        markdown_lines.extend(["", "### 未完赛（暂不计入晋级）"])
+        for idx, row in enumerate(incomplete_rows):
+            team_suffix = f" · {len(row.member_ids)} 人" if row.member_ids else ""
+            plain_lines.append(
+                f"— {row.display_name} — 总分{row.total_points:g}{team_suffix}"
+            )
+            markdown_lines.append(
+                f"- **{row.display_name}** — 总分 **{row.total_points:g}**{team_suffix}（未完赛）"
+            )
+            breakdown = _format_games(row)
+            if breakdown:
+                plain_lines.append(breakdown)
+                markdown_lines.append(breakdown)
+            if idx < len(incomplete_rows) - 1:
+                plain_lines.append("")
+                markdown_lines.append("")
 
     markdown_lines.extend(
         [

@@ -117,6 +117,10 @@ class LeaderboardRow:
     above_cutoff: bool = False
     selected_games: tuple[str, ...] = ()
     game_points: dict[str, float] = field(default_factory=dict)
+    is_complete: bool = True
+    completed_games: int = 0
+    required_games: int = 0
+    required_tasks: int = 0
 
 
 def validate_raw_payload(
@@ -604,7 +608,14 @@ def _participant_aggregate(
     entries: Sequence[StageEntryInfo],
     records: Sequence[ScoreRecordInput],
 ) -> dict[str, Any]:
+    requirement = leaderboard.completion_requirement
     summaries: list[ParticipantStageSummary] = []
+    matched_stages: set[str] = set()
+    completed_games = 0
+    required_games = 0
+    required_tasks = 0
+    all_stages_complete = True
+
     for entry in entries:
         if entry.participant_id != participant_id or not _entry_matches_board(entry, leaderboard):
             continue
@@ -613,15 +624,66 @@ def _participant_aggregate(
             if entry.track_id is None and leaderboard.track_id is not None
             else entry
         )
-        summaries.append(
-            compute_participant_stage_summary(
-                rule_spec,
-                effective_entry.stage_id,
-                effective_entry,
-                records,
-            )
+        summary = compute_participant_stage_summary(
+            rule_spec,
+            effective_entry.stage_id,
+            effective_entry,
+            records,
         )
-    return _combine_summaries(rule_spec, summaries)
+        summaries.append(summary)
+        matched_stages.add(effective_entry.stage_id)
+
+        stage = rule_spec.get_stage(effective_entry.stage_id)
+        min_games = stage.game_selection.min_games
+        selected_ids = list(dict.fromkeys(effective_entry.selected_game_ids))
+        effective_games = selected_ids or list(summary.game_scores)
+        stage_req_games = max(min_games, len(selected_ids))
+        stage_comp_games = sum(
+            1
+            for gid in effective_games
+            if gid in summary.game_scores and summary.game_scores[gid].task_count > 0
+        )
+        required_games += stage_req_games
+        completed_games += stage_comp_games
+
+        track_id = (
+            effective_entry.track_id
+            or leaderboard.track_id
+            or (rule_spec.tracks[0].track_id if rule_spec.tracks else "default")
+        )
+        stage_pools = stage.track_pools.get(track_id, {})
+        stage_all_tasks_done = len(effective_games) >= min_games
+        for gid in effective_games:
+            pool_tasks = stage_pools.get(gid, [])
+            required_tasks += len(pool_tasks)
+            game_summary = summary.game_scores.get(gid)
+            scored_task_ids = (
+                {score.task_id for score in game_summary.task_scores}
+                if game_summary is not None
+                else set()
+            )
+            if pool_tasks:
+                if any(task.task_id not in scored_task_ids for task in pool_tasks):
+                    stage_all_tasks_done = False
+            elif not scored_task_ids:
+                stage_all_tasks_done = False
+
+        if requirement == "all_selected_games":
+            if len(effective_games) < min_games or stage_comp_games < len(effective_games):
+                all_stages_complete = False
+        elif requirement == "all_tasks":
+            if not stage_all_tasks_done:
+                all_stages_complete = False
+
+    if requirement != "none" and any(sid not in matched_stages for sid in leaderboard.stage_ids):
+        all_stages_complete = False
+
+    combined = _combine_summaries(rule_spec, summaries)
+    combined["is_complete"] = True if requirement == "none" else all_stages_complete
+    combined["completed_games"] = completed_games
+    combined["required_games"] = required_games
+    combined["required_tasks"] = required_tasks
+    return combined
 
 
 def _team_summary(
@@ -771,6 +833,10 @@ def compute_leaderboard(
                     team_id=participant.team_id,
                     selected_games=aggregate["selected_games"],
                     game_points=aggregate["game_points"],
+                    is_complete=aggregate["is_complete"],
+                    completed_games=aggregate["completed_games"],
+                    required_games=aggregate["required_games"],
+                    required_tasks=aggregate["required_tasks"],
                 )
             )
     else:
@@ -795,6 +861,12 @@ def compute_leaderboard(
             if not any(aggregate["task_count"] > 0 for _, aggregate in member_aggregates):
                 continue
             aggregate = _team_summary(leaderboard, member_aggregates)
+            team_complete = (
+                True
+                if leaderboard.completion_requirement == "none"
+                else bool(member_aggregates)
+                and all(item["is_complete"] for _, item in member_aggregates)
+            )
             rows.append(
                 LeaderboardRow(
                     participant_id=None,
@@ -807,13 +879,24 @@ def compute_leaderboard(
                     last_achieved_at=aggregate["last_achieved_at"],
                     team_id=team.team_id,
                     member_ids=tuple(team.member_ids),
+                    is_complete=team_complete,
+                    completed_games=sum(item["completed_games"] for _, item in member_aggregates),
+                    required_games=sum(item["required_games"] for _, item in member_aggregates),
+                    required_tasks=sum(item["required_tasks"] for _, item in member_aggregates),
                 )
             )
 
-    rows.sort(key=cmp_to_key(lambda left, right: _compare_rows(left, right, leaderboard)))
+    completed_rows = [row for row in rows if row.is_complete]
+    incomplete_rows = [row for row in rows if not row.is_complete]
+    completed_rows.sort(
+        key=cmp_to_key(lambda left, right: _compare_rows(left, right, leaderboard))
+    )
+    incomplete_rows.sort(
+        key=cmp_to_key(lambda left, right: _compare_rows(left, right, leaderboard))
+    )
     cutoff_rank = leaderboard.cutoff.rank if leaderboard.cutoff is not None else None
     result: list[LeaderboardRow] = []
-    for rank, row in enumerate(rows, start=1):
+    for rank, row in enumerate(completed_rows, start=1):
         result.append(
             replace(
                 row,
@@ -821,4 +904,6 @@ def compute_leaderboard(
                 above_cutoff=cutoff_rank is not None and rank <= cutoff_rank,
             )
         )
+    for row in incomplete_rows:
+        result.append(replace(row, rank=0, above_cutoff=False))
     return result

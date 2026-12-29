@@ -487,6 +487,10 @@ async def test_tournament_web_rpc_workflow(console):
             "above_cutoff": False,
             "selected_games": ["g1", "g2", "g3"],
             "game_points": {"g1": 2.0},
+            "is_complete": True,
+            "completed_games": 1,
+            "required_games": 3,
+            "required_tasks": 3,
         }
     ]
 

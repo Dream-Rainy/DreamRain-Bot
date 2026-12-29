@@ -10,6 +10,8 @@ from src.plugins.tournament.domain.errors import (
 )
 from src.plugins.tournament.domain.schema import (
     AggregationSpec,
+    CutoffSpec,
+    GameSelectionSpec,
     GameSpec,
     InputFieldSpec,
     LeaderboardSpec,
@@ -1002,3 +1004,95 @@ class TestSummaryAndLeaderboard:
 
         # Assert
         assert [row.participant_id for row in rows] == ["p10", "p2"]
+
+    def test_should_exclude_incomplete_participants_from_formal_ranks_and_cutoff(self):
+        # Arrange: 2-game pick-2 tournament with cutoff=1; p1 has higher total (30) across only 1 game,
+        # p2 uploaded 1 task in each of the 2 selected games (total 20), p3 uploaded all 3 tasks across 2 games (total 15).
+        scoring = ScoringSpec(
+            components=[
+                ScoreComponentSpec(
+                    key="base",
+                    label="底分",
+                    kind="formula",
+                    expression="score",
+                )
+            ]
+        )
+        rule = RuleSpec(
+            games=[
+                GameSpec(game_id="g1", name="中二", input_fields=_fields(), scoring=scoring),
+                GameSpec(game_id="g2", name="SDVX", input_fields=_fields(), scoring=scoring),
+            ],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="预选",
+                    game_selection=GameSelectionSpec(min_games=2, max_games=2),
+                    track_pools={
+                        "default": {
+                            "g1": [TaskSpec(task_id="a1"), TaskSpec(task_id="a2")],
+                            "g2": [TaskSpec(task_id="b1")],
+                        }
+                    },
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="by_game",
+                    title="每游完赛榜",
+                    stage_ids=["s1"],
+                    cutoff=CutoffSpec(rank=1, label="晋级线"),
+                    completion_requirement="all_selected_games",
+                ),
+                LeaderboardSpec(
+                    leaderboard_id="by_task",
+                    title="全曲完赛榜",
+                    stage_ids=["s1"],
+                    cutoff=CutoffSpec(rank=1, label="晋级线"),
+                    completion_requirement="all_tasks",
+                ),
+            ],
+        )
+        participants = [
+            ParticipantInfo(participant_id="p1", display_name="高分未完赛"),
+            ParticipantInfo(participant_id="p2", display_name="每游传一首"),
+            ParticipantInfo(participant_id="p3", display_name="全曲完赛"),
+        ]
+        entries = [
+            StageEntryInfo(
+                participant_id=p.participant_id,
+                stage_id="s1",
+                selected_game_ids=["g1", "g2"],
+                track_id="default",
+            )
+            for p in participants
+        ]
+        records = [
+            # p1: 30 pts in g1 only (missing g2)
+            ScoreRecordInput("p1", "s1", "g1", "a1", ComputedTaskScore("a1", "g1", {"base": 30.0}, 30.0)),
+            # p2: 10 in g1 + 10 in g2 (2/2 games, 2/3 tasks)
+            ScoreRecordInput("p2", "s1", "g1", "a1", ComputedTaskScore("a1", "g1", {"base": 10.0}, 10.0)),
+            ScoreRecordInput("p2", "s1", "g2", "b1", ComputedTaskScore("b1", "g2", {"base": 10.0}, 10.0)),
+            # p3: 5+5 in g1 + 5 in g2 (2/2 games, 3/3 tasks)
+            ScoreRecordInput("p3", "s1", "g1", "a1", ComputedTaskScore("a1", "g1", {"base": 5.0}, 5.0)),
+            ScoreRecordInput("p3", "s1", "g1", "a2", ComputedTaskScore("a2", "g1", {"base": 5.0}, 5.0)),
+            ScoreRecordInput("p3", "s1", "g2", "b1", ComputedTaskScore("b1", "g2", {"base": 5.0}, 5.0)),
+        ]
+
+        # Act 1: all_selected_games -> p2 (#1, qualified), p3 (#2, chasing), p1 (rank=0, incomplete)
+        by_game_rows = compute_leaderboard(rule, "by_game", participants, [], entries, records)
+        # Act 2: all_tasks -> p3 (#1, qualified), p1 (rank=0, 30pt), p2 (rank=0, 20pt)
+        by_task_rows = compute_leaderboard(rule, "by_task", participants, [], entries, records)
+
+        # Assert
+        assert [(r.participant_id, r.rank, r.is_complete, r.above_cutoff) for r in by_game_rows] == [
+            ("p2", 1, True, True),
+            ("p3", 2, True, False),
+            ("p1", 0, False, False),
+        ]
+        assert [(r.participant_id, r.rank, r.is_complete, r.above_cutoff) for r in by_task_rows] == [
+            ("p3", 1, True, True),
+            ("p1", 0, False, False),
+            ("p2", 0, False, False),
+        ]

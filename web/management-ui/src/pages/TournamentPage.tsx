@@ -2184,14 +2184,37 @@ export const TournamentPage: React.FC = () => {
                         rowKey={(r, i) => `${r.participant_id || r.team_id || i}`}
                         dataSource={rankingData?.rows || []}
                         columns={[
-                          { title: "名次", dataIndex: "rank", width: 70 },
-                          { title: "选手 / 队伍", dataIndex: "display_name" },
+                          {
+                            title: "名次",
+                            dataIndex: "rank",
+                            width: 72,
+                            render: (v, r) => (r.is_complete === false || !v ? "—" : v),
+                          },
+                          {
+                            title: "选手 / 队伍",
+                            dataIndex: "display_name",
+                            render: (v, r) => (
+                              <Space size={6}>
+                                <span>{v}</span>
+                                {r.is_complete === false ? (
+                                  <Tag color="warning">未完赛</Tag>
+                                ) : null}
+                              </Space>
+                            ),
+                          },
                           { title: "总分", dataIndex: "total_points" },
                           { title: "曲数", dataIndex: "task_count" },
                           {
                             title: "晋级线",
                             dataIndex: "above_cutoff",
-                            render: (v) => (v ? <Tag color="success">晋级区内</Tag> : "—"),
+                            render: (v, r) =>
+                              r.is_complete === false ? (
+                                <Tag color="default">暂不可晋级</Tag>
+                              ) : v ? (
+                                <Tag color="success">晋级区内</Tag>
+                              ) : (
+                                "—"
+                              ),
                           },
                         ]}
                       />

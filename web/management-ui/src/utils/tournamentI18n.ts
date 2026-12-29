@@ -203,6 +203,24 @@ export const LEADERBOARD_SUBJECT_OPTIONS: LabeledOption[] = [
   { value: "team", label: "团队榜" },
 ];
 
+export const COMPLETION_REQUIREMENT_OPTIONS: LabeledOption[] = [
+  {
+    value: "none",
+    label: "不限制（按当前总分直接排名）",
+    description: "只要有任意成绩即参与正式名次与晋级线计算",
+  },
+  {
+    value: "all_selected_games",
+    label: "所选游戏均至少传 1 分（未完赛不可晋级）",
+    description: "已选满最少游戏数且每款已选游戏均至少上传 1 条成绩，未完赛者单独归入下方未完赛区",
+  },
+  {
+    value: "all_tasks",
+    label: "所选游戏全部课题曲传完（未完赛不可晋级）",
+    description: "所选游戏的每一首课题曲都必须上传成绩，未传完者暂不计入正式名次与晋级名额",
+  },
+];
+
 export const TEAM_AGGREGATION_OPTIONS: LabeledOption[] = [
   {
     value: "sum_member_totals",

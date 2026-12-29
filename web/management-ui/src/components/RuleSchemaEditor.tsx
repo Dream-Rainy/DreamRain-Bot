@@ -42,6 +42,7 @@ import { RuleValidationIssue, validateRuleSpec } from "../utils/ruleValidation";
 import {
   AGGREGATION_MODE_OPTIONS,
   CHUNITHM_RANGE_RULES,
+  COMPLETION_REQUIREMENT_OPTIONS,
   COMPONENT_KIND_OPTIONS,
   FIELD_TYPE_OPTIONS,
   FORMULA_EXAMPLES,
@@ -2883,6 +2884,22 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       <Text type="secondary">不设晋级线</Text>
                     )}
                   </Space>
+                </Col>
+                <Col xs={24} sm={12}>
+                  <FieldLabel
+                    title="完赛与晋级门槛"
+                    tip="控制所选游戏传分未完成时是否允许进入正式排名与晋级名额；开启后未完赛选手将单列在下方未完赛区"
+                  />
+                  <Select
+                    style={{ width: "100%" }}
+                    value={board.completion_requirement || "none"}
+                    onChange={(v) =>
+                      commit((d) => {
+                        d.leaderboards[bIdx].completion_requirement = v;
+                      })
+                    }
+                    options={COMPLETION_REQUIREMENT_OPTIONS}
+                  />
                 </Col>
               </Row>
 

@@ -264,6 +264,7 @@ class LeaderboardSpec(_RuleModel):
         default_factory=lambda: [SortKeySpec(field="total_points", order="desc")]
     )
     cutoff: CutoffSpec | None = None
+    completion_requirement: Literal["none", "all_selected_games", "all_tasks"] = "none"
 
 
 class ParticipationSpec(_RuleModel):
