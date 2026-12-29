@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (
@@ -208,23 +208,51 @@ class TournamentRepository:
 
     # ── stage entries ─────────────────────────────────────────
 
+    async def serialize_sqlite(self) -> None:
+        """Acquire SQLite's RESERVED write lock before any snapshot reads.
+
+        SQLite ignores ``SELECT ... FOR UPDATE``; executing a no-op write on
+        ``TournamentStageEntry`` at transaction start forces concurrent write
+        sessions to serialize before checking quota logs.
+        """
+        connection = await self.session.connection(
+            bind_arguments={"mapper": TournamentStageEntry}
+        )
+        transaction = self.session.sync_session.get_transaction()
+        if (
+            connection.dialect.name == "sqlite"
+            and self.session.info.get("tournament_sqlite_write_tx") is not transaction
+        ):
+            await self.session.execute(
+                update(TournamentStageEntry)
+                .where(false())
+                .values(selection_locked=False)
+            )
+            self.session.info["tournament_sqlite_write_tx"] = transaction
+
     async def add_stage_entry(
         self, entry: TournamentStageEntry
     ) -> TournamentStageEntry:
         return await self._add(entry)
 
     async def get_stage_entry(
-        self, tournament_id: int, stage_id: str, participant_id: int
+        self,
+        tournament_id: int,
+        stage_id: str,
+        participant_id: int,
+        *,
+        for_update: bool = False,
     ) -> TournamentStageEntry | None:
-        return (
-            await self.session.execute(
-                select(TournamentStageEntry).where(
-                    TournamentStageEntry.tournament_id == tournament_id,
-                    TournamentStageEntry.stage_id == stage_id,
-                    TournamentStageEntry.participant_id == participant_id,
-                )
+        statement = select(TournamentStageEntry).where(
+            TournamentStageEntry.tournament_id == tournament_id,
+            TournamentStageEntry.stage_id == stage_id,
+            TournamentStageEntry.participant_id == participant_id,
+        )
+        if for_update:
+            statement = statement.with_for_update().execution_options(
+                populate_existing=True
             )
-        ).scalar_one_or_none()
+        return (await self.session.execute(statement)).scalar_one_or_none()
 
     async def list_stage_entries(
         self,

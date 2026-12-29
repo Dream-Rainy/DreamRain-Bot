@@ -209,6 +209,7 @@ class ScoringService:
         current: datetime,
         required_perm: TournamentPerm | None,
         override_counts_quota: bool = False,
+        lock_entry: bool = False,
     ) -> _Prepared:
         if required_perm is not None:
             await self._permissions.require_tournament_perm(
@@ -227,7 +228,9 @@ class ScoringService:
             raise InvalidStateError(f"选手不存在: {participant_id}")
         if participant.status != "active":
             raise InvalidStateError("选手当前不在参赛状态")
-        entry = await repo.get_stage_entry(tournament_id, stage_id, participant_id)
+        entry = await repo.get_stage_entry(
+            tournament_id, stage_id, participant_id, for_update=lock_entry
+        )
         if entry is None:
             raise InvalidStateError("选手尚未进入该阶段")
 
@@ -398,6 +401,8 @@ class ScoringService:
     ) -> ScoreSubmissionResult:
         current = now or _now()
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             prepared = await self._prepare(
                 session,
                 actor,
@@ -412,8 +417,8 @@ class ScoringService:
                 required_perm=(
                     None if skip_permission_check else required_perm
                 ),
+                lock_entry=True,
             )
-            repo = TournamentRepository(session)
             record, before_payload = await self._upsert_record(
                 repo,
                 prepared,
@@ -541,6 +546,8 @@ class ScoringService:
             raise ScoreValidationError("强改成绩必须填写原因")
         current = _now()
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             prepared = await self._prepare(
                 session,
                 actor,
@@ -554,8 +561,8 @@ class ScoringService:
                 current=current,
                 required_perm=TournamentPerm.OVERRIDE_SCORE,
                 override_counts_quota=count_quota,
+                lock_entry=True,
             )
-            repo = TournamentRepository(session)
             record, _ = await self._upsert_record(
                 repo,
                 prepared,

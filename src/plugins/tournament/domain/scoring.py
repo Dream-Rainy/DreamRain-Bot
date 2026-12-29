@@ -88,6 +88,7 @@ class GameScoreSummary:
     task_count: int
     last_achieved_at: datetime | None
     task_scores: tuple[ComputedTaskScore, ...] = ()
+    task_achieved_at: dict[str, datetime | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -497,16 +498,17 @@ def compute_participant_stage_summary(
             stage.task_aggregation,
         )
         selected_score_ids = {id(score) for score in summary.task_scores}
-        achieved = max(
-            (
-                record.achieved_at
-                for record, score in resolved
-                if record.game_id == game_id and id(score) in selected_score_ids
-            ),
-            key=lambda value: _timestamp(value) if value is not None else float("-inf"),
-            default=None,
+        task_achieved_at: dict[str, datetime | None] = {}
+        achieved: datetime | None = None
+        for record, score in resolved:
+            if record.game_id == game_id and id(score) in selected_score_ids:
+                task_achieved_at[score.task_id] = record.achieved_at
+                achieved = _later(achieved, record.achieved_at)
+        game_scores[game_id] = replace(
+            summary,
+            last_achieved_at=achieved,
+            task_achieved_at=task_achieved_at,
         )
-        game_scores[game_id] = replace(summary, last_achieved_at=achieved)
 
     ordered_games = list(game_scores.values())
     if stage.game_aggregation.mode == "top_n":
@@ -554,6 +556,7 @@ def _combine_summaries(
     raw_sum: dict[str, float] = {}
     tie_sum: dict[str, float] = {}
     task_scores: dict[tuple[str, str, str], ComputedTaskScore] = {}
+    task_achieved_at: dict[tuple[str, str, str], datetime | None] = {}
     selected_games: list[str] = []
     game_points: dict[str, float] = {}
     total_points = 0.0
@@ -577,7 +580,9 @@ def _combine_summaries(
                     game_points.get(game_id, 0.0) + game_summary.total_points * weight
                 )
             for score in game_summary.task_scores:
-                task_scores[(summary.stage_id, game_id, score.task_id)] = score
+                key = (summary.stage_id, game_id, score.task_id)
+                task_scores[key] = score
+                task_achieved_at[key] = game_summary.task_achieved_at.get(score.task_id)
     return {
         "total_points": total_points,
         "raw_sum": raw_sum,
@@ -585,6 +590,7 @@ def _combine_summaries(
         "task_count": sum(summary.task_count for summary in summaries),
         "last_achieved_at": last_achieved_at,
         "task_scores": task_scores,
+        "task_achieved_at": task_achieved_at,
         "selected_games": tuple(selected_games),
         "game_points": game_points,
     }
@@ -686,6 +692,62 @@ def _participant_aggregate(
     return combined
 
 
+def _task_candidate_row(
+    score: ComputedTaskScore,
+    achieved_at: datetime | None,
+) -> LeaderboardRow:
+    return LeaderboardRow(
+        participant_id="",
+        display_name="",
+        rank=0,
+        total_points=score.total_points,
+        raw_sum=_raw_sums((score,)),
+        tie_sum=_tie_sums((score,)),
+        task_count=1,
+        last_achieved_at=achieved_at,
+    )
+
+
+def _compare_task_candidates(
+    left: tuple[ComputedTaskScore, datetime | None],
+    right: tuple[ComputedTaskScore, datetime | None],
+    leaderboard: LeaderboardSpec,
+) -> int:
+    left_score, left_achieved = left
+    right_score, right_achieved = right
+    has_total_sort = any(key.field == "total_points" for key in leaderboard.sort_keys)
+    if not has_total_sort and left_score.total_points != right_score.total_points:
+        return -1 if left_score.total_points > right_score.total_points else 1
+    comparison = _compare_rows(
+        _task_candidate_row(left_score, left_achieved),
+        _task_candidate_row(right_score, right_achieved),
+        leaderboard,
+    )
+    if comparison != 0:
+        return comparison
+    for key in sorted(set(left_score.tie_metrics) | set(right_score.tie_metrics)):
+        left_val = left_score.tie_metrics.get(key, float("-inf"))
+        right_val = right_score.tie_metrics.get(key, float("-inf"))
+        if left_val != right_val:
+            return -1 if left_val > right_val else 1
+    left_raw = _raw_sums((left_score,))
+    right_raw = _raw_sums((right_score,))
+    for key in sorted(set(left_raw) | set(right_raw)):
+        left_val = left_raw.get(key, float("-inf"))
+        right_val = right_raw.get(key, float("-inf"))
+        if left_val != right_val:
+            return -1 if left_val > right_val else 1
+    left_ts = _timestamp(left_achieved)
+    right_ts = _timestamp(right_achieved)
+    if left_ts != right_ts:
+        if left_ts is None:
+            return 1
+        if right_ts is None:
+            return -1
+        return -1 if left_ts < right_ts else 1
+    return 0
+
+
 def _team_summary(
     leaderboard: LeaderboardSpec,
     member_aggregates: Sequence[tuple[str, dict[str, Any]]],
@@ -696,12 +758,19 @@ def _team_summary(
         for member_id, aggregate in member_aggregates
         if aggregate["task_count"] > 0
     ]
-    best_scores: dict[tuple[str, str, str], ComputedTaskScore] = {}
+    best_entries: dict[
+        tuple[str, str, str], tuple[ComputedTaskScore, datetime | None]
+    ] = {}
     for _, aggregate in sorted(active, key=lambda item: item[0]):
+        task_times = aggregate.get("task_achieved_at", {})
         for key, score in aggregate["task_scores"].items():
-            current = best_scores.get(key)
-            if current is None or score.total_points > current.total_points:
-                best_scores[key] = score
+            candidate = (score, task_times.get(key))
+            current = best_entries.get(key)
+            if (
+                current is None
+                or _compare_task_candidates(candidate, current, leaderboard) < 0
+            ):
+                best_entries[key] = candidate
 
     if aggregation.mode == "sum_member_totals":
         selected = active
@@ -718,13 +787,13 @@ def _team_summary(
     tie_sum: dict[str, float] = {}
     last_achieved_at: datetime | None = None
     if aggregation.mode == "best_per_task":
-        chosen = list(best_scores.values())
+        chosen = [score for score, _ in best_entries.values()]
         total_points = sum(score.total_points for score in chosen)
         _add_sums(raw_sum, _raw_sums(chosen))
         _add_sums(tie_sum, _tie_sums(chosen))
         task_count = len(chosen)
-        for _, aggregate in active:
-            last_achieved_at = _later(last_achieved_at, aggregate["last_achieved_at"])
+        for _, achieved_at in best_entries.values():
+            last_achieved_at = _later(last_achieved_at, achieved_at)
     else:
         total_points = sum(aggregate["total_points"] for _, aggregate in selected)
         for _, aggregate in selected:
@@ -742,7 +811,9 @@ def _team_summary(
             "member_sum": member_sum,
             "member_avg": member_sum / member_count if member_count else 0.0,
             "member_max": member_max,
-            "best_per_task_sum": sum(score.total_points for score in best_scores.values()),
+            "best_per_task_sum": sum(
+                score.total_points for score, _ in best_entries.values()
+            ),
             "member_count": member_count,
         }
         total_points = evaluate_formula(aggregation.formula or "", variables)

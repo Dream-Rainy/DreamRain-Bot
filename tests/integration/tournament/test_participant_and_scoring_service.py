@@ -628,3 +628,183 @@ async def test_should_allow_incremental_game_picks_and_block_scoring_and_leaderb
     )
     assert len(board_complete) == 1
     assert board_complete[0].display_name == "逐个选游选手"
+
+
+async def test_should_serialize_concurrent_score_submissions_for_last_remaining_quota(
+    app, tmp_path, monkeypatch
+):
+    import asyncio
+
+    import nonebot
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.tournament.service import (
+        ActorContext,
+        ParticipantService,
+        PermissionService,
+        ScoringService,
+        TournamentService,
+    )
+    from src.plugins.tournament.storage import TOURNAMENT_TABLES
+    from src.plugins.tournament.storage.models import (
+        TournamentScoreLog,
+        TournamentScoreRecord,
+    )
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    Model = nonebot.require("nonebot_plugin_orm").Model
+
+    # Arrange: real multi-connection aiosqlite engine (no inline patch) so two concurrent
+    # DB sessions contend on SQLite locks just like concurrent workers.
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'concurrent_quota.db'}"
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                Model.metadata.create_all, tables=TOURNAMENT_TABLES
+            )
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        manager = PermissionManager()
+        monkeypatch.setattr(PermissionManager, "_persist_to_disk", lambda self: None)
+        manager.grant_capability("tournament.admin", 1001)
+        permissions = PermissionService(lambda: manager)
+        tournaments = TournamentService(sessions, permissions)
+        participants = ParticipantService(sessions, permissions)
+        scoring = ScoringService(sessions, permissions)
+        admin = ActorContext(user_id="1001")
+        ref1 = ActorContext(user_id="4001")
+        ref2 = ActorContext(user_id="4002")
+
+        rule = build_rule(
+            game_count=1,
+            tasks_per_game=2,
+            min_games=1,
+            max_games=1,
+            quota_mode="all_submissions",
+            max_count=1,
+        )
+        event = await tournaments.create_tournament(
+            admin,
+            slug="concurrent-quota",
+            name="并发配额测试",
+            rule_spec=rule,
+        )
+        event = await tournaments.update_meta(
+            admin,
+            event.id,
+            expected_version=event.rule_version,
+            status="active",
+        )
+        await tournaments.upsert_member(
+            admin, event.id, target_user_id=ref1.user_id, role_preset="referee"
+        )
+        await tournaments.upsert_member(
+            admin, event.id, target_user_id=ref2.user_id, role_preset="referee"
+        )
+        participant = await participants.register_participant(
+            admin, event.id, display_name="并发选手"
+        )
+        await participants.set_stage_selection(
+            admin,
+            event.id,
+            "qual",
+            participant_id=participant.id,
+            selected_games=["g1"],
+        )
+
+        # Force maximum interleaving at the quota check: if two sessions can both
+        # reach count_quota_logs concurrently, the barrier releases both together;
+        # if properly serialized, the second waits for the lock before reaching here.
+        original_count_quota = TournamentRepository.count_quota_logs
+        entered = 0
+        both_entered = asyncio.Event()
+
+        async def synced_count_quota(self, *args, **kwargs):
+            nonlocal entered
+            result = await original_count_quota(self, *args, **kwargs)
+            entered += 1
+            if entered >= 2:
+                both_entered.set()
+            else:
+                try:
+                    await asyncio.wait_for(both_entered.wait(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    pass
+            return result
+
+        monkeypatch.setattr(
+            TournamentRepository, "count_quota_logs", synced_count_quota
+        )
+
+        # Act: two referees concurrently submit different tasks against the last 1 quota
+        results = await asyncio.gather(
+            scoring.submit_score(
+                ref1, event.id, "qual", participant.id, "g1", "t1", payload()
+            ),
+            scoring.submit_score(
+                ref2, event.id, "qual", participant.id, "g1", "t2", payload()
+            ),
+            return_exceptions=True,
+        )
+
+        # Assert: exactly one succeeds and the other fails cleanly with QuotaExceededError
+        successes = [r for r in results if not isinstance(r, BaseException)]
+        quota_errors = [r for r in results if isinstance(r, QuotaExceededError)]
+        other_errors = [
+            r
+            for r in results
+            if isinstance(r, BaseException) and not isinstance(r, QuotaExceededError)
+        ]
+        assert other_errors == []
+        assert len(successes) == 1
+        assert len(quota_errors) == 1
+
+        async with sessions() as session:
+            records = (
+                await session.execute(
+                    select(TournamentScoreRecord).where(
+                        TournamentScoreRecord.tournament_id == event.id
+                    )
+                )
+            ).scalars().all()
+            quota_logs = (
+                await session.execute(
+                    select(TournamentScoreLog).where(
+                        TournamentScoreLog.tournament_id == event.id,
+                        TournamentScoreLog.counts_toward_quota.is_(True),
+                    )
+                )
+            ).scalars().all()
+        assert len(records) == 1
+        assert len(quota_logs) == 1
+
+        # Also assert PostgreSQL dialect compiles get_stage_entry(for_update=True) with FOR UPDATE
+        captured_statements: list[Any] = []
+
+        class _CaptureSession:
+            async def execute(self, statement):
+                captured_statements.append(statement)
+
+                class _Empty:
+                    def scalar_one_or_none(self):
+                        return None
+
+                return _Empty()
+
+        capture_repo = TournamentRepository(_CaptureSession())  # type: ignore[arg-type]
+        await capture_repo.get_stage_entry(event.id, "qual", participant.id, for_update=True)
+        await capture_repo.get_stage_entry(event.id, "qual", participant.id, for_update=False)
+        locked_sql = str(
+            captured_statements[0].compile(dialect=postgresql.dialect())
+        )
+        unlocked_sql = str(
+            captured_statements[1].compile(dialect=postgresql.dialect())
+        )
+        assert "FOR UPDATE" in locked_sql
+        assert "FOR UPDATE" not in unlocked_sql
+    finally:
+        await engine.dispose()

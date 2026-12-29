@@ -1096,3 +1096,258 @@ class TestSummaryAndLeaderboard:
             ("p1", 0, False, False),
             ("p2", 0, False, False),
         ]
+
+    def test_should_compute_best_per_task_last_achieved_at_only_from_selected_scores(self) -> None:
+        # Arrange
+        rule = RuleSpec(
+            games=[
+                GameSpec(
+                    game_id="maimai",
+                    name="maimai",
+                    input_fields=_fields(),
+                    scoring=ScoringSpec(
+                        components=[
+                            ScoreComponentSpec(
+                                key="base",
+                                label="底分",
+                                kind="formula",
+                                expression="score",
+                            )
+                        ]
+                    ),
+                )
+            ],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="团队赛",
+                    track_pools={"default": {"maimai": [TaskSpec(task_id="t1")]}},
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="team_best",
+                    title="团队每题最高",
+                    subject="team",
+                    stage_ids=["s1"],
+                    team_aggregation=TeamAggregationSpec(mode="best_per_task"),
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "asc"},
+                    ],
+                )
+            ],
+        )
+        participants = [
+            ParticipantInfo(participant_id="a1", display_name="甲一", team_id="team_a"),
+            ParticipantInfo(participant_id="a2", display_name="甲二", team_id="team_a"),
+            ParticipantInfo(participant_id="b1", display_name="乙一", team_id="team_b"),
+        ]
+        teams = [
+            TeamInfo(team_id="team_a", name="甲队", member_ids=("a1", "a2")),
+            TeamInfo(team_id="team_b", name="乙队", member_ids=("b1",)),
+        ]
+        entries = [
+            StageEntryInfo(
+                participant_id=p.participant_id,
+                stage_id="s1",
+                selected_game_ids=["maimai"],
+                team_id=p.team_id,
+                track_id="default",
+            )
+            for p in participants
+        ]
+        t_10 = datetime(2026, 1, 1, 10, 0)
+        t_11 = datetime(2026, 1, 1, 11, 0)
+        t_12 = datetime(2026, 1, 1, 12, 0)
+        records = [
+            ScoreRecordInput(
+                participant_id="a1",
+                stage_id="s1",
+                game_id="maimai",
+                task_id="t1",
+                task_score=ComputedTaskScore("t1", "maimai", {"base": 100.0}, 100.0),
+                achieved_at=t_10,
+                track_id="default",
+            ),
+            ScoreRecordInput(
+                participant_id="a2",
+                stage_id="s1",
+                game_id="maimai",
+                task_id="t1",
+                task_score=ComputedTaskScore("t1", "maimai", {"base": 80.0}, 80.0),
+                achieved_at=t_12,
+                track_id="default",
+            ),
+            ScoreRecordInput(
+                participant_id="b1",
+                stage_id="s1",
+                game_id="maimai",
+                task_id="t1",
+                task_score=ComputedTaskScore("t1", "maimai", {"base": 100.0}, 100.0),
+                achieved_at=t_11,
+                track_id="default",
+            ),
+        ]
+
+        # Act
+        rows = compute_leaderboard(
+            rule,
+            "team_best",
+            participants=participants,
+            teams=teams,
+            stage_entries=entries,
+            records=records,
+        )
+
+        # Assert
+        assert [row.team_id for row in rows] == ["team_a", "team_b"]
+        assert rows[0].last_achieved_at == t_10
+        assert rows[1].last_achieved_at == t_11
+
+    def test_should_break_best_per_task_ties_by_leaderboard_sort_keys_invariantly_across_member_ids(
+        self,
+    ) -> None:
+        # Arrange
+        rule = RuleSpec(
+            games=[
+                GameSpec(
+                    game_id="maimai",
+                    name="maimai",
+                    input_fields=_fields(),
+                    scoring=ScoringSpec(
+                        components=[
+                            ScoreComponentSpec(
+                                key="base",
+                                label="底分",
+                                kind="formula",
+                                expression="score",
+                            )
+                        ],
+                        tie_metrics={"accuracy": "score"},
+                    ),
+                )
+            ],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="团队赛",
+                    track_pools={"default": {"maimai": [TaskSpec(task_id="t1")]}},
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="team_best",
+                    title="团队每题最高",
+                    subject="team",
+                    stage_ids=["s1"],
+                    team_aggregation=TeamAggregationSpec(mode="best_per_task"),
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "tie_sum.accuracy", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "asc"},
+                    ],
+                )
+            ],
+        )
+        t_10 = datetime(2026, 1, 1, 10, 0)
+        t_11 = datetime(2026, 1, 1, 11, 0)
+
+        def run_with_order(first_acc: float, second_acc: float):
+            participants = [
+                ParticipantInfo(participant_id="a1", display_name="甲一", team_id="team_a"),
+                ParticipantInfo(participant_id="a2", display_name="甲二", team_id="team_a"),
+                ParticipantInfo(participant_id="b1", display_name="乙一", team_id="team_b"),
+            ]
+            teams = [
+                TeamInfo(team_id="team_a", name="甲队", member_ids=("a1", "a2")),
+                TeamInfo(team_id="team_b", name="乙队", member_ids=("b1",)),
+            ]
+            entries = [
+                StageEntryInfo(
+                    participant_id=p.participant_id,
+                    stage_id="s1",
+                    selected_game_ids=["maimai"],
+                    team_id=p.team_id,
+                    track_id="default",
+                )
+                for p in participants
+            ]
+            records = [
+                ScoreRecordInput(
+                    participant_id="a1",
+                    stage_id="s1",
+                    game_id="maimai",
+                    task_id="t1",
+                    task_score=ComputedTaskScore(
+                        "t1",
+                        "maimai",
+                        {"base": 100.0},
+                        100.0,
+                        {"accuracy": first_acc},
+                        {"score": first_acc},
+                    ),
+                    raw_payload={"score": first_acc},
+                    achieved_at=t_10,
+                    track_id="default",
+                ),
+                ScoreRecordInput(
+                    participant_id="a2",
+                    stage_id="s1",
+                    game_id="maimai",
+                    task_id="t1",
+                    task_score=ComputedTaskScore(
+                        "t1",
+                        "maimai",
+                        {"base": 100.0},
+                        100.0,
+                        {"accuracy": second_acc},
+                        {"score": second_acc},
+                    ),
+                    raw_payload={"score": second_acc},
+                    achieved_at=t_11,
+                    track_id="default",
+                ),
+                ScoreRecordInput(
+                    participant_id="b1",
+                    stage_id="s1",
+                    game_id="maimai",
+                    task_id="t1",
+                    task_score=ComputedTaskScore(
+                        "t1",
+                        "maimai",
+                        {"base": 100.0},
+                        100.0,
+                        {"accuracy": 92.0},
+                        {"score": 92.0},
+                    ),
+                    raw_payload={"score": 92.0},
+                    achieved_at=t_10,
+                    track_id="default",
+                ),
+            ]
+            return compute_leaderboard(
+                rule,
+                "team_best",
+                participants=participants,
+                teams=teams,
+                stage_entries=entries,
+                records=records,
+            )
+
+        # Act
+        normal_rows = run_with_order(90.0, 95.0)
+        swapped_rows = run_with_order(95.0, 90.0)
+
+        # Assert
+        assert [row.team_id for row in normal_rows] == ["team_a", "team_b"]
+        assert normal_rows[0].tie_sum["accuracy"] == pytest.approx(95.0)
+        assert normal_rows[0].last_achieved_at == t_11
+        assert [row.team_id for row in swapped_rows] == ["team_a", "team_b"]
+        assert swapped_rows[0].tie_sum["accuracy"] == pytest.approx(95.0)
+        assert swapped_rows[0].last_achieved_at == t_10
+        assert normal_rows[0].total_points == swapped_rows[0].total_points
+        assert normal_rows[0].tie_sum == swapped_rows[0].tie_sum
+        assert normal_rows[0].raw_sum == swapped_rows[0].raw_sum
