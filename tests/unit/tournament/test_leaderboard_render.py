@@ -152,6 +152,9 @@ async def test_should_render_leaderboard_image_with_full_page_template_and_cutof
     assert img == b"\x89PNG\r\n\x1a\nfake-png"
     assert captured["template_name"] == "leaderboard.html"
     assert captured["full_page"] is True
+    assert captured["pages"]["base_url"].endswith(
+        "/chiffon_bot/shared/render_templates/fonts"
+    )
     ctx = captured["templates"]
     assert ctx["event_name"] == "新宿铁人三项积分赛2027"
     assert ctx["board_title"] == "个人总榜"

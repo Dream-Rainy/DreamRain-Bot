@@ -144,7 +144,7 @@ async def render_leaderboard_image(
             screenshot_timeout=15_000,
             pages={
                 "viewport": {"width": 760, "height": 400},
-                "base_url": _TEMPLATE_DIR.resolve().as_uri(),
+                "base_url": _FONT_DIR.resolve().as_uri(),
             },
         )
     except Exception as exc:
