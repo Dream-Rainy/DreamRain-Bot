@@ -138,3 +138,22 @@ class TestEvaluateFormula:
 
         # Assert
         assert math.isclose(result, 2 + 3 + 2)
+
+    def test_should_block_dos_and_overflow_in_formula_sandbox(self) -> None:
+        # Arrange: nested power, negative round ndigits, huge hex literal, non-finite constant, large int overflow
+        with pytest.raises(RuleValidationError):
+            validate_formula("1e400", set())
+        with pytest.raises(RuleValidationError):
+            validate_formula("0x" + "f" * 2000, set())
+
+        # Act & Assert: all dangerous runtime evaluations fail fast with ScoreValidationError (never OverflowError/OOM)
+        for dangerous in (
+            "((((((2**16)**16)**16)**16)**16)**16)",
+            "round(1, -1000000000)",
+            "((10**16)**16)**2",
+        ):
+            with pytest.raises(ScoreValidationError):
+                evaluate_formula(dangerous, {})
+
+        # Normal 2-arg round still works
+        assert evaluate_formula("round(score, 2)", {"score": 100.6666}) == pytest.approx(100.67)

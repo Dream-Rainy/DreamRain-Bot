@@ -303,3 +303,55 @@ def test_should_separate_incomplete_rows_in_formatter_and_render_context():
     assert ctx["incomplete_rows"][0]["display_name"] == "雪里屋里"
     assert ctx["cutoff_summary"] == "晋级线：前1名（目前第1名24分）"
 
+
+def test_should_html_escape_untrusted_names_in_leaderboard_template():
+    from pathlib import Path
+    import jinja2
+
+    from src.plugins.tournament.commands import render as render_mod
+    from src.plugins.tournament.commands.render import (
+        build_leaderboard_template_context,
+    )
+
+    # Arrange: player name and event name contain HTML/XSS payloads and benign angle brackets
+    rule = _sample_rule()
+    board = rule.get_leaderboard("individual")
+    event = SimpleNamespace(
+        id=1,
+        slug="cup<xss>",
+        name='<img src=x onerror="alert(1)">杯',
+        timezone="Asia/Shanghai",
+    )
+    rows = [
+        LeaderboardRow(
+            participant_id="1",
+            display_name='<script>alert("x")</script> <Alice>',
+            rank=1,
+            total_points=30.0,
+            raw_sum={},
+            tie_sum={},
+            task_count=1,
+            last_achieved_at=None,
+            above_cutoff=True,
+            selected_games=("chuni",),
+            game_points={"chuni": 30.0},
+            is_complete=True,
+        ),
+    ]
+    ctx = build_leaderboard_template_context(event, rule, board, rows)
+
+    # Act: render with default Jinja2 autoescape=False (matching html_render._template_environment)
+    template_dir = Path(render_mod.__file__).resolve().parents[1] / "templates"
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(str(template_dir)),
+        enable_async=False,
+    )
+    rendered = env.get_template("leaderboard.html").render(**ctx)
+
+    # Assert: raw HTML tags are escaped while template structure remains valid HTML
+    assert "<script>" not in rendered
+    assert '<img src=x onerror="alert(1)">' not in rendered
+    assert "&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt; &lt;Alice&gt;" in rendered
+    assert "&lt;img src=x onerror=&#34;alert(1)&#34;&gt;杯" in rendered
+    assert '<div class="rank-row rank-1">' in rendered
+

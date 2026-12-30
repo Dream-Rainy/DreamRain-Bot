@@ -689,3 +689,34 @@ async def test_group_visibility_restricts_non_members(harness: Harness):
     draft = await create_event(harness, slug="draft-cup", status="draft")
     with pytest.raises(PermissionDeniedError):
         await harness.tournaments.get_tournament(harness.outsider, tournament_id=draft.id)
+
+
+async def test_should_block_blacklisted_and_plugin_blocked_users_from_view_and_self_service(
+    harness: Harness,
+):
+    from src.plugins.tournament.service.permissions import ActorContext
+
+    # Arrange: public active event + blacklisted normal user + blocked-group superuser
+    event = await create_event(harness, slug="public-cup", status="active", visibility="public")
+    harness.manager.add_to_blacklist(2002)
+    harness.manager.block_in_group("tournament", 888)
+    blocked_su = ActorContext(user_id="9999", group_id="888", is_superuser=True)
+
+    # Act & Assert: blacklisted user cannot view, list, read leaderboard/logs, or self-register
+    with pytest.raises(PermissionDeniedError):
+        await harness.tournaments.get_tournament(harness.outsider, tournament_id=event.id)
+    assert await harness.tournaments.list_visible_tournaments(harness.outsider) == []
+    with pytest.raises(PermissionDeniedError):
+        await harness.tournaments.get_leaderboard(harness.outsider, event.id, "individual")
+    with pytest.raises(PermissionDeniedError):
+        await harness.scoring.list_score_logs(harness.outsider, event.id)
+    with pytest.raises(PermissionDeniedError):
+        await harness.participants.self_register(
+            harness.outsider, event.id, display_name="黑名单选手"
+        )
+
+    # Blocked group even denies superuser in view & manageable lists
+    assert await harness.tournaments.list_manageable_tournaments(blocked_su) == []
+    assert await harness.tournaments.list_visible_tournaments(blocked_su) == []
+    with pytest.raises(PermissionDeniedError):
+        await harness.tournaments.get_tournament(blocked_su, tournament_id=event.id)

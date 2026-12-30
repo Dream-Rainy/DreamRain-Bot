@@ -1504,5 +1504,77 @@ async def test_tour_rank_shows_per_game_scores_unsubmitted_games_and_cutoff_scor
     assert "1. **雪里屋里**" in views[-1].markdown
 
 
+async def test_should_not_leak_draft_or_other_group_tournament_on_no_arg_rank_and_me_in_group(
+    app, command_harness, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message
+    from src.plugins.tournament.commands.handlers import tour_command
+
+    # Arrange: restrict seeded tournament to group 777 so unrelated group 456 must never see it
+    seeded = await command_harness.runtime.tournaments.get_tournament(
+        command_harness.admin, tournament_id=command_harness.tournament_id
+    )
+    await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin,
+        seeded.id,
+        expected_version=seeded.rule_version,
+        visibility_mode="groups",
+        allowed_group_ids=["777"],
+    )
+    p = await command_harness.runtime.participants.register_participant(
+        command_harness.admin, seeded.id, display_name="群777选手", user_id="1001"
+    )
+    await command_harness.runtime.participants.set_stage_selection(
+        command_harness.admin,
+        seeded.id,
+        "qual",
+        participant_id=p.id,
+        selected_games=["g1"],
+    )
+    await command_harness.runtime.scoring.submit_score(
+        command_harness.admin,
+        seeded.id,
+        "qual",
+        p.id,
+        "g1",
+        "t1",
+        {"difficulty": "4", "score": 100},
+    )
+    views = _capture(monkeypatch)
+
+    async def send_in_group(text: str, group_id: int, msg_id: int):
+        async with app.test_matcher(tour_command) as ctx:
+            bot = ctx.create_bot(
+                base=Bot, adapter=ctx.create_adapter(base=Adapter), self_id="10000"
+            )
+            event = GroupMessageEvent(
+                time=1,
+                self_id=10000,
+                post_type="message",
+                sub_type="normal",
+                user_id=1001,
+                message_type="group",
+                message_id=msg_id,
+                message=Message(text),
+                raw_message=text,
+                font=0,
+                sender={"user_id": 1001, "nickname": "admin"},
+                group_id=group_id,
+            )
+            ctx.receive_event(bot, event)
+
+    # Act: admin runs no-arg /tour rank and /tour me in unrelated group 456
+    await send_in_group("/tour rank", 456, 120)
+    rank_reply = views[-1].plain_text
+    await send_in_group("/tour me", 456, 121)
+    me_reply = views[-1].plain_text
+
+    # Assert: neither leaks the group-777 tournament into group 456
+    assert "群777选手" not in rank_reply
+    assert "星空杯" not in rank_reply
+    assert "群777选手" not in me_reply
+    assert "星空杯" not in me_reply
+
+
 
 

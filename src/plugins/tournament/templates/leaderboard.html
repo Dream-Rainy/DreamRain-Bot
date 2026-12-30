@@ -486,6 +486,7 @@
   </style>
 </head>
 <body>
+{% autoescape true %}
   {% macro render_row(row) %}
   <div class="rank-row{% if row.is_complete and row.rank <= 3 %} rank-{{ row.rank }}{% endif %}">
     <div class="rank-num">{{ row.rank if row.is_complete else "—" }}</div>
@@ -600,5 +601,6 @@
       <div class="footer-right">/tour me · /tour rank{% if event_slug %} {{ event_slug }}{% endif %} --text</div>
     </div>
   </div>
+{% endautoescape %}
 </body>
 </html>

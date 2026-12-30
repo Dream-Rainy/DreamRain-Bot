@@ -668,6 +668,8 @@ class ScoringService:
         limit: int = 50,
     ) -> list[ScoreLogView]:
         async with self._session_factory() as session:
+            if not await self._permissions.is_context_allowed(actor):
+                raise PermissionDeniedError("无权查看该赛事")
             event = await self._load_event(session, tournament_id)
             member_perms = await self._permissions.get_member_permissions(
                 session, actor, tournament_id

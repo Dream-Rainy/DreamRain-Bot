@@ -116,6 +116,8 @@ class ParticipantService:
     async def _require_view(
         self, session: AsyncSession, actor: ActorContext, event: TournamentEvent
     ) -> frozenset[TournamentPerm]:
+        if not await self._permissions.is_context_allowed(actor):
+            raise PermissionDeniedError("无权查看该赛事")
         member_perms = await self._permissions.get_member_permissions(
             session, actor, event.id
         )
@@ -853,6 +855,8 @@ class ParticipantService:
         allow_partial: bool = False,
     ) -> StageSelection:
         async with self._session_factory() as session:
+            if not await self._permissions.is_context_allowed(actor):
+                raise PermissionDeniedError("无权操作该赛事")
             event = await self._load_event(session, tournament_id)
             rule = _parse_rule(event.rule_spec)
             try:
@@ -925,6 +929,8 @@ class ParticipantService:
         force_unlock: bool = False,
     ) -> StageSelection:
         async with self._session_factory() as session:
+            if not await self._permissions.is_context_allowed(actor):
+                raise PermissionDeniedError("无权操作该赛事")
             event = await self._load_event(session, tournament_id)
             rule = _parse_rule(event.rule_spec)
             try:

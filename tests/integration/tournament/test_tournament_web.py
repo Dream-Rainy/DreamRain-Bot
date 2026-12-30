@@ -858,3 +858,66 @@ async def test_should_expose_catalog_games_and_search_for_authorized_tournament_
     assert search_resp.json()["items"][0]["charts"][0]["chart_ref"]["level_index"] == 3
     assert empty_query.status_code == 422
 
+
+async def test_should_revoke_creator_access_after_member_removal_and_reject_idor_before_lookup(
+    console,
+):
+    from src.plugins.tournament.web.adapter import access_provider
+
+    # Arrange: User 1001 creates a draft tournament; superuser 9999 removes 1001 from members.
+    console.login(1001)
+    created = await console.client.post(
+        "/manage/api/tournament/create",
+        json={
+            "slug": "revoked-draft",
+            "name": "已撤权草稿赛",
+            "rule_spec": _rule_payload(),
+        },
+    )
+    assert created.status_code == 200
+    draft_id = created.json()["id"]
+
+    console.login(999)
+    removed = await console.client.post(
+        "/manage/api/tournament/member-remove",
+        json={"id": draft_id, "user_id": "1001"},
+    )
+    assert removed.status_code == 200
+
+    # Act 1: Revoked creator checks list and snapshot access_provider
+    console.login(1001)
+    listed = await console.client.get("/manage/api/tournament/list")
+    revoked_member = console.portal.sessions.issue(
+        platform_id="1001", adapter="onebot", label="creator", bot_id="10000"
+    )
+    access = await access_provider(revoked_member)
+
+    # Assert 1: Revoked creator can no longer see draft_id in list or access_provider
+    assert listed.status_code == 200
+    assert draft_id not in [item["id"] for item in listed.json()["items"]]
+    assert str(draft_id) not in access["events"]
+
+    # Act 2: User without override_score / manage_event probes nonexistent score_record_id and tournament_id
+    console.manager.grant_capability("tournament.view", 2002)
+    console.login(2002)
+    void_probe = await console.client.post(
+        "/manage/api/tournament/score-void",
+        json={"id": console.seeded.id, "score_record_id": 999999, "reason": "probe"},
+    )
+    test_rule_probe = await console.client.post(
+        "/manage/api/tournament/test-rule",
+        json={
+            "id": 999999,
+            "rule_spec": _rule_payload(),
+            "stage_id": "qual",
+            "track_id": "default",
+            "game_id": "g1",
+            "task_id": "t1",
+            "raw_payload": {"difficulty": "1", "score": 100},
+        },
+    )
+
+    # Assert 2: Both return 403 before disclosing record/event existence (never 400)
+    assert void_probe.status_code == 403
+    assert test_rule_probe.status_code == 403
+

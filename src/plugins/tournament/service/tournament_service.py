@@ -155,6 +155,8 @@ class TournamentService:
             raise InvalidStateError("必须且只能指定 tournament_id 或 slug")
 
         async with self._session_factory() as session:
+            if not await self._permissions.is_context_allowed(actor):
+                raise PermissionDeniedError("无权查看该赛事")
             repo = TournamentRepository(session)
             event = (
                 await repo.get_event(tournament_id)
@@ -176,6 +178,8 @@ class TournamentService:
         *,
         enforce_group_scope: bool = False,
     ) -> list[TournamentEvent]:
+        if not await self._permissions.is_context_allowed(actor):
+            return []
         async with self._session_factory() as session:
             repo = TournamentRepository(session)
             visible: list[TournamentEvent] = []
@@ -195,6 +199,8 @@ class TournamentService:
     async def list_manageable_tournaments(
         self, actor: ActorContext
     ) -> list[TournamentEvent]:
+        if not await self._permissions.is_context_allowed(actor):
+            return []
         async with self._session_factory() as session:
             repo = TournamentRepository(session)
             if actor.is_superuser:
@@ -490,6 +496,8 @@ class TournamentService:
         leaderboard_id: str,
     ) -> list[LeaderboardRow]:
         async with self._session_factory() as session:
+            if not await self._permissions.is_context_allowed(actor):
+                raise PermissionDeniedError("无权查看该赛事")
             event = await self._load_event(session, tournament_id)
             member_perms = await self._permissions.get_member_permissions(
                 session, actor, tournament_id

@@ -429,6 +429,13 @@ async def _list(
 ) -> dict[str, Any]:
     _query(query, set())
     runtime = get_runtime()
+    if not await runtime.permission_service.is_context_allowed(actor):
+        return {
+            "can_create": False,
+            "providers": _providers(),
+            "items": [],
+            "groups": [],
+        }
     can_create = await runtime.permission_service.can_create_tournament(actor)
     items: list[dict[str, Any]] = []
     async with runtime.session_factory() as session:
@@ -445,7 +452,6 @@ async def _list(
                 can_view
                 and not actor.is_superuser
                 and not permissions
-                and not actor.matches_user(event.created_by)
                 and event.status != "draft"
                 and event.visibility_mode == "groups"
                 and event.allowed_group_ids
@@ -463,7 +469,6 @@ async def _list(
             if (
                 not actor.is_superuser
                 and not permissions
-                and not actor.matches_user(event.created_by)
                 and not (
                     can_view
                     and runtime.permission_service.can_view_tournament(
@@ -503,6 +508,8 @@ async def _detail(
 ) -> dict[str, Any]:
     _query(query, {"id"})
     runtime = get_runtime()
+    if not await runtime.permission_service.is_context_allowed(actor):
+        raise HTTPException(403, "没有该赛事的访问权限")
     tournament_id = _query_int(query, "id", required=True)
     permissions = await _member_permissions(runtime, actor, tournament_id)
     check_actor = actor
@@ -624,8 +631,8 @@ async def _test_rule(actor: ActorContext, query, body) -> dict[str, Any]:
     runtime = get_runtime()
     tournament_id = _int(body, "id", required=False)
     if tournament_id is not None:
-        await _load_event(runtime, tournament_id)
         await _require(runtime, actor, tournament_id, TournamentPerm.MANAGE_EVENT)
+        await _load_event(runtime, tournament_id)
     elif not await runtime.permission_service.can_create_tournament(
         actor
     ) and not await _has_any_member_permission(runtime, actor):
@@ -673,6 +680,8 @@ async def _recalculate(actor: ActorContext, query, body) -> dict[str, Any]:
 async def _members(actor: ActorContext, query, body) -> dict[str, Any]:
     _query(query, {"id"})
     runtime = get_runtime()
+    if not await runtime.permission_service.is_context_allowed(actor):
+        raise HTTPException(403, "没有该赛事的访问权限")
     tournament_id = _query_int(query, "id", required=True)
     await _require(runtime, actor, tournament_id, TournamentPerm.MANAGE_EVENT)
     async with runtime.session_factory() as session:
@@ -1098,6 +1107,7 @@ async def _score_void(actor: ActorContext, query, body) -> dict[str, Any]:
     _body(body, {"id", "score_record_id", "reason"})
     runtime = get_runtime()
     tournament_id = _int(body, "id")
+    await _require(runtime, actor, tournament_id, TournamentPerm.OVERRIDE_SCORE)
     record_id = _int(body, "score_record_id")
     async with runtime.session_factory() as session:
         record = await session.get(TournamentScoreRecord, record_id)
@@ -1327,6 +1337,8 @@ async def dispatch(member, method: str, path: str, query, body):
 async def access_provider(member) -> dict[str, Any]:
     runtime = get_runtime()
     actor = await _actor(member)
+    if not await runtime.permission_service.is_context_allowed(actor):
+        return {"can_create": False, "events": {}}
     can_view = await member_has_capability(
         member, "tournament.view", "tournament.admin"
     )
@@ -1346,7 +1358,6 @@ async def access_provider(member) -> dict[str, Any]:
                 can_view
                 and not actor.is_superuser
                 and not permissions
-                and not actor.matches_user(event.created_by)
                 and event.status != "draft"
                 and event.visibility_mode == "groups"
                 and event.allowed_group_ids
@@ -1364,7 +1375,6 @@ async def access_provider(member) -> dict[str, Any]:
             if (
                 not actor.is_superuser
                 and not permissions
-                and not actor.matches_user(event.created_by)
                 and not (
                     can_view
                     and runtime.permission_service.can_view_tournament(

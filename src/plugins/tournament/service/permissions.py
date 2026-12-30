@@ -137,6 +137,9 @@ class PermissionService:
                     return False
         return True
 
+    async def is_context_allowed(self, actor: ActorContext) -> bool:
+        return await self._context_allowed(actor)
+
     async def can_create_tournament(self, actor: ActorContext) -> bool:
         if not await self._context_allowed(actor):
             return False

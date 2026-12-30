@@ -423,3 +423,43 @@ def test_sync_summary_renders_mode_counts_and_errors():
     assert "应用 1 条，跳过 0 条" in view.plain_text
     assert "错误：timeout" in view.plain_text
     assert "would_apply" in view.markdown
+
+
+def test_should_escape_qq_markdown_tags_in_user_controlled_names():
+    from src.plugins.tournament.domain.scoring import LeaderboardRow
+
+    # Arrange: player name and event name contain QQ Official markdown injection tags
+    evil_tag = "<qqbot-at-everyone />"
+    evil_event = SimpleNamespace(
+        id=1,
+        slug="cup",
+        name=f"测试赛 {evil_tag}",
+        description=f"说明 {evil_tag}",
+        status="active",
+        timezone="Asia/Shanghai",
+        rule_spec=_rule(),
+    )
+    board = _rule().get_leaderboard("individual")
+    rows = [
+        LeaderboardRow(
+            participant_id="1",
+            display_name=f"恶意选手 {evil_tag}",
+            rank=1,
+            total_points=10.0,
+            raw_sum={},
+            tie_sum={},
+            task_count=1,
+            last_achieved_at=None,
+            above_cutoff=True,
+        )
+    ]
+
+    # Act
+    lb_view = render_leaderboard(evil_event, board, rows, rule=_rule(), group=True)
+    info_view = render_tournament_info(evil_event, _rule(), stage_id="qual", group=True)
+
+    # Assert: raw <qqbot-at-everyone /> must be HTML-escaped in markdown output
+    assert evil_tag not in lb_view.markdown
+    assert "&lt;qqbot-at-everyone /&gt;" in lb_view.markdown
+    assert evil_tag not in info_view.markdown
+    assert "&lt;qqbot-at-everyone /&gt;" in info_view.markdown

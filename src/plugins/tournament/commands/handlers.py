@@ -879,6 +879,12 @@ async def _reply(bot: Any, event: Any, view: RenderedView) -> None:
     await tour_command.finish()
 
 
+def _md(value: object) -> str:
+    from src.qq_markdown import markdown_text
+
+    return markdown_text(str(value))
+
+
 async def _handle_team(
     runtime: TourRuntime,
     actor: ActorContext,
@@ -900,7 +906,7 @@ async def _handle_team(
         )
         return RenderedView(
             f"已创建队伍 {team.name}（ID {team.id}）",
-            f"已创建队伍 **{team.name}**（ID {team.id}）",
+            f"已创建队伍 **{_md(team.name)}**（ID {team.id}）",
         )
 
     if action == "join":
@@ -922,7 +928,7 @@ async def _handle_team(
         await runtime.participants.self_join_team(actor, tournament.id, team.id)
         return RenderedView(
             f"已加入队伍 {team.name}（ID {team.id}）",
-            f"已加入队伍 **{team.name}**（ID {team.id}）",
+            f"已加入队伍 **{_md(team.name)}**（ID {team.id}）",
         )
 
     if action == "leave":
@@ -931,7 +937,7 @@ async def _handle_team(
         )
         return RenderedView(
             f"{participant.display_name} 已退出队伍",
-            f"**{participant.display_name}** 已退出队伍",
+            f"**{_md(participant.display_name)}** 已退出队伍",
         )
 
     if action == "info":
@@ -967,8 +973,8 @@ async def _handle_team(
         return RenderedView(
             f"队伍：{team.name}（{team.code}，ID {team.id}）\n"
             f"成员（{len(members)}）：{', '.join(members)}",
-            f"### 队伍 {team.name}\n`{team.code}` · ID {team.id}\n\n"
-            f"成员（{len(members)}）：{', '.join(members)}",
+            f"### 队伍 {_md(team.name)}\n`{_md(team.code)}` · ID {team.id}\n\n"
+            f"成员（{len(members)}）：{', '.join(_md(m) for m in members)}",
         )
 
     raise InvalidStateError(f"未知队伍操作: {action}")
@@ -993,7 +999,9 @@ async def _handle_me(
     else:
         tournament = None
         participant = None
-        for candidate in await runtime.tournaments.list_visible_tournaments(actor):
+        for candidate in await runtime.tournaments.list_visible_tournaments(
+            actor, enforce_group_scope=actor.is_group_context
+        ):
             async with runtime.session_factory() as session:
                 found = await TournamentRepository(
                     session
@@ -1071,7 +1079,9 @@ async def _handle_rank(
         tournament = await _resolve_tournament(runtime, actor, filtered[0].text)
     else:
         tournament = None
-        for candidate in await runtime.tournaments.list_visible_tournaments(actor):
+        for candidate in await runtime.tournaments.list_visible_tournaments(
+            actor, enforce_group_scope=actor.is_group_context
+        ):
             rule = RuleSpec.model_validate(candidate.rule_spec)
             if rule.leaderboards:
                 tournament = candidate
@@ -1232,7 +1242,7 @@ async def _dispatch(
         )
         return RenderedView(
             f"报名成功：{participant.display_name}（选手 ID {participant.id}{track_suffix}）",
-            f"报名成功：**{participant.display_name}**（选手 ID {participant.id}{track_suffix}）",
+            f"报名成功：**{_md(participant.display_name)}**（选手 ID {participant.id}{_md(track_suffix)}）",
         )
 
     if subcommand == "leave":
@@ -1245,7 +1255,7 @@ async def _dispatch(
         _notify_tournament_changed(tournament.id)
         return RenderedView(
             f"已退出赛事 {tournament.name}：{participant.display_name}",
-            f"已退出赛事 **{tournament.name}**：**{participant.display_name}**",
+            f"已退出赛事 **{_md(tournament.name)}**：**{_md(participant.display_name)}**",
         )
 
     if subcommand == "track":
@@ -1267,7 +1277,7 @@ async def _dispatch(
         stage_note = f"（阶段 {stage_option}）" if stage_option else ""
         return RenderedView(
             f"已切换赛道为 {track_name}{stage_note}",
-            f"已切换赛道为 **{track_name}**{stage_note}",
+            f"已切换赛道为 **{_md(track_name)}**{_md(stage_note)}",
         )
 
     if subcommand == "pick":
@@ -1472,7 +1482,7 @@ async def _dispatch(
             binding = "未绑定 QQ"
         return RenderedView(
             f"已创建选手 {participant.display_name}（ID {participant.id}，{binding}）",
-            f"已创建选手 **{participant.display_name}**（ID {participant.id}，{binding}）",
+            f"已创建选手 **{_md(participant.display_name)}**（ID {participant.id}，{_md(binding)}）",
         )
 
     if subcommand == "bind":
@@ -1505,7 +1515,7 @@ async def _dispatch(
         prefix = "QQ " if bound.user_id and bound.user_id.isdigit() else ""
         return RenderedView(
             f"已将 {bound.display_name}（ID {bound.id}）绑定到 {prefix}{bound.user_id}",
-            f"已将 **{bound.display_name}**（ID {bound.id}）绑定到 {prefix}`{bound.user_id}`",
+            f"已将 **{_md(bound.display_name)}**（ID {bound.id}）绑定到 {prefix}`{_md(bound.user_id)}`",
         )
 
     if subcommand == "score":

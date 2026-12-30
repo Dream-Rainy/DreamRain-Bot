@@ -135,6 +135,12 @@ def render_help(*, group: bool = True) -> RenderedView:
     return RenderedView("\n".join(plain_lines), markdown)
 
 
+def _md(value: object) -> str:
+    from src.qq_markdown import markdown_text
+
+    return markdown_text(str(value))
+
+
 def render_tournament_list(
     events: Iterable[TournamentEvent], *, group: bool = True
 ) -> RenderedView:
@@ -150,7 +156,7 @@ def render_tournament_list(
             f"[{event.id}] {event.name}（{event.slug}，{_status(event.status)}）"
         )
         markdown_lines.append(
-            f"- **{event.name}** `{event.slug}` · ID {event.id} · {_status(event.status)}"
+            f"- **{_md(event.name)}** `{event.slug}` · ID {event.id} · {_status(event.status)}"
         )
         actions = [
             markdown_command_action(
@@ -217,7 +223,7 @@ def render_tournament_info(
             f"{event.name} · {game.name} 课题曲（{event.slug}{stage_suffix}）",
         ]
         markdown_lines = [
-            f"## {event.name} · {game.name} 课题曲",
+            f"## {_md(event.name)} · {_md(game.name)} 课题曲",
             f"`{event.slug}` · {_status(event.status)}"
             + (f" · 阶段 `{stage_id}`" if stage_id is not None else ""),
             "",
@@ -234,13 +240,13 @@ def render_tournament_info(
                 track_label = _track_label(rule, track_id)
                 if hide_track:
                     plain_lines.append(f"[{stage.stage_id}] {game.name}:")
-                    markdown_lines.append(f"#### {stage.name} / {game.name}")
+                    markdown_lines.append(f"#### {_md(stage.name)} / {_md(game.name)}")
                 else:
                     plain_lines.append(
                         f"[{stage.stage_id}/{track_label}] {game.name}:"
                     )
                     markdown_lines.append(
-                        f"#### {stage.name} / {track_label} / {game.name}"
+                        f"#### {_md(stage.name)} / {_md(track_label)} / {_md(game.name)}"
                     )
                 for task in tasks:
                     meta = meta_by_task.get(task.task_id)
@@ -271,11 +277,11 @@ def render_tournament_info(
                     if lookup_cmd:
                         plain_lines.append(f"    查曲：{lookup_cmd}")
 
-                    md_line = f"- **{title}**"
+                    md_line = f"- **{_md(title)}**"
                     if subtitle:
-                        md_line += f" · {subtitle}"
+                        md_line += f" · {_md(subtitle)}"
                     if artist:
-                        md_line += f" · {artist}"
+                        md_line += f" · {_md(artist)}"
                     if lookup_cmd:
                         md_line += " · " + markdown_command_action(
                             lookup_cmd, "查曲", group=group, auto_send=True
@@ -318,12 +324,12 @@ def render_tournament_info(
         f"时区：{event.timezone}",
     ]
     markdown_lines = [
-        f"## {event.name}",
-        f"`{event.slug}` · {_status(event.status)} · 时区 {event.timezone}",
+        f"## {_md(event.name)}",
+        f"`{event.slug}` · {_status(event.status)} · 时区 {_md(event.timezone)}",
     ]
     if event.description:
         plain_lines.append(f"介绍：{event.description}")
-        markdown_lines.extend(["", event.description])
+        markdown_lines.extend(["", _md(event.description)])
 
     plain_lines.append("赛道：")
     markdown_lines.extend(["", "### 赛道"])
@@ -336,10 +342,12 @@ def render_tournament_info(
                 except KeyError:
                     allowed_names.append(gid)
             games_note = f"（允许：{'、'.join(allowed_names)}）"
+            md_games_note = f"（允许：{'、'.join(_md(n) for n in allowed_names)}）"
         else:
             games_note = ""
+            md_games_note = ""
         plain_lines.append(f"- {track.name}（{track.track_id}）{games_note}")
-        md_track = f"- **{track.name}** `{track.track_id}`{games_note}"
+        md_track = f"- **{_md(track.name)}** `{track.track_id}`{md_games_note}"
         if can_join:
             track_actions = [
                 markdown_command_action(
@@ -377,7 +385,7 @@ def render_tournament_info(
             f"{pick_text}，更新：{quota}"
         )
         markdown_lines.append(
-            f"- **{stage.name}** `{stage.stage_id}` · {stage.status} · "
+            f"- **{_md(stage.name)}** `{stage.stage_id}` · {stage.status} · "
             f"{pick_text} · 更新：{quota}"
         )
 
@@ -481,11 +489,11 @@ def render_participant_me(
         quota_text,
     ]
     markdown_lines = [
-        f"## {event.name} · {detail.display_name}",
+        f"## {_md(event.name)} · {_md(detail.display_name)}",
         (
             f"阶段 `{detail.stage_id}` · 总分 **{total:g}**"
             if hide_track
-            else f"阶段 `{detail.stage_id}` · 赛道 **{track_label}** · 总分 **{total:g}**"
+            else f"阶段 `{detail.stage_id}` · 赛道 **{_md(track_label)}** · 总分 **{total:g}**"
         ),
         quota_text,
         "",
@@ -532,7 +540,7 @@ def render_participant_me(
                 status_text = "未上传"
 
             plain_lines.append(f"- {game.name}：{status_text}")
-            md_line = f"- **{game.name}**：{status_text}"
+            md_line = f"- **{_md(game.name)}**：{status_text}"
             if show_score_entry:
                 md_line += " · " + markdown_command_action(
                     f"/tour score {event.slug} {detail.participant_id} {game_id}{stage_flag}",
@@ -624,16 +632,16 @@ def render_pick_panel(
     ]
 
     plain_lines: list[str] = []
-    markdown_lines: list[str] = [f"## {event.name} · {stage.name} 选报游戏"]
+    markdown_lines: list[str] = [f"## {_md(event.name)} · {_md(stage.name)} 选报游戏"]
     if notice:
         plain_lines.append(notice)
-        markdown_lines.append(notice)
+        markdown_lines.append(_md(notice))
 
     plain_lines.append(
         f"阶段 {stage.stage_id} 已选游戏：{', '.join(selected_names) or '未选择'}（{progress}）"
     )
     markdown_lines.append(
-        f"当前进度：**{progress}** · 已选：{', '.join(selected_names) or '未选择'}"
+        f"当前进度：**{progress}** · 已选：{', '.join(_md(n) for n in selected_names) or '未选择'}"
     )
 
     if remaining > 0:
@@ -754,7 +762,7 @@ def render_score_guide(
         rows = list(participants or [])
         plain_lines = [f"{event.name} · {stage.name} 录分引导（请选择选手）："]
         md_lines = [
-            f"## {event.name} · 录分引导",
+            f"## {_md(event.name)} · 录分引导",
             f"阶段 `{stage.stage_id}` · 点击选手进入下一步：",
             "",
         ]
@@ -785,8 +793,8 @@ def render_score_guide(
             f"阶段 {stage.stage_id} 已选游戏（{len(selected_games)}/{min_games}）：",
         ]
         md_lines = [
-            f"## 录分引导 · #{participant.id} {participant.display_name}",
-            f"{event.name} · 阶段 `{stage.stage_id}` · 已选 **{len(selected_games)}/{min_games}** 个游戏",
+            f"## 录分引导 · #{participant.id} {_md(participant.display_name)}",
+            f"{_md(event.name)} · 阶段 `{stage.stage_id}` · 已选 **{len(selected_games)}/{min_games}** 个游戏",
             "",
         ]
         if len(selected_games) < min_games:
@@ -815,7 +823,7 @@ def render_score_guide(
             "请选择课题曲并填写成绩（支持直接按顺序填值或 key=value）：",
         ]
         md_lines = [
-            f"## 录分引导 · {participant.display_name} / {game.name}",
+            f"## 录分引导 · {_md(participant.display_name)} / {_md(game.name)}",
             "点击课题曲即可在输入框预填录分命令，补上成绩值后发送：",
             "",
         ]
@@ -853,15 +861,15 @@ def render_score_guide(
         f"请补全成绩参数（按顺序或 key=value）：{prefix}{field_order}{stage_flag}",
     ]
     md_lines = [
-        f"## 录入成绩 · {title}",
-        f"{participant.display_name} / {game.name}",
+        f"## 录入成绩 · {_md(title)}",
+        f"{_md(participant.display_name)} / {_md(game.name)}",
         "",
         "所需字段：",
     ]
     for f in task_fields:
         desc = _describe_input_field(f)
         plain_lines.append(f"- {desc}")
-        md_lines.append(f"- {desc}")
+        md_lines.append(f"- {_md(desc)}")
     md_lines.extend(
         [
             "",
@@ -922,7 +930,7 @@ def render_leaderboard(
         f"{subject}榜",
     ]
     markdown_lines = [
-        f"## {event.name} · {leaderboard_spec.title}",
+        f"## {_md(event.name)} · {_md(leaderboard_spec.title)}",
         f"{subject}榜",
         "",
     ]
@@ -934,13 +942,15 @@ def render_leaderboard(
         plain_lines.append("暂无排名。")
         markdown_lines.append("暂无排名。")
 
-    def _format_games(row: LeaderboardRow) -> str | None:
+    def _format_games(row: LeaderboardRow, *, escape_md: bool = False) -> str | None:
         ordered_games = list(row.selected_games) or list(row.game_points)
         if not ordered_games:
             return None
         game_parts: list[str] = []
         for gid in ordered_games:
             gname = game_names.get(gid, gid)
+            if escape_md:
+                gname = _md(gname)
             if gid in row.game_points:
                 game_parts.append(f"{gname}{row.game_points[gid]:g}")
             else:
@@ -953,17 +963,17 @@ def render_leaderboard(
             f"{row.rank}. {row.display_name} — 总分{row.total_points:g}{team_suffix}"
         )
         markdown_lines.append(
-            f"{row.rank}. **{row.display_name}** — 总分 **{row.total_points:g}**{team_suffix}"
+            f"{row.rank}. **{_md(row.display_name)}** — 总分 **{row.total_points:g}**{team_suffix}"
         )
         breakdown = _format_games(row)
         if breakdown:
             plain_lines.append(breakdown)
-            markdown_lines.append(breakdown)
+            markdown_lines.append(_format_games(row, escape_md=True) or breakdown)
 
         is_last = idx == len(completed_rows) - 1
         if cutoff is not None and row.rank == cutoff.rank and not is_last:
             plain_lines.extend(["", f"--- {cutoff.label} ---", ""])
-            markdown_lines.extend(["", f"--- **{cutoff.label}** ---", ""])
+            markdown_lines.extend(["", f"--- **{_md(cutoff.label)}** ---", ""])
         elif not is_last:
             plain_lines.append("")
             markdown_lines.append("")
@@ -983,7 +993,7 @@ def render_leaderboard(
         else:
             cutoff_text = f"{cutoff.label}：前{cutoff.rank}名（暂无完赛成绩）"
         plain_lines.extend(["", cutoff_text])
-        markdown_lines.extend(["", f"**{cutoff_text}**"])
+        markdown_lines.extend(["", f"**{_md(cutoff_text)}**"])
 
     if incomplete_rows:
         plain_lines.extend(["", "【未完赛 · 暂不计入晋级】"])
@@ -994,12 +1004,12 @@ def render_leaderboard(
                 f"— {row.display_name} — 总分{row.total_points:g}{team_suffix}"
             )
             markdown_lines.append(
-                f"- **{row.display_name}** — 总分 **{row.total_points:g}**{team_suffix}（未完赛）"
+                f"- **{_md(row.display_name)}** — 总分 **{row.total_points:g}**{team_suffix}（未完赛）"
             )
             breakdown = _format_games(row)
             if breakdown:
                 plain_lines.append(breakdown)
-                markdown_lines.append(breakdown)
+                markdown_lines.append(_format_games(row, escape_md=True) or breakdown)
             if idx < len(incomplete_rows) - 1:
                 plain_lines.append("")
                 markdown_lines.append("")
@@ -1038,8 +1048,8 @@ def render_score_receipt(
     ]
     markdown_lines = [
         f"## 录分回执 · {action}",
-        f"{event.name} · {participant_name} / {game_name} / {task_name}",
-        f"- 换算底分：{components}",
+        f"{_md(event.name)} · {_md(participant_name)} / {_md(game_name)} / {_md(task_name)}",
+        f"- 换算底分：{_md(components)}",
         f"- 单曲总分：**{result.total_points:g}**（变化 {result.delta_points:+g}）",
         f"- 本次计入更新次数：{quota_note} · 剩余更新次数：{remaining}",
     ]
@@ -1053,7 +1063,7 @@ def render_sync_summary(event: TournamentEvent, summary: SyncRunSummary) -> Rend
         f"应用 {summary.total_applied} 条，跳过 {summary.total_skipped} 条",
     ]
     markdown_lines = [
-        f"## {event.name} · {mode}",
+        f"## {_md(event.name)} · {mode}",
         f"阶段 `{summary.stage_id}` · 应用 **{summary.total_applied}** 条 · "
         f"跳过 **{summary.total_skipped}** 条",
     ]
@@ -1066,7 +1076,7 @@ def render_sync_summary(event: TournamentEvent, summary: SyncRunSummary) -> Rend
         markdown_lines.append(
             f"- `{game.game_id}` · {game.status} · 拉取 {game.fetched_count} · "
             f"应用 {game.applied_count} · 跳过 {game.skipped_count}"
-            + (f" · 错误：{game.error}" if game.error else "")
+            + (f" · 错误：{_md(game.error)}" if game.error else "")
         )
         for decision in game.decisions:
             plain_lines.append(
@@ -1077,7 +1087,7 @@ def render_sync_summary(event: TournamentEvent, summary: SyncRunSummary) -> Rend
             markdown_lines.append(
                 f"  - 选手 {decision.participant_id} / `{decision.task_id}`: "
                 f"{decision.outcome}"
-                + (f"（{decision.reason}）" if decision.reason else "")
+                + (f"（{_md(decision.reason)}）" if decision.reason else "")
             )
     if not summary.games:
         plain_lines.append("没有可同步的游戏策略。")
