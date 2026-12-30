@@ -25,6 +25,7 @@ class SyncTaskTarget:
     task_id: str
     title: str | None
     chart_ref: ChartRefSpec | None
+    track_id: str | None = None
 
 
 @dataclass(frozen=True)

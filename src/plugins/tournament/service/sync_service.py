@@ -393,18 +393,19 @@ class SyncService:
             for participant in loaded.participants
             if game_id in participant.selected_games
         )
-        tasks: dict[str, SyncTaskTarget] = {}
+        tasks: dict[tuple[str, str], SyncTaskTarget] = {}
         for track_id in sorted({participant.track_id for participant in participants}):
             for task in loaded.stage.track_pools.get(track_id, {}).get(
                 game_id, []
             ):
                 tasks.setdefault(
-                    task.task_id,
+                    (track_id, task.task_id),
                     SyncTaskTarget(
                         game_id=game_id,
                         task_id=task.task_id,
                         title=task.title,
                         chart_ref=task.chart_ref,
+                        track_id=track_id,
                     ),
                 )
         return SyncContext(
@@ -474,7 +475,24 @@ class SyncService:
 
         decisions = []
         seen: set[tuple[int, str, str, str]] = set()
+        dry_quota_delta: dict[tuple[Any, ...], int] = {}
+        dry_scores: dict[tuple[int, str, str], Any] = {}
         for candidate in candidates:
+            if candidate.game_id != game_id:
+                decisions.append(
+                    SyncCandidateDecision(
+                        participant_id=candidate.participant_id,
+                        game_id=candidate.game_id,
+                        task_id=candidate.task_id,
+                        external_record_id=candidate.external_record_id,
+                        outcome="skipped_rejected",
+                        reason=(
+                            f"candidate.game_id ({candidate.game_id}) "
+                            f"与当前同步游戏 {game_id} 不匹配"
+                        ),
+                    )
+                )
+                continue
             key = (
                 candidate.participant_id,
                 candidate.game_id,
@@ -497,6 +515,8 @@ class SyncService:
                     dry_run=dry_run,
                     skip_permission_check=skip_permission_check,
                     now=now,
+                    dry_quota_delta=dry_quota_delta if dry_run else None,
+                    dry_scores=dry_scores if dry_run else None,
                 )
             )
 
@@ -544,6 +564,16 @@ class SyncService:
                 candidate.external_record_id,
             )
 
+    def _quota_scope_key(
+        self, loaded: _LoadedStage, candidate: IncomingScoreCandidate
+    ) -> tuple[Any, ...]:
+        scope = loaded.stage.submission_policy.quota_scope
+        if scope == "participant_total":
+            return (candidate.participant_id,)
+        if scope == "per_game":
+            return (candidate.participant_id, candidate.game_id)
+        return (candidate.participant_id, candidate.game_id, candidate.task_id)
+
     async def _process_candidate(
         self,
         actor: ActorContext,
@@ -554,6 +584,8 @@ class SyncService:
         dry_run: bool,
         skip_permission_check: bool,
         now: datetime,
+        dry_quota_delta: dict[tuple[Any, ...], int] | None = None,
+        dry_scores: dict[tuple[int, str, str], Any] | None = None,
     ) -> SyncCandidateDecision:
         base = {
             "participant_id": candidate.participant_id,
@@ -562,6 +594,12 @@ class SyncService:
             "external_record_id": candidate.external_record_id,
         }
         if dry_run:
+            quota_key = self._quota_scope_key(loaded, candidate)
+            score_key = (
+                candidate.participant_id,
+                candidate.game_id,
+                candidate.task_id,
+            )
             preview = await self._scoring.preview_score(
                 actor,
                 loaded.tournament_id,
@@ -573,8 +611,22 @@ class SyncService:
                 now=now,
                 required_perm=TournamentPerm.SYNC_SCORE,
                 skip_permission_check=skip_permission_check,
+                extra_used_quota=(
+                    dry_quota_delta.get(quota_key, 0)
+                    if dry_quota_delta is not None
+                    else 0
+                ),
+                simulated_existing_score=(
+                    dry_scores.get(score_key) if dry_scores is not None else None
+                ),
             )
             if preview.allowed:
+                if dry_quota_delta is not None and preview.counts_toward_quota:
+                    dry_quota_delta[quota_key] = (
+                        dry_quota_delta.get(quota_key, 0) + 1
+                    )
+                if dry_scores is not None and preview.computed is not None:
+                    dry_scores[score_key] = preview.computed
                 return SyncCandidateDecision(
                     **base,
                     outcome="would_apply",

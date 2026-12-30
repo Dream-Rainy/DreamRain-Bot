@@ -208,7 +208,7 @@ def render_tournament_info(
     *,
     stage_id: str | None = None,
     game_id: str | None = None,
-    task_metadata: dict[str, TaskCatalogMetadata] | None = None,
+    task_metadata: dict[str | tuple[str, str, str], TaskCatalogMetadata] | None = None,
     group: bool = True,
 ) -> RenderedView:
     from src.qq_markdown import markdown_command_action
@@ -249,7 +249,9 @@ def render_tournament_info(
                         f"#### {_md(stage.name)} / {_md(track_label)} / {_md(game.name)}"
                     )
                 for task in tasks:
-                    meta = meta_by_task.get(task.task_id)
+                    meta = meta_by_task.get(
+                        (stage.stage_id, track_id, task.task_id)
+                    ) or meta_by_task.get(task.task_id)
                     title = task.title or (meta.title if meta else task.task_id)
                     subtitle = _merge_task_subtitle(
                         task.subtitle, meta.chart_label if meta else None

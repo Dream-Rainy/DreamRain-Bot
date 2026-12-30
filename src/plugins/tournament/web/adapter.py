@@ -594,7 +594,7 @@ async def _update_meta(actor: ActorContext, query, body) -> dict[str, Any]:
         actor,
         _int(body, "id"),
         expected_version=_int(body, "expected_version"),
-        name=_optional_text(body, "name", limit=128),
+        name=_text(body, "name", limit=128) if "name" in body else None,
         description=_optional_text(body, "description", limit=4000),
         status=_optional_text(body, "status", limit=24),
         visibility_mode=_optional_text(body, "visibility_mode", limit=16),

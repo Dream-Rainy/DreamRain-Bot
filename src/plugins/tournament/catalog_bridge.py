@@ -147,7 +147,9 @@ def resolve_song_jacket_url(
 
     if code == "maimai":
         if raw and not raw.startswith("jacket/") and arcade_sites:
-            return _arcade_image_url(code, raw, arcade_sites)
+            resolved = _arcade_image_url(code, raw, arcade_sites)
+            if resolved:
+                return resolved
         match = _UI_JACKET_RE.search(raw) if raw else None
         if match:
             jacket_id = int(match.group(1))
@@ -160,7 +162,9 @@ def resolve_song_jacket_url(
 
     if code == "chunithm":
         if raw and not raw.startswith("jacket/") and arcade_sites:
-            return _arcade_image_url(code, raw, arcade_sites)
+            resolved = _arcade_image_url(code, raw, arcade_sites)
+            if resolved:
+                return resolved
         parsed = _parse_int_song_id(song_id)
         if parsed is None:
             return None
@@ -305,10 +309,11 @@ async def search_catalog_songs(
             [(c.game_code, c.game_song_id) for c in hits]
         )
     except Exception:
-        public_ids = {(c.game_code, c.game_song_id): c.game_song_id for c in hits}
+        public_ids = {}
 
     # Batch hydrate SongData per game_code (distinguishing native CN vs catalog_only songs)
     songs_by_key: dict[tuple[str, str], Any] = {}
+    hydrated_fallback: dict[str, list[tuple[str, Any, Any]]] = {}
     for g_code in ("maimai", "chunithm"):
         db_hits = [c for c in hits if c.game_code == g_code]
         if not db_hits:
@@ -323,18 +328,44 @@ async def search_catalog_songs(
                     else str(row.song_id)
                 )
                 songs_by_key[(g_code, sid_key)] = song
+                hydrated_fallback.setdefault(g_code, []).append((sid_key, row, song))
         except Exception:
             pass
+
+    resolved_sids: dict[tuple[str, int], str] = {}
+    for candidate in hits:
+        key = (candidate.game_code, candidate.game_song_id)
+        if key in public_ids:
+            resolved_sids[key] = str(public_ids[key])
+            continue
+        if candidate.game_code not in {"maimai", "chunithm"}:
+            resolved_sids[key] = str(candidate.game_song_id)
+            continue
+        bucket = hydrated_fallback.get(candidate.game_code, [])
+        matched_idx: int | None = None
+        for idx, (sid_key, row, song) in enumerate(bucket):
+            if getattr(song, "catalog_only", False) and row.song_id == candidate.game_song_id:
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            for idx, (sid_key, row, _song) in enumerate(bucket):
+                if row.title == candidate.title:
+                    matched_idx = idx
+                    break
+        if matched_idx is not None:
+            sid_key, _, _ = bucket.pop(matched_idx)
+            resolved_sids[key] = sid_key
+        else:
+            # Never masquerade internal game_song_id as a native maimai/chunithm song ID.
+            resolved_sids[key] = f"catalog:{candidate.game_song_id}"
 
     generic_by_game: dict[str, list[tuple[str, int]]] = {}
     for candidate in hits:
         if candidate.game_code in {"maimai", "chunithm"}:
             continue
-        pub = public_ids.get(
-            (candidate.game_code, candidate.game_song_id), candidate.game_song_id
-        )
+        pub_str = resolved_sids[(candidate.game_code, candidate.game_song_id)]
         generic_by_game.setdefault(candidate.game_code, []).append(
-            (str(pub), candidate.game_song_id)
+            (pub_str, candidate.game_song_id)
         )
 
     for g_code, pairs in generic_by_game.items():
@@ -350,16 +381,11 @@ async def search_catalog_songs(
 
     needs_sites = any(
         c.game_code not in {"maimai", "chunithm"}
-        or str(
-            public_ids.get((c.game_code, c.game_song_id), c.game_song_id)
-        ).startswith("catalog:")
+        or resolved_sids[(c.game_code, c.game_song_id)].startswith("catalog:")
         or bool(
             getattr(
                 songs_by_key.get(
-                    (
-                        c.game_code,
-                        str(public_ids.get((c.game_code, c.game_song_id), c.game_song_id)),
-                    )
+                    (c.game_code, resolved_sids[(c.game_code, c.game_song_id)])
                 ),
                 "catalog_only",
                 False,
@@ -372,8 +398,7 @@ async def search_catalog_songs(
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for candidate in hits:
-        pub = public_ids.get((candidate.game_code, candidate.game_song_id), candidate.game_song_id)
-        sid = str(pub)
+        sid = resolved_sids[(candidate.game_code, candidate.game_song_id)]
         dedupe_key = (candidate.game_code, sid)
         if dedupe_key in seen:
             continue
@@ -473,15 +498,24 @@ async def _fetch_songs_for_refs(
     return resolved
 
 
+def _normalize_chart_type(value: str | None) -> str | None:
+    cleaned = (value or "").strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "std":
+        return "standard"
+    return cleaned
+
+
 def _pick_chart_label(
     charts: list[dict[str, Any]], ref: ChartRefSpec
 ) -> str:
     if not charts:
         return ""
-    want_type = (ref.chart_type or "").strip().lower() or None
+    want_type = _normalize_chart_type(ref.chart_type)
     want_index = ref.level_index
     for chart in charts:
-        if want_type and chart["chart_type"] != want_type:
+        if want_type and _normalize_chart_type(chart["chart_type"]) != want_type:
             continue
         if want_index is not None and chart["level_index"] != want_index:
             continue
@@ -495,17 +529,26 @@ def _pick_chart_label(
 
 
 async def resolve_task_catalog_metadata(
-    tasks: Iterable[TaskSpec],
-) -> dict[str, TaskCatalogMetadata]:
-    linked = [task for task in tasks if task.chart_ref is not None]
+    tasks: Iterable[TaskSpec | tuple[str, str, TaskSpec]],
+) -> dict[str | tuple[str, str, str], TaskCatalogMetadata]:
+    linked: list[tuple[str | tuple[str, str, str], TaskSpec]] = []
+    for entry in tasks:
+        if isinstance(entry, tuple):
+            stage_id, track_id, task = entry
+            key: str | tuple[str, str, str] = (stage_id, track_id, task.task_id)
+        else:
+            task = entry
+            key = task.task_id
+        if task.chart_ref is not None:
+            linked.append((key, task))
     if not linked:
         return {}
 
     songs = await _fetch_songs_for_refs(
-        task.chart_ref for task in linked if task.chart_ref is not None
+        task.chart_ref for _, task in linked if task.chart_ref is not None
     )
-    metadata: dict[str, TaskCatalogMetadata] = {}
-    for task in linked:
+    metadata: dict[str | tuple[str, str, str], TaskCatalogMetadata] = {}
+    for key, task in linked:
         ref = task.chart_ref
         if ref is None:
             continue
@@ -532,7 +575,7 @@ async def resolve_task_catalog_metadata(
             artist = ""
             jacket_url = resolve_song_jacket_url(gc, sid, None)
             chart_label = ""
-        metadata[task.task_id] = TaskCatalogMetadata(
+        metadata[key] = TaskCatalogMetadata(
             game_code=gc,
             song_id=sid,
             title=title,

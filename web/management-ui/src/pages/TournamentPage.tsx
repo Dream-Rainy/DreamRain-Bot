@@ -154,6 +154,7 @@ export const TournamentPage: React.FC = () => {
   const [logPage, setLogPage] = useState(1);
   const [voidModal, setVoidModal] = useState<any>(null);
   const [voidReason, setVoidReason] = useState("");
+  const [participantGameScores, setParticipantGameScores] = useState<any[]>([]);
 
   // Rankings & Sync
   const [rankingId, setRankingId] = useState("");
@@ -293,6 +294,7 @@ export const TournamentPage: React.FC = () => {
         reconcileRuleSelectors(d.rule_spec, true);
         setSbResult(null);
         setScorePreview(null);
+        setParticipantGameScores([]);
         setSyncSummary(null);
       } catch (err: any) {
         if (reqId === detailReqRef.current) message.error(err.message);
@@ -316,6 +318,16 @@ export const TournamentPage: React.FC = () => {
       ensureSchema();
     }
   }, [activeTab, createOpen, ensureSchema]);
+
+  useEffect(() => {
+    if (createOpen) {
+      createForm.setFieldsValue({
+        visibility_mode: "public",
+        timezone: detail?.timezone || "Asia/Shanghai",
+        allowed_group_ids: [],
+      });
+    }
+  }, [createOpen, createForm, detail?.timezone]);
 
   // Tab loaders
   const loadMembers = useCallback(async () => {
@@ -345,18 +357,60 @@ export const TournamentPage: React.FC = () => {
     }
   }, [detail, partStage, partPage, tourApi, message]);
 
+  const loadParticipantGameScores = useCallback(async () => {
+    if (!detail || !scoreStage || !scoreParticipantId || !scoreGame) {
+      setParticipantGameScores([]);
+      return;
+    }
+    try {
+      const all: any[] = [];
+      let offset = 0;
+      while (offset <= 10000) {
+        const res = await tourApi<any>(
+          `scores?${new URLSearchParams({
+            id: String(detail.id),
+            stage: scoreStage,
+            participant_id: String(scoreParticipantId),
+            game_id: scoreGame,
+            offset: String(offset),
+            limit: "50",
+          })}`,
+        );
+        const batch: any[] = res.items || [];
+        all.push(...batch);
+        if (!res.has_more || batch.length === 0) break;
+        offset += 50;
+      }
+      setParticipantGameScores(all);
+    } catch {
+      setParticipantGameScores([]);
+    }
+  }, [detail, scoreStage, scoreParticipantId, scoreGame, tourApi]);
+
   const loadScoresAndLogs = useCallback(async () => {
     if (!detail) return;
     try {
-      const [pRes, sRes, lRes] = await Promise.all([
-        tourApi<any>(
-          `participants?${new URLSearchParams({
-            id: String(detail.id),
-            stage: scoreStage,
-            offset: "0",
-            limit: "50",
-          })}`,
-        ),
+      const fetchAllStageParticipants = async () => {
+        const all: any[] = [];
+        let offset = 0;
+        while (offset <= 10000) {
+          const page = await tourApi<any>(
+            `participants?${new URLSearchParams({
+              id: String(detail.id),
+              stage: scoreStage,
+              offset: String(offset),
+              limit: "50",
+            })}`,
+          );
+          const batch: any[] = page.items || [];
+          all.push(...batch);
+          if (!page.has_more || batch.length === 0) break;
+          offset += 50;
+        }
+        return all;
+      };
+      const [allParticipants, sRes, lRes] = await Promise.all([
+        fetchAllStageParticipants(),
         tourApi<any>(
           `scores?${new URLSearchParams({
             id: String(detail.id),
@@ -374,16 +428,26 @@ export const TournamentPage: React.FC = () => {
           })}`,
         ),
       ]);
-      setScoreParticipants(pRes.items || []);
-      if (!scoreParticipantId && pRes.items?.[0]?.id) {
-        setScoreParticipantId(pRes.items[0].id);
+      setScoreParticipants(allParticipants);
+      if (!scoreParticipantId && allParticipants[0]?.id) {
+        setScoreParticipantId(allParticipants[0].id);
       }
       setScoresData(sRes);
       setLogsData(lRes);
+      loadParticipantGameScores();
     } catch (err: any) {
       message.error(err.message);
     }
-  }, [detail, scoreStage, scorePage, logPage, scoreParticipantId, tourApi, message]);
+  }, [
+    detail,
+    scoreStage,
+    scorePage,
+    logPage,
+    scoreParticipantId,
+    tourApi,
+    message,
+    loadParticipantGameScores,
+  ]);
 
   const loadRanking = useCallback(
     async (forceRefresh = false, silent = false) => {
@@ -506,6 +570,19 @@ export const TournamentPage: React.FC = () => {
     }
   }, [scoreStage, scoreTrackId, scoreGame, scoreTaskKey]);
 
+  useEffect(() => {
+    if (!detail || activeTab !== "scoring" || !canScore) return;
+    loadParticipantGameScores();
+  }, [
+    detail,
+    activeTab,
+    canScore,
+    scoreStage,
+    scoreParticipantId,
+    scoreGame,
+    loadParticipantGameScores,
+  ]);
+
   const activeGameSpec = games.find((g) => g.game_id === scoreGame);
   const activeTaskSpec = scoreTasks.find((t) => t.task_id === scoreTask);
   const activeInputFields: any[] =
@@ -521,7 +598,7 @@ export const TournamentPage: React.FC = () => {
     }
   }
   const activeScoreByTask = new Map<string, any>();
-  for (const rec of scoresData?.items || []) {
+  for (const rec of participantGameScores) {
     if (
       rec.participant_id === scoreParticipantId &&
       rec.game_id === scoreGame &&
@@ -786,14 +863,7 @@ export const TournamentPage: React.FC = () => {
               <Button
                 type="primary"
                 icon={<PlusOutlined />}
-                onClick={() => {
-                  createForm.setFieldsValue({
-                    visibility_mode: "public",
-                    timezone: detail?.timezone || "Asia/Shanghai",
-                    allowed_group_ids: [],
-                  });
-                  setCreateOpen(true);
-                }}
+                onClick={() => setCreateOpen(true)}
               >
                 新建赛事
               </Button>
@@ -830,7 +900,10 @@ export const TournamentPage: React.FC = () => {
                                 <Form.Item
                                   label="名称"
                                   name="name"
-                                  rules={[{ required: true, message: "请输入赛事名称" }]}
+                                  rules={[
+                                    { required: true, message: "请输入赛事名称" },
+                                    { whitespace: true, message: "赛事名称不能为空" },
+                                  ]}
                                 >
                                   <Input />
                                 </Form.Item>
@@ -2420,13 +2493,25 @@ export const TournamentPage: React.FC = () => {
           </Button>
         }
       >
-        <Form form={createForm} layout="vertical" onFinish={handleCreateSubmit}>
+        <Form
+          form={createForm}
+          layout="vertical"
+          initialValues={{
+            visibility_mode: "public",
+            timezone: detail?.timezone || "Asia/Shanghai",
+            allowed_group_ids: [],
+          }}
+          onFinish={handleCreateSubmit}
+        >
           <Row gutter={12}>
             <Col xs={24} sm={12}>
               <Form.Item
                 label="短码 (slug)"
                 name="slug"
-                rules={[{ required: true, message: "请输入短码" }]}
+                rules={[
+                  { required: true, message: "请输入短码" },
+                  { whitespace: true, message: "短码不能为空" },
+                ]}
               >
                 <Input placeholder="例如 spring-cup-2026" />
               </Form.Item>
@@ -2435,7 +2520,10 @@ export const TournamentPage: React.FC = () => {
               <Form.Item
                 label="赛事名称"
                 name="name"
-                rules={[{ required: true, message: "请输入名称" }]}
+                rules={[
+                  { required: true, message: "请输入名称" },
+                  { whitespace: true, message: "赛事名称不能为空" },
+                ]}
               >
                 <Input placeholder="例如 2026 春季音游杯" />
               </Form.Item>

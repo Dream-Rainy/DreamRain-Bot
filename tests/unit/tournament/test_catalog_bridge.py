@@ -215,3 +215,154 @@ def test_should_use_arcade_songs_jacket_for_catalog_only_chunithm_and_maimai_son
         catalog_only=True,
     )
     assert maimai_url == "https://d99999.cloudfront.net/img/cover/intl_888.png"
+
+
+@pytest.mark.asyncio
+async def test_should_fallback_to_lxns_jacket_normalize_std_chart_and_scope_metadata_by_stage_and_track(
+    monkeypatch,
+):
+    from src.plugins.tournament import catalog_bridge
+
+    # Arrange: arcade_sites only lists sdvx (no maimai/chunithm entry)
+    other_sites = [{"gameCode": "sdvx", "dataSourceUrl": "https://cdn.example"}]
+    song_a = SimpleNamespace(
+        id=834,
+        title="曲目A",
+        artist="Artist A",
+        image_name="cover_a.png",
+        difficulties={
+            "standard": [
+                SimpleNamespace(
+                    type="standard",
+                    difficulty="master",
+                    level="14",
+                    level_value=14.0,
+                    internal_level_value=14.2,
+                    internal_level_value_new=None,
+                    note_designer=None,
+                )
+            ]
+        },
+    )
+    song_b = SimpleNamespace(
+        id=999,
+        title="曲目B",
+        artist="Artist B",
+        image_name="jacket/UI_Jacket_000999.png",
+        difficulties={
+            "dx": [
+                SimpleNamespace(
+                    type="dx",
+                    difficulty="master",
+                    level="13+",
+                    level_value=13.7,
+                    internal_level_value=13.8,
+                    internal_level_value_new=None,
+                    note_designer=None,
+                )
+            ]
+        },
+    )
+
+    async def fake_fetch_songs(refs):
+        return {
+            ("maimai", "834"): (song_a, other_sites),
+            ("maimai", "999"): (song_b, other_sites),
+        }
+
+    monkeypatch.setattr(catalog_bridge, "_fetch_songs_for_refs", fake_fetch_songs)
+    task_a = TaskSpec(
+        task_id="t1",
+        title="A",
+        chart_ref=ChartRefSpec(
+            game_code="maimai", song_id="834", chart_type="std", level_index=0
+        ),
+    )
+    task_b = TaskSpec(
+        task_id="t1",
+        title="B",
+        chart_ref=ChartRefSpec(
+            game_code="maimai", song_id="999", chart_type="dx", level_index=0
+        ),
+    )
+
+    # Act
+    scoped = await resolve_task_catalog_metadata(
+        [("qual", "track_a", task_a), ("qual", "track_b", task_b)]
+    )
+
+    # Assert: jacket falls back to LXNS CDN, "std" matches "standard", and both tracks keep distinct metadata
+    assert scoped[("qual", "track_a", "t1")].jacket_url == (
+        "https://assets2.lxns.net/maimai/jacket/834.png"
+    )
+    assert scoped[("qual", "track_a", "t1")].chart_label == "STD MASTER 14 (14.2)"
+    assert scoped[("qual", "track_b", "t1")].title == "曲目B"
+    assert scoped[("qual", "track_b", "t1")].lookup_command == "/mai.song 999"
+
+
+@pytest.mark.asyncio
+async def test_should_preserve_hydrated_maimai_ids_when_public_song_ids_batch_fails(
+    monkeypatch,
+):
+    from src.plugins.tournament import catalog_bridge
+
+    # Arrange: public_song_ids raises, while hydrate_candidates returns true native/catalog_only IDs
+    candidates = [
+        SimpleNamespace(game_code="maimai", game_song_id=90001, title="Native Song", score=99.0),
+        SimpleNamespace(game_code="maimai", game_song_id=90002, title="Intl Song", score=95.0),
+    ]
+    native_song = SimpleNamespace(
+        id=834, title="Native Song", artist="A", image_name="jacket/UI_Jacket_000834.png",
+        difficulties={}, catalog_only=False,
+    )
+    intl_song = SimpleNamespace(
+        id=90002, title="Intl Song", artist="B", image_name="intl.png",
+        difficulties={}, catalog_only=True,
+    )
+
+    class _FakeService:
+        async def hydrate_candidates(self, hits):
+            return [
+                SimpleNamespace(song_id=834, title="Native Song", score=99.0, song_data=native_song),
+                SimpleNamespace(song_id=90002, title="Intl Song", score=95.0, song_data=intl_song),
+            ]
+
+    class _FakeCatalog:
+        service = _FakeService()
+
+        async def search_all(self, q, game_code=None, allow_semantic=False):
+            return SimpleNamespace(candidates=candidates, inferred_game="maimai")
+
+        async def public_song_ids(self, pairs):
+            raise RuntimeError("public_song_ids db failure")
+
+        async def get_songs_by_ids(self, gc, ids):
+            return {}
+
+    fake_client = SimpleNamespace(
+        catalog=_FakeCatalog(),
+        data=SimpleNamespace(
+            catalog=SimpleNamespace(
+                arcade_songs=SimpleNamespace(
+                    sites=lambda: _async_return(
+                        [{"gameCode": "maimai", "dataSourceUrl": "https://cdn.example"}]
+                    )
+                )
+            )
+        ),
+    )
+
+    async def _async_return(val):
+        return val
+
+    monkeypatch.setattr(catalog_bridge, "_get_lxns_client", lambda: fake_client)
+
+    # Act
+    result = await catalog_bridge.search_catalog_songs("Song", game_code="maimai")
+
+    # Assert: never leaks raw internal game_song_id 90001 as a native maimai song_id
+    song_ids = [item["song_id"] for item in result["items"]]
+    assert song_ids == ["834", "catalog:90002"]
+    assert result["items"][0]["lookup_command"] == "/mai.song 834"
+    assert result["items"][1]["jacket_url"] == "https://cdn.example/intl.png"
+

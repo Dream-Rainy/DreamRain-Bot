@@ -598,3 +598,89 @@ async def test_should_deduplicate_concurrent_sync_submissions_with_same_external
         assert len(logs) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_should_preserve_multitrack_targets_reject_mismatched_game_and_accumulate_dry_run_quota(
+    harness: Harness,
+):
+    from src.plugins.tournament.domain.schema import ChartRefSpec, TaskSpec, TrackSpec
+
+    # Arrange: two tracks both use task_id="t1" with different chart_refs; quota max_count=1
+    base = build_sync_rule(
+        game_count=2,
+        min_games=1,
+        max_games=2,
+        quota_mode="all_submissions",
+        max_count=1,
+        policies={"g1": sync_policy("mock")},
+    )
+    data = base.model_dump(mode="json")
+    data["tracks"] = [
+        TrackSpec(track_id="track_a", name="赛道A").model_dump(mode="json"),
+        TrackSpec(track_id="track_b", name="赛道B").model_dump(mode="json"),
+    ]
+    data["stages"][0]["track_pools"] = {
+        "track_a": {
+            "g1": [
+                TaskSpec(
+                    task_id="t1",
+                    title="A曲",
+                    chart_ref=ChartRefSpec(game_code="code-g1", song_id="101"),
+                ).model_dump(mode="json")
+            ]
+        },
+        "track_b": {
+            "g1": [
+                TaskSpec(
+                    task_id="t1",
+                    title="B曲",
+                    chart_ref=ChartRefSpec(game_code="code-g1", song_id="202"),
+                ).model_dump(mode="json")
+            ]
+        },
+    }
+    rule = RuleSpec.model_validate(data)
+    event = await create_event(harness, slug="sync-p2", rule=rule, status="active")
+    pa = await harness.participants.register_participant(
+        harness.admin, event.id, display_name="A选手", track_id="track_a"
+    )
+    pb = await harness.participants.register_participant(
+        harness.admin, event.id, display_name="B选手", track_id="track_b"
+    )
+    await harness.participants.set_stage_selection(
+        harness.admin, event.id, "qual", participant_id=pa.id, selected_games=["g1"]
+    )
+    await harness.participants.set_stage_selection(
+        harness.admin, event.id, "qual", participant_id=pb.id, selected_games=["g1"]
+    )
+
+    provider = MockScoreProvider(
+        "mock",
+        candidates=(
+            candidate(pa.id, game_id="g2", task_id="t1", external_record_id="wrong-game"),
+            candidate(pa.id, game_id="g1", task_id="t1", external_record_id="ok-1", raw_payload=payload(score=90)),
+            candidate(pa.id, game_id="g1", task_id="t1", external_record_id="over-quota-2", raw_payload=payload(score=95)),
+        ),
+    )
+    register_score_provider(provider)
+    sync = make_sync(harness)
+
+    # Act: preview_sync (dry-run)
+    summary = await sync.preview_sync(harness.admin, event.id, "qual", game_ids=["g1"])
+
+    # Assert 1: SyncContext preserves both tracks' chart_refs with track_id
+    ctx_tasks = provider.contexts[0].tasks
+    assert {(t.track_id, t.task_id, t.chart_ref.song_id) for t in ctx_tasks} == {
+        ("track_a", "t1", "101"),
+        ("track_b", "t1", "202"),
+    }
+
+    # Assert 2: wrong-game rejected; first valid candidate would_apply; second exceeds dry-run batch quota
+    outcomes = {d.external_record_id: d.outcome for d in summary.games[0].decisions}
+    assert outcomes == {
+        "wrong-game": "skipped_rejected",
+        "ok-1": "would_apply",
+        "over-quota-2": "skipped_rejected",
+    }
+

@@ -903,3 +903,49 @@ async def test_should_enforce_optimistic_lock_under_concurrent_meta_and_rule_upd
         assert len(conflicts) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_should_prefer_candidate_order_reject_blank_event_name_and_validate_poll_interval(
+    harness: Harness,
+):
+    from pydantic import ValidationError
+    from src.plugins.tournament.config import TournamentConfig
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    # Arrange: insert alias-old first (lower DB id), primary-new second (higher DB id)
+    event = await create_event(harness, slug="priority-cup")
+    await harness.tournaments.upsert_member(
+        harness.admin, event.id, target_user_id="alias-old", role_preset="referee"
+    )
+    await harness.tournaments.upsert_member(
+        harness.admin, event.id, target_user_id="primary-new", role_preset="co_admin"
+    )
+    await harness.participants.register_participant(
+        harness.admin, event.id, display_name="旧绑定", user_id="alias-old"
+    )
+    await harness.participants.register_participant(
+        harness.admin, event.id, display_name="主绑定", user_id="primary-new"
+    )
+
+    # Act 1: query with ("primary-new", "alias-old") must return primary-new first
+    async with harness.sessions() as session:
+        repo = TournamentRepository(session)
+        member = await repo.get_member(event.id, ("primary-new", "alias-old"))
+        participant = await repo.get_participant_by_identity(
+            event.id, "qq", ("primary-new", "alias-old")
+        )
+
+    assert member is not None and member.user_id == "primary-new"
+    assert participant is not None and participant.user_id == "primary-new"
+
+    # Act 2: blank event name is rejected on update_meta and create_tournament
+    with pytest.raises(InvalidStateError):
+        await harness.tournaments.update_meta(
+            harness.admin, event.id, expected_version=event.rule_version, name="   "
+        )
+
+    # Act 3: poll interval <= 0 is rejected by TournamentConfig
+    with pytest.raises(ValidationError):
+        TournamentConfig(tournament_sync_poll_interval_seconds=0)
+

@@ -518,3 +518,61 @@ def test_should_include_stage_flag_in_score_guide_prefill_and_survive_deleted_se
     assert "removed_game" in game_guide.plain_text
     assert "--stage=final" in unquote(task_guide.markdown)
     assert "--stage=final" in unquote(field_guide.markdown)
+
+
+def test_should_render_distinct_scoped_task_metadata_for_same_task_id_across_tracks():
+    from src.plugins.tournament.catalog_bridge import TaskCatalogMetadata
+    from src.plugins.tournament.domain.schema import TaskSpec, TrackSpec
+
+    # Arrange: two tracks share task_id="t1" under the same game "g1"
+    base = _rule()
+    rule = base.model_copy(
+        update={
+            "tracks": [
+                TrackSpec(track_id="open", name="公开组"),
+                TrackSpec(track_id="master", name="大师组"),
+            ],
+            "stages": [
+                base.stages[0].model_copy(
+                    update={
+                        "track_pools": {
+                            "open": {"g1": [TaskSpec(task_id="t1")]},
+                            "master": {"g1": [TaskSpec(task_id="t1")]},
+                        }
+                    }
+                )
+            ],
+        }
+    )
+    scoped_meta = {
+        ("qual", "open", "t1"): TaskCatalogMetadata(
+            game_code="maimai",
+            song_id="101",
+            title="公开组曲目",
+            artist="Artist 1",
+            chart_label="DX EXPERT 12",
+            jacket_url=None,
+            lookup_command="/mai.song 101",
+        ),
+        ("qual", "master", "t1"): TaskCatalogMetadata(
+            game_code="maimai",
+            song_id="202",
+            title="大师组曲目",
+            artist="Artist 2",
+            chart_label="DX MASTER 14",
+            jacket_url=None,
+            lookup_command="/mai.song 202",
+        ),
+    }
+
+    # Act
+    view = render_tournament_info(
+        _event(), rule, stage_id="qual", game_id="g1", task_metadata=scoped_meta
+    )
+
+    # Assert
+    assert "公开组曲目" in view.plain_text
+    assert "/mai.song 101" in view.plain_text
+    assert "大师组曲目" in view.plain_text
+    assert "/mai.song 202" in view.plain_text
+

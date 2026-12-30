@@ -26,36 +26,40 @@ if _driver is not None:
     from nonebot.log import logger
 
     require("nonebot_plugin_orm")
-    require("src.plugins.management")
-
-    from .commands import handlers as _handlers  # noqa: F401
-    from .service import SyncScheduler
     from .storage import models as _models  # noqa: F401
-    from .web import register as _register_web
 
-    _register_web()
+    if get_tournament_config().tournament_enabled:
+        require("src.plugins.management")
 
-    _scheduler: SyncScheduler | None = None
+        from .commands import handlers as _handlers  # noqa: F401
+        from .service import SyncScheduler
+        from .web import register as _register_web
 
-    @_driver.on_startup
-    async def _start_sync_scheduler() -> None:
-        global _scheduler
-        config = get_tournament_config()
-        if (
-            not config.tournament_enabled
-            or not config.tournament_sync_scheduler_enabled
-        ):
-            return
-        _scheduler = SyncScheduler(
-            poll_interval_seconds=config.tournament_sync_poll_interval_seconds
-        )
-        _scheduler.start()
-        logger.info("赛事同步调度器已启动")
+        _register_web()
 
-    @_driver.on_shutdown
-    async def _stop_sync_scheduler() -> None:
-        global _scheduler
-        if _scheduler is None:
-            return
-        await _scheduler.stop()
-        _scheduler = None
+        _scheduler: SyncScheduler | None = None
+
+        @_driver.on_startup
+        async def _start_sync_scheduler() -> None:
+            global _scheduler
+            config = get_tournament_config()
+            if (
+                not config.tournament_enabled
+                or not config.tournament_sync_scheduler_enabled
+            ):
+                return
+            _scheduler = SyncScheduler(
+                poll_interval_seconds=config.tournament_sync_poll_interval_seconds
+            )
+            _scheduler.start()
+            logger.info("赛事同步调度器已启动")
+
+        @_driver.on_shutdown
+        async def _stop_sync_scheduler() -> None:
+            global _scheduler
+            if _scheduler is None:
+                return
+            await _scheduler.stop()
+            _scheduler = None
+    else:
+        logger.info("赛事系统已禁用（tournament_enabled=False），跳过指令与管理端注册")

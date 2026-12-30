@@ -1676,5 +1676,92 @@ async def test_should_reject_at_all_and_resolve_official_qq_mentions_in_register
     assert bob_openid in views[-1].plain_text
 
 
+async def test_should_support_space_names_in_pick_unpick_rank_and_preserve_actor_platform(
+    app, command_harness, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from src.plugins.tournament.commands.handlers import _dispatch as dispatch_tour
+    from src.plugins.tournament.commands.handlers import _Token
+    from src.plugins.tournament.service.permissions import ActorContext
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    # Arrange: tournament with space-containing game name and leaderboard title
+    base = _rule()
+    g1 = base.games[0].model_copy(update={"name": "maimai DX"})
+    g2 = base.games[0].model_copy(update={"game_id": "g2", "name": "SOUND VOLTEX"})
+    lb = base.leaderboards[0].model_copy(update={"title": "个人 总榜"})
+    space_rule = base.model_copy(
+        update={
+            "games": [g1, g2],
+            "stages": [
+                base.stages[0].model_copy(
+                    update={
+                        "game_selection": GameSelectionSpec(min_games=1, max_games=2),
+                        "track_pools": {
+                            "default": {
+                                "g1": base.stages[0].track_pools["default"]["g1"],
+                                "g2": [TaskSpec(task_id="t1", title="SDVX曲")],
+                            }
+                        },
+                    }
+                )
+            ],
+            "leaderboards": [lb],
+        }
+    )
+    ev = await command_harness.runtime.tournaments.create_tournament(
+        command_harness.admin, slug="space-cup", name="空格名赛", rule_spec=space_rule
+    )
+    await command_harness.runtime.tournaments.update_meta(
+        command_harness.admin, ev.id, expected_version=ev.rule_version, status="active"
+    )
+    views = _capture(monkeypatch)
+
+    # Act 1: join, pick, unpick with space-containing game names, and rank with space-containing title
+    await _dispatch(app, "/tour join space-cup", 41)
+    await _dispatch(app, "/tour pick space-cup maimai DX", 41)
+    pick_reply = views[-1].plain_text
+    await _dispatch(app, "/tour unpick space-cup maimai DX", 41)
+    unpick_reply = views[-1].plain_text
+    await _dispatch(app, "/tour rank space-cup 个人 总榜 --text", 41)
+    rank_reply = views[-1].plain_text
+
+    # Assert 1
+    assert "maimai DX" in pick_reply and "已加入" in pick_reply
+    assert "已移除：maimai DX" in unpick_reply
+    assert "个人 总榜" in rank_reply
+
+    # Act 2: non-QQ actor running /tour register & /tour bind preserves actor.platform
+    discord_admin = ActorContext(
+        user_id="dc-admin-1", platform="discord", is_superuser=True
+    )
+    fake_ctx = SimpleNamespace(
+        adapter="discord", user_id="dc-admin-1", group_id=None, user_name="dc-admin"
+    )
+    await dispatch_tour(
+        command_harness.runtime,
+        None,
+        SimpleNamespace(),
+        fake_ctx,
+        discord_admin,
+        [_Token(part) for part in ("register", "space-cup", "DC选手", "998877665544332211")],
+    )
+    await dispatch_tour(
+        command_harness.runtime,
+        None,
+        SimpleNamespace(),
+        fake_ctx,
+        discord_admin,
+        [_Token(part) for part in ("bind", "space-cup", "DC选手", "998877665544332222")],
+    )
+    async with command_harness.runtime.session_factory() as session:
+        parts = await TournamentRepository(session).list_participants(ev.id)
+    dc_part = next(p for p in parts if p.display_name == "DC选手")
+    assert dc_part.platform == "discord"
+    assert dc_part.user_id == "998877665544332222"
+
+
+
 
 

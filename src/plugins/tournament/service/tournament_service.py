@@ -128,8 +128,12 @@ class TournamentService:
         timezone: str = "Asia/Shanghai",
     ) -> TournamentEvent:
         await self._permissions.require_create_tournament(actor)
-        if not slug.strip():
+        slug = slug.strip()
+        name = name.strip()
+        if not slug:
             raise RuleValidationError("赛事短码不能为空")
+        if not name:
+            raise RuleValidationError("赛事名称不能为空")
         if visibility_mode not in _VALID_VISIBILITY:
             raise RuleValidationError(f"不支持的可见性模式: {visibility_mode}")
         timezone = _validate_timezone(timezone)
@@ -272,7 +276,10 @@ class TournamentService:
                     raise InvalidStateError(f"不支持的可见性模式: {visibility_mode}")
                 event.visibility_mode = visibility_mode
             if name is not None:
-                event.name = name
+                cleaned_name = name.strip()
+                if not cleaned_name:
+                    raise InvalidStateError("赛事名称不能为空")
+                event.name = cleaned_name
             if description is not None:
                 event.description = description
             if allowed_group_ids is not None:

@@ -75,23 +75,38 @@ class TournamentRepository:
         self, tournament_id: int, user_id: str | tuple[str, ...] | list[str]
     ) -> TournamentMember | None:
         if isinstance(user_id, str):
-            criteria = TournamentMember.user_id == user_id
-        else:
-            candidates = tuple(dict.fromkeys(item for item in user_id if item))
-            if not candidates:
-                return None
-            criteria = TournamentMember.user_id.in_(candidates)
-        return (
-            await self.session.execute(
-                select(TournamentMember)
-                .where(
-                    TournamentMember.tournament_id == tournament_id,
-                    criteria,
+            return (
+                await self.session.execute(
+                    select(TournamentMember)
+                    .where(
+                        TournamentMember.tournament_id == tournament_id,
+                        TournamentMember.user_id == user_id,
+                    )
+                    .order_by(TournamentMember.id)
+                    .limit(1)
                 )
-                .order_by(TournamentMember.id)
-                .limit(1)
+            ).scalar_one_or_none()
+        candidates = tuple(dict.fromkeys(item for item in user_id if item))
+        if not candidates:
+            return None
+        rows = list(
+            (
+                await self.session.execute(
+                    select(TournamentMember)
+                    .where(
+                        TournamentMember.tournament_id == tournament_id,
+                        TournamentMember.user_id.in_(candidates),
+                    )
+                    .order_by(TournamentMember.id)
+                )
             )
-        ).scalar_one_or_none()
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return None
+        rank = {candidate: idx for idx, candidate in enumerate(candidates)}
+        return min(rows, key=lambda row: (rank.get(row.user_id, len(rank)), row.id))
 
     async def list_members(self, tournament_id: int) -> list[TournamentMember]:
         return list(
@@ -195,24 +210,40 @@ class TournamentRepository:
         user_id: str | tuple[str, ...] | list[str],
     ) -> TournamentParticipant | None:
         if isinstance(user_id, str):
-            criteria = TournamentParticipant.user_id == user_id
-        else:
-            candidates = tuple(dict.fromkeys(item for item in user_id if item))
-            if not candidates:
-                return None
-            criteria = TournamentParticipant.user_id.in_(candidates)
-        return (
-            await self.session.execute(
-                select(TournamentParticipant)
-                .where(
-                    TournamentParticipant.tournament_id == tournament_id,
-                    TournamentParticipant.platform == platform,
-                    criteria,
+            return (
+                await self.session.execute(
+                    select(TournamentParticipant)
+                    .where(
+                        TournamentParticipant.tournament_id == tournament_id,
+                        TournamentParticipant.platform == platform,
+                        TournamentParticipant.user_id == user_id,
+                    )
+                    .order_by(TournamentParticipant.id)
+                    .limit(1)
                 )
-                .order_by(TournamentParticipant.id)
-                .limit(1)
+            ).scalar_one_or_none()
+        candidates = tuple(dict.fromkeys(item for item in user_id if item))
+        if not candidates:
+            return None
+        rows = list(
+            (
+                await self.session.execute(
+                    select(TournamentParticipant)
+                    .where(
+                        TournamentParticipant.tournament_id == tournament_id,
+                        TournamentParticipant.platform == platform,
+                        TournamentParticipant.user_id.in_(candidates),
+                    )
+                    .order_by(TournamentParticipant.id)
+                )
             )
-        ).scalar_one_or_none()
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return None
+        rank = {candidate: idx for idx, candidate in enumerate(candidates)}
+        return min(rows, key=lambda row: (rank.get(row.user_id, len(rank)), row.id))
 
     async def get_participant_by_external_code(
         self, tournament_id: int, external_code: str

@@ -1072,6 +1072,42 @@ async def _handle_me(
     )
 
 
+def _parse_games_from_tokens(
+    rule: RuleSpec, tokens: list[_Token], *, allow_negated: bool = False
+) -> tuple[list[Any], bool]:
+    if not tokens:
+        return [], False
+    negated = (
+        allow_negated
+        and tokens[0].mention is None
+        and tokens[0].text.startswith("-")
+        and len(tokens[0].text) > 1
+    )
+    games: list[Any] = []
+    remaining = list(tokens)
+    while remaining:
+        if negated:
+            if (
+                remaining[0].mention is not None
+                or not remaining[0].text.startswith("-")
+                or len(remaining[0].text) <= 1
+            ):
+                raise InvalidStateError(
+                    f"游戏不存在: {' '.join(token.text for token in remaining)}"
+                )
+            stripped = [_Token(remaining[0].text[1:]), *remaining[1:]]
+            matched = _match_game_from_tokens(rule, stripped)
+        else:
+            matched = _match_game_from_tokens(rule, remaining)
+        if matched is None:
+            raise InvalidStateError(
+                f"游戏不存在: {' '.join(token.text for token in remaining)}"
+            )
+        games.append(matched[0])
+        remaining = matched[1]
+    return games, negated
+
+
 async def _handle_rank(
     runtime: TourRuntime,
     actor: ActorContext,
@@ -1095,19 +1131,20 @@ async def _handle_rank(
     rule = RuleSpec.model_validate(tournament.rule_spec)
     if not rule.leaderboards:
         raise InvalidStateError("该赛事没有配置榜单")
-    reference = (
-        filtered[1].text if len(filtered) > 1 else rule.leaderboards[0].leaderboard_id
-    )
-    board = next(
-        (
-            item
-            for item in rule.leaderboards
-            if item.leaderboard_id == reference or item.title == reference
-        ),
-        None,
-    )
-    if board is None:
-        raise InvalidStateError(f"榜单不存在: {reference}")
+    if len(filtered) > 1:
+        matched_board = _match_prefix_entity(
+            filtered[1:],
+            rule.leaderboards,
+            primary_key=lambda item: item.leaderboard_id,
+            secondary_key=lambda item: item.title,
+            ambiguous_error=InvalidStateError("榜单名称存在歧义，请使用榜单 ID"),
+        )
+        if matched_board is None or matched_board[1]:
+            reference = " ".join(token.text for token in filtered[1:])
+            raise InvalidStateError(f"榜单不存在: {reference}")
+        board = matched_board[0]
+    else:
+        board = rule.leaderboards[0]
     rows = await runtime.tournaments.get_leaderboard(
         actor, tournament.id, board.leaderboard_id
     )
@@ -1207,9 +1244,9 @@ async def _dispatch(
                 [rule.get_stage(stage_id)] if stage_id is not None else rule.stages
             )
             game_tasks = [
-                task
+                (stage.stage_id, track_id, task)
                 for stage in selected_stages
-                for game_pools in stage.track_pools.values()
+                for track_id, game_pools in stage.track_pools.items()
                 for task in game_pools.get(game_id, [])
             ]
             task_metadata = await catalog_bridge.resolve_task_catalog_metadata(
@@ -1347,8 +1384,11 @@ async def _dispatch(
                 group=is_group,
             )
 
-        if all(token.text.startswith("-") and len(token.text) > 1 for token in game_tokens):
-            games = [_resolve_game(rule, token.text[1:]) for token in game_tokens]
+        games, is_remove = _parse_games_from_tokens(
+            rule, game_tokens, allow_negated=True
+        )
+        names = [game.name for game in games]
+        if is_remove:
             selection = await runtime.participants.modify_stage_selection(
                 actor,
                 tournament.id,
@@ -1356,7 +1396,6 @@ async def _dispatch(
                 remove_games=[game.game_id for game in games],
             )
             _notify_tournament_changed(tournament.id)
-            names = [game.name for game in games]
             return render_pick_panel(
                 tournament,
                 rule,
@@ -1369,8 +1408,6 @@ async def _dispatch(
                 group=is_group,
             )
 
-        games = [_resolve_game(rule, token.text) for token in game_tokens]
-        names = [game.name for game in games]
         replace_all = (
             stage.game_selection.max_games == 1
             or (
@@ -1416,7 +1453,7 @@ async def _dispatch(
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         rule = RuleSpec.model_validate(tournament.rule_spec)
         stage = _resolve_stage(rule, stage_option)
-        games = [_resolve_game(rule, token.text) for token in rest[1:]]
+        games, _ = _parse_games_from_tokens(rule, rest[1:], allow_negated=False)
         selection = await runtime.participants.modify_stage_selection(
             actor,
             tournament.id,
@@ -1494,6 +1531,7 @@ async def _dispatch(
             tournament.id,
             display_name=display_name,
             user_id=user_id,
+            platform=actor.platform,
             track_id=track_id,
         )
         if participant.user_id:
@@ -1548,7 +1586,11 @@ async def _dispatch(
         if user_id is None:
             raise InvalidStateError("必须提供要绑定的用户标识")
         bound = await runtime.participants.bind_participant_identity(
-            actor, tournament.id, participant.id, user_id=user_id
+            actor,
+            tournament.id,
+            participant.id,
+            user_id=user_id,
+            platform=actor.platform,
         )
         prefix = "QQ " if bound.user_id and bound.user_id.isdigit() else ""
         return RenderedView(

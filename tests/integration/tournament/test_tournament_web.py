@@ -970,3 +970,22 @@ async def test_should_allow_override_only_member_to_list_participants_and_bind_u
     assert updated.json()["display_name"] == "已绑定选手"
     assert updated.json()["user_id"] == "88888"
 
+
+async def test_should_reject_whitespace_only_name_in_update_meta(console):
+    # Arrange
+    console.login(1001)
+
+    # Act
+    resp = await console.client.post(
+        "/manage/api/tournament/update-meta",
+        json={
+            "id": console.seeded.id,
+            "expected_version": console.seeded.rule_version,
+            "name": "   ",
+        },
+    )
+
+    # Assert
+    assert resp.status_code == 422
+
+

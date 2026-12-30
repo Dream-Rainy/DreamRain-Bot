@@ -211,6 +211,8 @@ class ScoringService:
         required_perm: TournamentPerm | None,
         override_counts_quota: bool = False,
         lock_entry: bool = False,
+        extra_used_quota: int = 0,
+        simulated_existing_score: ComputedTaskScore | None = None,
     ) -> _Prepared:
         if required_perm is not None:
             await self._permissions.require_tournament_perm(
@@ -261,16 +263,22 @@ class ScoringService:
         if existing is not None and existing.locked_by_override and not is_override:
             raise RecordLockedError("该成绩已被强改锁定，不能普通覆盖")
         existing_active = (
-            existing is not None and existing.status == "active"
+            simulated_existing_score is not None
+            or (existing is not None and existing.status == "active")
         )
         existing_score = (
-            _computed_from_record(existing) if existing_active and existing else None
+            simulated_existing_score
+            if simulated_existing_score is not None
+            else (_computed_from_record(existing) if existing_active and existing else None)
         )
 
         game = rule.get_game(game_id)
         computed = compute_task_score(raw_payload, game, task)
-        used_quota = await self._used_quota(
-            repo, event, stage, participant_id, game_id, task_id
+        used_quota = (
+            await self._used_quota(
+                repo, event, stage, participant_id, game_id, task_id
+            )
+            + extra_used_quota
         )
         if is_override:
             policy = stage.submission_policy
@@ -291,7 +299,7 @@ class ScoringService:
                 used_quota_count=used_quota,
                 is_override=False,
             )
-        previous_total = existing.total_points if existing_active and existing else 0.0
+        previous_total = existing_score.total_points if existing_score is not None else 0.0
         return _Prepared(
             event=event,
             rule=rule,
@@ -321,6 +329,8 @@ class ScoringService:
         now: datetime | None = None,
         required_perm: TournamentPerm | None = None,
         skip_permission_check: bool = False,
+        extra_used_quota: int = 0,
+        simulated_existing_score: ComputedTaskScore | None = None,
     ) -> ScorePreview:
         if mode not in {"normal", "override"}:
             raise ScoreValidationError(f"不支持的预览模式: {mode}")
@@ -353,6 +363,8 @@ class ScoringService:
                         )
                     ),
                     override_counts_quota=override_counts_quota,
+                    extra_used_quota=extra_used_quota,
+                    simulated_existing_score=simulated_existing_score,
                 )
             except PermissionDeniedError:
                 raise
