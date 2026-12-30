@@ -275,6 +275,25 @@ class ManagementUplink:
                     body,
                     actor,
                 )
+            elif action == "oauth.callback":
+                state = payload.get("state")
+                code = payload.get("code")
+                if (
+                    not isinstance(state, str)
+                    or not state.strip()
+                    or not isinstance(code, str)
+                    or not code.strip()
+                ):
+                    status, data = 400, {
+                        "matched": False,
+                        "status": "error",
+                        "message": "缺少有效的授权参数",
+                    }
+                else:
+                    from .oauth_callback import handle_uplink_callback
+
+                    data = await handle_uplink_callback(state.strip(), code.strip())
+                    status = 200
             else:
                 status, data = 404, {"detail": "未知动作"}
         except Exception:

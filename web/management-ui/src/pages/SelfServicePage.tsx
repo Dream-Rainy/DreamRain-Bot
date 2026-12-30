@@ -248,6 +248,17 @@ export const SelfServicePage: React.FC<SelfServicePageProps> = ({
   }, [message, selectedGroupKey]);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("oauth") === "bound") {
+      params.delete("oauth");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+      message.success("LXNS OAuth 绑定成功");
+    }
+  }, [message]);
+
+  useEffect(() => {
     if (!profile.bot_online) return;
     loadLxns();
     loadPriconne(true);

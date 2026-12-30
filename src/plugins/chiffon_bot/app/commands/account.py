@@ -129,7 +129,18 @@ async def _wait_for_oauth_code_from_sse_or_message(
     state: str,
     timeout_seconds: int,
 ) -> str | None:
-    sse_future = await lxns_client.sse.register_for_oauth(state)
+    from src.plugins.management.oauth_callback import (
+        register_command_waiter,
+        unregister_waiter,
+    )
+
+    uplink_future = register_command_waiter(state, ttl_seconds=timeout_seconds)
+    sse_registered = bool(getattr(lxns_client.sse, "relay_url", ""))
+    sse_future = (
+        await lxns_client.sse.register_for_oauth(state)
+        if sse_registered
+        else None
+    )
     manual_future, manual_matcher = _register_manual_oauth_code_waiter(
         user_id=user_id,
         session_id=event.get_session_id(),
@@ -137,9 +148,13 @@ async def _wait_for_oauth_code_from_sse_or_message(
         timeout_seconds=timeout_seconds,
     )
 
+    waitables = {uplink_future, manual_future}
+    if sse_future is not None:
+        waitables.add(sse_future)
+
     try:
         done, pending = await asyncio.wait(
-            {sse_future, manual_future},
+            waitables,
             timeout=timeout_seconds,
             return_when=asyncio.FIRST_COMPLETED,
         )
@@ -153,7 +168,9 @@ async def _wait_for_oauth_code_from_sse_or_message(
             return None
         return completed.result()
     finally:
-        lxns_client.sse.unregister(state)
+        unregister_waiter(state)
+        if sse_registered:
+            lxns_client.sse.unregister(state)
         _destroy_matcher(manual_matcher)
         if not manual_future.done():
             manual_future.cancel()

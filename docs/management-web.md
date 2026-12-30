@@ -143,3 +143,15 @@ QQ 群【修正出刀 编号 完整刀/尾刀/补偿】同样要求管理员或�
 已绑定身份且具备赛事权限的用户可直接访问 `/manage/tournament/`。权限遵循两层模型：超级用户或已通过 `/perm cap grant tournament.admin <uid|@成员>`（或在 `/manage/permissions/`）授权的全局赛事管理员可创建赛事；单场赛事内再由所有者授予 `manage_event`、`manage_participants`、`submit_score`、`override_score`、`sync_score` 细粒度权限。
 
 后台提供赛事创建与规则编辑（内置 8 选 3 预选模板与自定义 JSON 校验）、赛内授权管理、选手名册（支持线下先录分后绑定 QQ 身份）、团队管理、手动录分与配额查看、个人/团队榜单与成绩单查看，以及可控外部同步源的预览/应用与定时计划配置。
+
+## OAuth 回调接入（`GET /callback`）
+
+独立管理后台内置公开 OAuth 回调路由 `GET /callback`，可直接替代单独部署的外部 OAuth Relay 服务：
+
+- **回调地址**：`https://<MANAGEMENT_WEB_DOMAIN>/callback`（需在 LXNS 等 OAuth 应用后台的回调白名单中填写一致地址）。
+- **投递链路**：浏览器携带 `?code=...&state=...` 跳转至 `/callback` 后，管理后台经现有 Management Uplink WebSocket RPC（`oauth.callback`）将 `(code, state)` 转发给 Bot；Bot 按 `state` 精准路由到发起本次授权的用户会话：
+  - 通过管理后台「个人工具」发起的授权会直接完成 token 换取与绑定，浏览器页面展示绑定结果并提供返回 `/manage/selfservice/?oauth=bound` 的入口；
+  - 通过 QQ 私聊 `/acc.bind` 发起的授权会唤醒对应等待器并在聊天窗口返回绑定结果。
+- **自动推导**：当 Bot 侧 `lxns_oauth_redirect_uri` 与 `lxns_oauth_relay_url` 均留空，且 `management_web_enabled=true` 且配置了 `management_web_relay_url` 时，默认自动推导 `redirect_uri` 为 `<management_origin>/callback`（显式配置 `lxns_oauth_redirect_uri` 或旧版 `lxns_oauth_relay_url` 仍优先保持原行为）。
+- **安全头与脱敏**：`/callback` 响应统一附带 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` 与严格 CSP，且不在页面中回显明文 `code`。
+

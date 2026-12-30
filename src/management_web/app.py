@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import re
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
@@ -191,6 +192,60 @@ def _valid_module_subpath(subpath: str) -> bool:
     )
 
 
+def _render_oauth_callback_html(
+    *,
+    ok: bool,
+    title: str,
+    message: str,
+    detail: str = "",
+    return_url: str | None = None,
+    return_label: str = "返回管理后台",
+) -> str:
+    safe_title = html.escape(title)
+    safe_message = html.escape(message)
+    safe_detail = (
+        f'<p class="detail">{html.escape(detail)}</p>' if detail.strip() else ""
+    )
+    badge = "✓" if ok else "!"
+    accent = "#16a34a" if ok else "#dc2626"
+    action_html = (
+        f'<a class="btn" href="{html.escape(return_url, quote=True)}">'
+        f"{html.escape(return_label)}</a>"
+        if return_url
+        else ""
+    )
+    return (
+        "<!doctype html>"
+        '<html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{safe_title}</title>"
+        "<style>"
+        ":root{color-scheme:light dark;--bg:#f5f7fb;--card:#ffffff;--fg:#111827;"
+        "--muted:#4b5563;--border:#e5e7eb;--btn:#2563eb;--btn-fg:#ffffff;}"
+        "@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--card:#1e293b;"
+        "--fg:#f8fafc;--muted:#cbd5e1;--border:#334155;--btn:#3b82f6;}}"
+        "body{margin:0;min-height:100vh;display:grid;place-items:center;"
+        "background:var(--bg);color:var(--fg);"
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:24px;}"
+        ".card{max-width:460px;width:100%;background:var(--card);"
+        "border:1px solid var(--border);border-radius:14px;padding:28px 24px;"
+        "box-shadow:0 8px 24px rgba(0,0,0,.08);text-align:center;}"
+        f".badge{{width:48px;height:48px;margin:0 auto 14px;border-radius:50%;"
+        f"display:grid;place-items:center;font-size:24px;font-weight:700;"
+        f"color:#fff;background:{accent};}}"
+        "h1{margin:0 0 10px;font-size:20px;line-height:1.4;}"
+        "p{margin:0 0 12px;color:var(--muted);font-size:14px;line-height:1.6;"
+        "word-break:break-word;}"
+        ".detail{font-size:12px;opacity:.85;}"
+        ".btn{display:inline-block;margin-top:8px;padding:9px 18px;border-radius:8px;"
+        "background:var(--btn);color:var(--btn-fg);text-decoration:none;font-size:14px;}"
+        "</style></head><body>"
+        f'<main class="card"><div class="badge">{badge}</div>'
+        f"<h1>{safe_title}</h1><p>{safe_message}</p>{safe_detail}{action_html}</main>"
+        "</body></html>"
+    )
+
+
 def attach_management(
     app: FastAPI,
     *,
@@ -239,6 +294,18 @@ def attach_management(
     async def management_security_headers(request: Request, call_next):
         response = await call_next(request)
         path = request.url.path
+        if path == "/callback":
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; "
+                "style-src 'unsafe-inline'; "
+                "base-uri 'none'; "
+                "frame-ancestors 'none'"
+            )
+            return response
         if path.startswith("/manage"):
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["X-Frame-Options"] = "DENY"
@@ -1564,6 +1631,118 @@ def attach_management(
             response.headers["X-Data-Source"] = "live"
             response.headers["X-Snapshot-Updated-At"] = utcnow().isoformat()
         return response
+
+    @app.get("/callback", include_in_schema=False)
+    async def oauth_callback(request: Request):
+        client_ip = request.client.host if request.client else "unknown"
+        try:
+            rate_limiter.check("oauth_callback", client_ip, 30, 60)
+        except HTTPException as exc:
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=False,
+                    title="请求过于频繁",
+                    message="短时间内回调请求过多，请稍后再试。",
+                ),
+                status_code=exc.status_code,
+                headers=exc.headers,
+            )
+
+        error = str(request.query_params.get("error") or "").strip()
+        error_description = str(request.query_params.get("error_description") or "").strip()
+        if error:
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=False,
+                    title="OAuth 授权未完成",
+                    message=error_description or f"授权平台返回错误：{error}",
+                    return_url="/manage/selfservice/",
+                ),
+                status_code=400,
+            )
+
+        code = str(request.query_params.get("code") or "").strip()
+        state = str(request.query_params.get("state") or "").strip()
+        if not code or not state or len(code) > 1024 or len(state) > 256:
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=False,
+                    title="回调参数不完整",
+                    message="缺少有效的 code 或 state 参数，请重新从聊天或管理后台发起 OAuth 绑定。",
+                    return_url="/manage/selfservice/",
+                ),
+                status_code=400,
+            )
+
+        try:
+            status, data = await hub.call_rpc(
+                "oauth.callback",
+                {"code": code, "state": state},
+                timeout=20.0,
+            )
+        except UplinkOfflineError:
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=False,
+                    title="Bot 当前离线",
+                    message="管理后台暂未连接到 Bot，无法自动完成 OAuth 绑定，请稍后重试。",
+                    return_url="/manage/selfservice/",
+                ),
+                status_code=503,
+            )
+        except HTTPException as exc:
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=False,
+                    title="授权处理失败",
+                    message=str(exc.detail or "Bot 响应超时，请稍后重试。"),
+                    return_url="/manage/selfservice/",
+                ),
+                status_code=exc.status_code,
+            )
+
+        payload = data if isinstance(data, dict) else {}
+        matched = bool(payload.get("matched"))
+        cb_status = str(payload.get("status") or "")
+        cb_message = str(payload.get("message") or "")
+        source = str(payload.get("source") or "")
+        account_key = str(payload.get("account_key") or "")
+
+        if status == 200 and matched and cb_status == "bound":
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=True,
+                    title="OAuth 绑定成功",
+                    message=cb_message or "LXNS 账号已成功绑定，现在可以关闭此页面或返回管理后台。",
+                    detail=f"账号标识：{account_key}" if account_key else "",
+                    return_url="/manage/selfservice/?oauth=bound",
+                    return_label="返回个人工具",
+                ),
+                status_code=200,
+            )
+
+        if status == 200 and matched and cb_status == "delivered":
+            return HTMLResponse(
+                _render_oauth_callback_html(
+                    ok=True,
+                    title="已收到授权回调",
+                    message=cb_message or "已收到授权回调，请返回聊天窗口查看绑定结果。",
+                    return_url="/manage/selfservice/" if source == "web" else None,
+                    return_label="返回个人工具",
+                ),
+                status_code=200,
+            )
+
+        return HTMLResponse(
+            _render_oauth_callback_html(
+                ok=False,
+                title="授权会话无效或绑定失败",
+                message=cb_message or "未找到对应的待绑定会话，可能已过期或已完成，请重新发起绑定。",
+                return_url="/manage/selfservice/",
+                return_label="返回个人工具",
+            ),
+            status_code=400,
+        )
 
     @app.websocket("/manage/internal/uplink")
     async def management_uplink(websocket: WebSocket):

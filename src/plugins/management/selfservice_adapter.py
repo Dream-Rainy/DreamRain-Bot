@@ -48,6 +48,11 @@ from src.qq_identity import (
 )
 from src.qq_mail import EmailChallenge, MailConfig, confirm_email, request_email
 
+from .oauth_callback import (
+    clear_waiters as _clear_oauth_waiters,
+    register_web_handler as _register_oauth_web_handler,
+    unregister_waiter as _unregister_oauth_waiter,
+)
 from .portal import Module
 
 
@@ -183,6 +188,7 @@ def _require_lxns_client():
 
 
 def _cancel_oauth_task(state: str) -> None:
+    _unregister_oauth_waiter(state)
     session = _oauth_sessions.get(state)
     if session is not None and session.task is not None and not session.task.done():
         session.task.cancel()
@@ -357,6 +363,32 @@ async def _lxns_oauth_start(member) -> dict[str, Any]:
         owner_id=owner_id,
         bind_uri=flow.bind_uri,
         expires_at=time.time() + flow.timeout_seconds,
+    )
+
+    async def _complete_from_uplink(code: str) -> dict[str, Any]:
+        from arcade_helper.core.errors import AccountConflictError
+
+        if session.task is not None and not session.task.done():
+            session.task.cancel()
+        try:
+            async with client.accounts.oauth_owner(ident):
+                result = await client.data.auth.complete_lxns_oauth(
+                    identity=ident,
+                    code=code,
+                    state=flow.state,
+                )
+        except AccountConflictError as exc:
+            return {"status": "error", "message": str(exc), "account_key": ""}
+        return {
+            "status": result.status,
+            "message": result.message,
+            "account_key": result.account_key or "",
+        }
+
+    _register_oauth_web_handler(
+        flow.state,
+        _complete_from_uplink,
+        ttl_seconds=flow.timeout_seconds,
     )
     if getattr(client.sse, "relay_url", ""):
         session.task = asyncio.create_task(
@@ -1206,6 +1238,7 @@ async def close() -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
     if recalls:
         await asyncio.gather(*recalls, return_exceptions=True)
+    _clear_oauth_waiters()
     _oauth_sessions.clear()
     _priconne_jobs.clear()
     _group_binds.clear()
