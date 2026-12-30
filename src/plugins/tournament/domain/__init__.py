@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .errors import (
+    DuplicateSubmissionError,
     InvalidStateError,
     ParticipantError,
     PermissionDeniedError,
@@ -56,6 +57,7 @@ __all__ = [
     "ChartRefSpec",
     "ComputedTaskScore",
     "CutoffSpec",
+    "DuplicateSubmissionError",
     "GameScoreSummary",
     "GameSelectionSpec",
     "GameSpec",

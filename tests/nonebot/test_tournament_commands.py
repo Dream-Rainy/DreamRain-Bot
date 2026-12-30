@@ -1576,5 +1576,105 @@ async def test_should_not_leak_draft_or_other_group_tournament_on_no_arg_rank_an
     assert "星空杯" not in me_reply
 
 
+async def test_should_reject_at_all_and_resolve_official_qq_mentions_in_register_and_bind(
+    app, command_harness, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import (
+        Adapter as OneBotAdapter,
+        Bot as OneBotBot,
+        GroupMessageEvent,
+        Message as OneBotMessage,
+        MessageSegment as OneBotSegment,
+    )
+    from nonebot.adapters.qq import (
+        Adapter as QQAdapter,
+        Bot as QQBot,
+        GroupAtMessageCreateEvent,
+        Message as QQMessage,
+        MessageSegment as QQSegment,
+    )
+    from nonebot.adapters.qq.models import GroupMemberAuthor
+    from src.plugins.tournament.commands.handlers import tour_command
+
+    seeded = await command_harness.runtime.tournaments.get_tournament(
+        command_harness.admin, tournament_id=command_harness.tournament_id
+    )
+    p = await command_harness.runtime.participants.register_participant(
+        command_harness.admin, seeded.id, display_name="待绑选手"
+    )
+    views = _capture(monkeypatch)
+
+    # Act 1: OneBot /tour bind with @all must be rejected (never bind user_id="all")
+    async with app.test_matcher(tour_command) as ctx:
+        bot = ctx.create_bot(
+            base=OneBotBot, adapter=ctx.create_adapter(base=OneBotAdapter), self_id="10000"
+        )
+        msg = OneBotMessage(f"/tour bind star-cup {p.id} ") + OneBotSegment.at("all")
+        ev = GroupMessageEvent(
+            time=1,
+            self_id=10000,
+            post_type="message",
+            sub_type="normal",
+            user_id=1001,
+            message_type="group",
+            message_id=201,
+            message=msg,
+            raw_message=str(msg),
+            font=0,
+            sender={"user_id": 1001, "nickname": "admin"},
+            group_id=123456,
+        )
+        ctx.receive_event(bot, ev)
+    assert "全体成员" in views[-1].plain_text
+
+    # Act 2: Official QQ bind with "@Alice" text + trailing MentionUser(alice_openid) binds openid, not "Alice"
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("src.plugins.tournament.commands.handlers.store_ready", lambda: False)
+    await command_harness.runtime.tournaments.upsert_member(
+        command_harness.admin,
+        seeded.id,
+        target_user_id="qq_su_openid",
+        role_preset="co_admin",
+    )
+    alice_openid = "ALICE_OPENID_123456"
+    bob_openid = "BOB_OPENID_654321"
+
+    async def send_qq(msg: QQMessage, msg_id: str):
+        async with app.test_matcher(tour_command) as ctx:
+            bot = ctx.create_bot(
+                base=QQBot,
+                adapter=ctx.create_adapter(base=QQAdapter),
+                self_id="qq-app-1",
+                bot_info=SimpleNamespace(id="qq-app-1", token="t", secret="s"),
+            )
+            bot._self_info = SimpleNamespace(id="qq-bot-id", username="Bot")
+            ev = GroupAtMessageCreateEvent.model_construct(
+                id=msg_id,
+                content=str(msg),
+                timestamp="2026-12-30T00:00:00+08:00",
+                author=GroupMemberAuthor.model_construct(
+                    id="qq_su_openid", member_openid="qq_su_openid"
+                ),
+                group_openid="group-open-1",
+                _message=msg,
+            )
+            ctx.receive_event(bot, ev)
+
+    await send_qq(
+        QQMessage(f"/tour bind star-cup {p.id} @Alice") + QQSegment.mention_user(alice_openid),
+        "qq-bind-1",
+    )
+    assert alice_openid in views[-1].plain_text
+    assert "绑定到 Alice" not in views[-1].plain_text
+
+    # Act 3: Official QQ register with trailing MentionUser(bob_openid) binds bob_openid cleanly
+    await send_qq(
+        QQMessage("/tour register star-cup 线下B @Bob default") + QQSegment.mention_user(bob_openid),
+        "qq-reg-1",
+    )
+    assert bob_openid in views[-1].plain_text
+
+
 
 

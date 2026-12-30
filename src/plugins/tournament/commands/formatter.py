@@ -464,13 +464,27 @@ def render_participant_me(
 ) -> RenderedView:
     from src.qq_markdown import markdown_command_action
 
+    try:
+        stage_spec = rule.get_stage(detail.stage_id)
+    except KeyError:
+        stage_spec = None
+
     total = summary.total_points if summary is not None else sum(
         score.total_points for score in detail.scores if score.status == "active"
     )
-    if remaining_updates is None:
-        quota_text = "剩余更新次数：不限"
-    else:
+    policy = stage_spec.submission_policy if stage_spec is not None else None
+    if remaining_updates is not None:
         quota_text = f"剩余更新次数：{remaining_updates}"
+    elif (
+        policy is not None
+        and policy.quota_mode != "unlimited"
+        and policy.quota_scope != "participant_total"
+        and policy.max_count is not None
+    ):
+        scope_label = "每游戏" if policy.quota_scope == "per_game" else "每课题"
+        quota_text = f"更新配额：{scope_label}最多 {policy.max_count} 次"
+    else:
+        quota_text = "剩余更新次数：不限"
     if used_updates is not None:
         quota_text += f"（已用 {used_updates}）"
 
@@ -499,11 +513,6 @@ def render_participant_me(
         "",
     ]
 
-    try:
-        stage_spec = rule.get_stage(detail.stage_id)
-    except KeyError:
-        stage_spec = None
-
     scores_by_game: dict[str, list[Any]] = {}
     for score in detail.scores:
         scores_by_game.setdefault(score.game_id, []).append(score)
@@ -513,7 +522,13 @@ def render_participant_me(
         markdown_lines.append("尚未选报游戏")
     else:
         for game_id in detail.selected_games:
-            game = rule.get_game(game_id)
+            try:
+                game = rule.get_game(game_id)
+                game_name = game.name
+                game_weight = game.weight
+            except KeyError:
+                game_name = game_id
+                game_weight = 1.0
             active_scores = [
                 score
                 for score in scores_by_game.get(game_id, [])
@@ -524,7 +539,7 @@ def render_participant_me(
             )
             if game_summary is not None and game_summary.task_count > 0:
                 weight = (
-                    game.weight
+                    game_weight
                     if stage_spec is not None
                     and stage_spec.game_aggregation.mode == "weighted_sum"
                     else 1.0
@@ -539,8 +554,8 @@ def render_participant_me(
             else:
                 status_text = "未上传"
 
-            plain_lines.append(f"- {game.name}：{status_text}")
-            md_line = f"- **{_md(game.name)}**：{status_text}"
+            plain_lines.append(f"- {game_name}：{status_text}")
+            md_line = f"- **{_md(game_name)}**：{status_text}"
             if show_score_entry:
                 md_line += " · " + markdown_command_action(
                     f"/tour score {event.slug} {detail.participant_id} {game_id}{stage_flag}",
@@ -805,13 +820,16 @@ def render_score_guide(
             plain_lines.append("尚未选报任何游戏。")
             md_lines.append("尚未选报任何游戏。")
         for gid in selected_games:
-            g_obj = rule.get_game(gid)
+            try:
+                g_name = rule.get_game(gid).name
+            except KeyError:
+                g_name = gid
             cmd = f"/tour score {event.slug} {participant.id} {gid}{stage_flag}"
-            plain_lines.append(f"- {g_obj.name}（{gid}）— {cmd}")
+            plain_lines.append(f"- {g_name}（{gid}）— {cmd}")
             md_lines.append(
                 "- "
                 + markdown_command_action(
-                    cmd, f"{g_obj.name}（{gid}）", group=group, auto_send=True
+                    cmd, f"{g_name}（{gid}）", group=group, auto_send=True
                 )
             )
         return RenderedView("\n".join(plain_lines), "\n".join(md_lines))
@@ -842,8 +860,8 @@ def render_score_guide(
         for item in tasks:
             title = _task_name(item)
             sub = f"（{item.subtitle}）" if item.subtitle else ""
-            prefix = f"/tour score {event.slug} {participant.id} {game.game_id} {item.task_id} "
-            plain_lines.append(f"- {title}{sub} — {prefix}{field_order}{stage_flag}")
+            prefix = f"/tour score {event.slug} {participant.id} {game.game_id} {item.task_id}{stage_flag} "
+            plain_lines.append(f"- {title}{sub} — {prefix}{field_order}")
             md_lines.append(
                 "- "
                 + markdown_command_action(
@@ -855,10 +873,10 @@ def render_score_guide(
     task_fields = list(fields or [])
     title = _task_name(task)
     field_order = " ".join(f"<{f.label or f.key}>" for f in task_fields)
-    prefix = f"/tour score {event.slug} {participant.id} {game.game_id} {task.task_id} "
+    prefix = f"/tour score {event.slug} {participant.id} {game.game_id} {task.task_id}{stage_flag} "
     plain_lines = [
         f"{event.name} · 录入 {participant.display_name} / {game.name} / {title}",
-        f"请补全成绩参数（按顺序或 key=value）：{prefix}{field_order}{stage_flag}",
+        f"请补全成绩参数（按顺序或 key=value）：{prefix}{field_order}",
     ]
     md_lines = [
         f"## 录入成绩 · {_md(title)}",

@@ -42,3 +42,7 @@ class RecordLockedError(TournamentError):
 
 class InvalidStateError(TournamentError):
     code = "invalid_state"
+
+
+class DuplicateSubmissionError(TournamentError):
+    code = "duplicate_submission"

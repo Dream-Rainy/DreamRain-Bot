@@ -83,6 +83,58 @@ function parseRuleJson(
 
 function normalizeSpec(raw: any) {
   const base = raw && typeof raw === "object" ? clone(raw) : {};
+  const games = Array.isArray(base.games)
+    ? base.games.map((g: any) => ({
+        weight: 1,
+        ...g,
+        input_fields: Array.isArray(g?.input_fields) ? g.input_fields : [],
+        scoring: {
+          components: Array.isArray(g?.scoring?.components) ? g.scoring.components : [],
+          total_formula: g?.scoring?.total_formula ?? null,
+          tie_metrics:
+            g?.scoring?.tie_metrics && typeof g.scoring.tie_metrics === "object"
+              ? g.scoring.tie_metrics
+              : {},
+        },
+      }))
+    : [];
+  const stages = Array.isArray(base.stages)
+    ? base.stages.map((s: any, idx: number) => ({
+        order: idx + 1,
+        status: "pending",
+        start_time: null,
+        end_time: null,
+        ...s,
+        game_selection: {
+          min_games: 1,
+          max_games: 1,
+          allow_change_after_submit: false,
+          duplicate_games_allowed: false,
+          ...(s?.game_selection || {}),
+        },
+        submission_policy: {
+          quota_mode: "unlimited",
+          quota_scope: "participant_total",
+          max_count: null,
+          require_higher_score: false,
+          ...(s?.submission_policy || {}),
+        },
+        task_aggregation: {
+          mode: "sum",
+          top_n: null,
+          ...(s?.task_aggregation || {}),
+        },
+        game_aggregation: {
+          mode: "sum",
+          top_n: null,
+          ...(s?.game_aggregation || {}),
+        },
+        track_pools:
+          s?.track_pools && typeof s.track_pools === "object" ? s.track_pools : {},
+        sync_policies:
+          s?.sync_policies && typeof s.sync_policies === "object" ? s.sync_policies : {},
+      }))
+    : [];
   return {
     schema_version: 1 as const,
     participation: {
@@ -93,15 +145,58 @@ function normalizeSpec(raw: any) {
       self_team_manage: true,
       ...(base.participation || {}),
     },
-    games: Array.isArray(base.games) ? base.games : [],
+    games,
     tracks:
       Array.isArray(base.tracks) && base.tracks.length
         ? base.tracks
         : [{ track_id: "default", name: "默认赛道", allowed_game_ids: null }],
-    stages: Array.isArray(base.stages) ? base.stages : [],
+    stages,
     leaderboards: Array.isArray(base.leaderboards) ? base.leaderboards : [],
   };
 }
+
+function nextUniqueKey(existing: Record<string, any>, prefix: string, preferred?: string): string {
+  if (preferred && !(preferred in existing)) return preferred;
+  let n = 1;
+  while (`${prefix}_${n}` in existing) n += 1;
+  return `${prefix}_${n}`;
+}
+
+const BlurCommitInput: React.FC<{
+  value: string;
+  onCommit: (next: string) => boolean | void;
+  size?: "small" | "middle" | "large";
+  status?: "error" | "warning";
+  placeholder?: string;
+  style?: React.CSSProperties;
+  className?: string;
+}> = ({ value, onCommit, size, status, placeholder, style, className }) => {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+  const flush = () => {
+    if (draft === value) return;
+    const ok = onCommit(draft);
+    if (ok === false) setDraft(value);
+  };
+  return (
+    <Input
+      size={size}
+      status={status}
+      placeholder={placeholder}
+      style={style}
+      className={className}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={flush}
+      onPressEnter={(e) => {
+        flush();
+        (e.currentTarget as HTMLInputElement).blur();
+      }}
+    />
+  );
+};
 
 const FieldLabel: React.FC<{ title: string; tip?: string }> = ({ title, tip }) => (
   <Space size={4} style={{ marginBottom: 4 }}>
@@ -207,7 +302,10 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   const stages: any[] = spec.stages;
   const leaderboards: any[] = spec.leaderboards;
 
-  const validationIssues = useMemo(() => validateRuleSpec(spec), [spec]);
+  const validationIssues = useMemo(
+    () => validateRuleSpec(value && typeof value === "object" ? value : spec),
+    [value, spec],
+  );
   const ruleErrors = useMemo(
     () => validationIssues.filter((item) => item.severity === "error"),
     [validationIssues],
@@ -281,14 +379,19 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   const renameGameId = (
     draft: ReturnType<typeof normalizeSpec>,
     idx: number,
-    nextId: string,
-  ) => {
+    rawNextId: string,
+  ): boolean => {
     const target = draft.games[idx];
-    if (!target) return;
+    const nextId = rawNextId.trim();
+    if (!target || !nextId) return false;
     const oldId = target.game_id;
+    if (oldId === nextId) return true;
+    if (draft.games.some((g: any, i: number) => i !== idx && g.game_id === nextId)) {
+      return false;
+    }
+    const oldShared = draft.games.some((g: any, i: number) => i !== idx && g.game_id === oldId);
     target.game_id = nextId;
-    if (oldId === nextId) return;
-    if (draft.games.some((g: any, i: number) => i !== idx && g.game_id === nextId)) return;
+    if (oldShared) return true;
     for (const track of draft.tracks) {
       if (Array.isArray(track.allowed_game_ids)) {
         track.allowed_game_ids = track.allowed_game_ids.map((id: string) =>
@@ -311,6 +414,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
       }
     }
     if (poolGameId === oldId) setPoolGameId(nextId);
+    return true;
   };
 
   const removeGameAt = (draft: ReturnType<typeof normalizeSpec>, idx: number) => {
@@ -350,14 +454,19 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   const renameTrackId = (
     draft: ReturnType<typeof normalizeSpec>,
     idx: number,
-    nextId: string,
-  ) => {
+    rawNextId: string,
+  ): boolean => {
     const target = draft.tracks[idx];
-    if (!target) return;
+    const nextId = rawNextId.trim();
+    if (!target || !nextId) return false;
     const oldId = target.track_id;
+    if (oldId === nextId) return true;
+    if (draft.tracks.some((t: any, i: number) => i !== idx && t.track_id === nextId)) {
+      return false;
+    }
+    const oldShared = draft.tracks.some((t: any, i: number) => i !== idx && t.track_id === oldId);
     target.track_id = nextId;
-    if (oldId === nextId) return;
-    if (draft.tracks.some((t: any, i: number) => i !== idx && t.track_id === nextId)) return;
+    if (oldShared) return true;
     for (const stage of draft.stages) {
       if (stage.track_pools && typeof stage.track_pools === "object" && oldId in stage.track_pools && !(nextId in stage.track_pools)) {
         stage.track_pools[nextId] = stage.track_pools[oldId];
@@ -368,6 +477,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
       if (lb.track_id === oldId) lb.track_id = nextId;
     }
     if (poolTrackId === oldId) setPoolTrackId(nextId);
+    return true;
   };
 
   const removeTrackAt = (draft: ReturnType<typeof normalizeSpec>, idx: number) => {
@@ -387,19 +497,25 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
   const renameStageId = (
     draft: ReturnType<typeof normalizeSpec>,
     idx: number,
-    nextId: string,
-  ) => {
+    rawNextId: string,
+  ): boolean => {
     const target = draft.stages[idx];
-    if (!target) return;
+    const nextId = rawNextId.trim();
+    if (!target || !nextId) return false;
     const oldId = target.stage_id;
+    if (oldId === nextId) return true;
+    if (draft.stages.some((s: any, i: number) => i !== idx && s.stage_id === nextId)) {
+      return false;
+    }
+    const oldShared = draft.stages.some((s: any, i: number) => i !== idx && s.stage_id === oldId);
     target.stage_id = nextId;
-    if (oldId === nextId) return;
-    if (draft.stages.some((s: any, i: number) => i !== idx && s.stage_id === nextId)) return;
+    if (oldShared) return true;
     for (const lb of draft.leaderboards) {
       if (Array.isArray(lb.stage_ids)) {
         lb.stage_ids = lb.stage_ids.map((id: string) => (id === oldId ? nextId : id));
       }
     }
+    return true;
   };
 
   const removeStageAt = (draft: ReturnType<typeof normalizeSpec>, idx: number) => {
@@ -706,14 +822,16 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               <Row gutter={[12, 12]}>
                 <Col xs={24} sm={6}>
                   <FieldLabel title="游戏 ID（英文短码）" tip="用于关联曲库与拉分，例如 g1、maimai、chuni" />
-                  <Input
+                  <BlurCommitInput
                     status={errorFor(`games[${safeGameIdx}].game_id`) ? "error" : undefined}
                     value={activeGame.game_id}
-                    onChange={(e) =>
+                    onCommit={(nextId) => {
+                      let ok = false;
                       commit((d) => {
-                        renameGameId(d, safeGameIdx, e.target.value);
-                      })
-                    }
+                        ok = renameGameId(d, safeGameIdx, nextId);
+                      });
+                      return ok;
+                    }}
                   />
                   <InlineError msg={errorFor(`games[${safeGameIdx}].game_id`)} />
                 </Col>
@@ -1187,7 +1305,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                                 onClick={() =>
                                   updateActiveGame((g) => {
                                     const m = { ...(g.scoring.components[cIdx].mapping || {}) };
-                                    m[`opt_${Object.keys(m).length + 1}`] = 1;
+                                    m[nextUniqueKey(m, "opt")] = 1;
                                     g.scoring.components[cIdx].mapping = m;
                                   })
                                 }
@@ -1226,22 +1344,25 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                               {Object.entries<number>(comp.mapping || {}).map(([k, v], mIdx) => (
                                 <Col xs={24} sm={12} md={8} key={mIdx}>
                                   <Space.Compact style={{ width: "100%" }}>
-                                    <Input
+                                    <BlurCommitInput
                                       size="small"
                                       style={{ flex: 1, minWidth: 0 }}
                                       value={k}
                                       placeholder="录入选项值"
-                                      onChange={(e) =>
+                                      onCommit={(rawNext) => {
+                                        const nextKey = rawNext.trim();
+                                        if (!nextKey) return false;
+                                        const currentMap = comp.mapping || {};
+                                        if (nextKey !== k && nextKey in currentMap) return false;
                                         updateActiveGame((g) => {
                                           const entries = Object.entries(
                                             g.scoring.components[cIdx].mapping || {},
                                           );
-                                          entries[mIdx] = [e.target.value, v];
-                                          g.scoring.components[cIdx].mapping = Object.fromEntries(
-                                            entries.filter(([ek]) => ek),
-                                          );
-                                        })
-                                      }
+                                          entries[mIdx] = [nextKey, v];
+                                          g.scoring.components[cIdx].mapping = Object.fromEntries(entries);
+                                        });
+                                        return true;
+                                      }}
                                     />
                                     <InputNumber
                                       size="small"
@@ -1453,7 +1574,7 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                         <Space direction="vertical" size={8} style={{ width: "100%" }}>
                           <Alert
                             type="info"
-                            message={`当前换算算式：得分 = (${comp.source_field || "来源字段"} + ${comp.offset ?? 0}) × ${comp.factor ?? 1}`}
+                            message={`当前换算算式：得分 = ${comp.source_field || "来源字段"} × ${comp.factor ?? 1} + ${comp.offset ?? 0}`}
                           />
                           <Row gutter={[12, 12]}>
                             <Col xs={12} sm={6}>
@@ -1628,6 +1749,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                     value={activeGame.scoring?.total_formula || ""}
                     onChange={(e) =>
                       updateActiveGame((g) => {
+                        g.scoring.total_formula = e.target.value === "" ? null : e.target.value;
+                      })
+                    }
+                    onBlur={(e) =>
+                      updateActiveGame((g) => {
                         g.scoring.total_formula = e.target.value.trim() || null;
                       })
                     }
@@ -1685,20 +1811,23 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       return (
                         <div key={tIdx}>
                           <Space.Compact style={{ width: "100%" }}>
-                            <Input
+                            <BlurCommitInput
                               size="small"
                               style={{ flex: "0 1 40%", minWidth: 0 }}
                               value={k}
                               placeholder="指标名如 score"
-                              onChange={(e) =>
+                              onCommit={(rawNext) => {
+                                const nextKey = rawNext.trim();
+                                if (!nextKey) return false;
+                                const currentMetrics = activeGame.scoring?.tie_metrics || {};
+                                if (nextKey !== k && nextKey in currentMetrics) return false;
                                 updateActiveGame((g) => {
                                   const entries = Object.entries(g.scoring.tie_metrics || {});
-                                  entries[tIdx] = [e.target.value, expr];
-                                  g.scoring.tie_metrics = Object.fromEntries(
-                                    entries.filter(([ek]) => ek),
-                                  );
-                                })
-                              }
+                                  entries[tIdx] = [nextKey, expr];
+                                  g.scoring.tie_metrics = Object.fromEntries(entries);
+                                });
+                                return true;
+                              }}
                             />
                             <Input
                               size="small"
@@ -1740,10 +1869,12 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                       icon={<PlusOutlined />}
                       onClick={() =>
                         updateActiveGame((g) => {
-                          const defaultKey = numericFieldKeys(g)[0]?.key || "score";
+                          const existing = g.scoring.tie_metrics || {};
+                          const defaultExpr = numericFieldKeys(g)[0]?.key || "score";
+                          const key = nextUniqueKey(existing, "tie", defaultExpr);
                           g.scoring.tie_metrics = {
-                            ...(g.scoring.tie_metrics || {}),
-                            [defaultKey]: defaultKey,
+                            ...existing,
+                            [key]: defaultExpr,
                           };
                         })
                       }
@@ -1774,7 +1905,11 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
       updateActiveStage((s) => {
         if (!s.track_pools) s.track_pools = {};
         if (!s.track_pools[poolTrackId]) s.track_pools[poolTrackId] = {};
-        s.track_pools[poolTrackId][poolGameId] = nextTasks;
+        if (nextTasks.length === 0) {
+          delete s.track_pools[poolTrackId][poolGameId];
+        } else {
+          s.track_pools[poolTrackId][poolGameId] = nextTasks;
+        }
       });
     };
 
@@ -1816,15 +1951,17 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
                   const err = errorFor(`tracks[${idx}].track_id`);
                   return (
                     <div>
-                      <Input
+                      <BlurCommitInput
                         size="small"
                         status={err ? "error" : undefined}
                         value={t.track_id}
-                        onChange={(e) =>
+                        onCommit={(nextId) => {
+                          let ok = false;
                           commit((d) => {
-                            renameTrackId(d, idx, e.target.value);
-                          })
-                        }
+                            ok = renameTrackId(d, idx, nextId);
+                          });
+                          return ok;
+                        }}
                       />
                       <InlineError msg={err} />
                     </div>
@@ -2007,14 +2144,16 @@ export const RuleSchemaEditor: React.FC<RuleSchemaEditorProps> = ({
               <Row gutter={[12, 12]}>
                 <Col xs={12} sm={6}>
                   <FieldLabel title="阶段 ID" />
-                  <Input
+                  <BlurCommitInput
                     status={errorFor(`stages[${safeStageIdx}].stage_id`) ? "error" : undefined}
                     value={activeStage.stage_id}
-                    onChange={(e) =>
+                    onCommit={(nextId) => {
+                      let ok = false;
                       commit((d) => {
-                        renameStageId(d, safeStageIdx, e.target.value);
-                      })
-                    }
+                        ok = renameStageId(d, safeStageIdx, nextId);
+                      });
+                      return ok;
+                    }}
                   />
                   <InlineError msg={errorFor(`stages[${safeStageIdx}].stage_id`)} />
                 </Col>

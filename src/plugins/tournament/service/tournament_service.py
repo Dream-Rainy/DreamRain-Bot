@@ -6,13 +6,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone as dt_timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nonebot_plugin_orm import get_session
 
 from ..domain import (
+    ComputedTaskScore,
     InvalidStateError,
     LeaderboardRow,
     ParticipantInfo,
@@ -64,6 +67,17 @@ def _parse_rule(raw: Any) -> RuleSpec:
         raise RuleValidationError(f"规则校验失败: {exc}") from exc
 
 
+def _validate_timezone(tz_name: str) -> str:
+    cleaned = tz_name.strip()
+    if not cleaned:
+        raise RuleValidationError("时区不能为空")
+    try:
+        ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise RuleValidationError(f"不支持的 IANA 时区: {tz_name}") from exc
+    return cleaned
+
+
 def _validate_rule(raw: Any) -> RuleSpec:
     try:
         return RuleSpec.model_validate(raw)
@@ -88,9 +102,15 @@ class TournamentService:
         self._permissions = permission_service or PermissionService()
 
     async def _load_event(
-        self, session: AsyncSession, tournament_id: int
+        self,
+        session: AsyncSession,
+        tournament_id: int,
+        *,
+        for_update: bool = False,
     ) -> TournamentEvent:
-        event = await TournamentRepository(session).get_event(tournament_id)
+        event = await TournamentRepository(session).get_event(
+            tournament_id, for_update=for_update
+        )
         if event is None:
             raise InvalidStateError(f"赛事不存在: {tournament_id}")
         return event
@@ -112,6 +132,7 @@ class TournamentService:
             raise RuleValidationError("赛事短码不能为空")
         if visibility_mode not in _VALID_VISIBILITY:
             raise RuleValidationError(f"不支持的可见性模式: {visibility_mode}")
+        timezone = _validate_timezone(timezone)
         rule = _validate_rule(rule_spec)
 
         async with self._session_factory() as session:
@@ -130,17 +151,21 @@ class TournamentService:
                 rule_version=1,
                 created_by=actor.user_id,
             )
-            await repo.add_event(event)
-            await repo.add_member(
-                TournamentMember(
-                    tournament_id=event.id,
-                    user_id=actor.user_id,
-                    role_preset="owner",
-                    permissions=sorted(perm.value for perm in ALL_TOURNAMENT_PERMS),
-                    granted_by=actor.user_id,
+            try:
+                await repo.add_event(event)
+                await repo.add_member(
+                    TournamentMember(
+                        tournament_id=event.id,
+                        user_id=actor.user_id,
+                        role_preset="owner",
+                        permissions=sorted(perm.value for perm in ALL_TOURNAMENT_PERMS),
+                        granted_by=actor.user_id,
+                    )
                 )
-            )
-            await session.commit()
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise InvalidStateError(f"赛事短码已存在: {slug}") from exc
             await session.refresh(event)
             return event
 
@@ -228,7 +253,9 @@ class TournamentService:
         timezone: str | None = None,
     ) -> TournamentEvent:
         async with self._session_factory() as session:
-            event = await self._load_event(session, tournament_id)
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
+            event = await self._load_event(session, tournament_id, for_update=True)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_EVENT
             )
@@ -251,7 +278,7 @@ class TournamentService:
             if allowed_group_ids is not None:
                 event.allowed_group_ids = [str(group_id) for group_id in allowed_group_ids]
             if timezone is not None:
-                event.timezone = timezone
+                event.timezone = _validate_timezone(timezone)
             event.rule_version += 1
             event.updated_at = datetime.now(dt_timezone.utc)
             await session.commit()
@@ -267,7 +294,9 @@ class TournamentService:
         rule_spec: RuleSpec | dict[str, Any],
     ) -> TournamentEvent:
         async with self._session_factory() as session:
-            event = await self._load_event(session, tournament_id)
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
+            event = await self._load_event(session, tournament_id, for_update=True)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_EVENT
             )
@@ -296,11 +325,12 @@ class TournamentService:
             raise InvalidStateError("目标用户 ID 不能为空")
 
         async with self._session_factory() as session:
-            await self._load_event(session, tournament_id)
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
+            await self._load_event(session, tournament_id, for_update=True)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_EVENT
             )
-            repo = TournamentRepository(session)
             existing = await repo.get_member(tournament_id, target_user_id)
 
             if permissions is not None:
@@ -333,22 +363,26 @@ class TournamentService:
                     raise InvalidStateError("不能撤销最后一位赛事管理者的 manage_event 权限")
 
             stored_permissions = sorted(perm.value for perm in resolved)
-            if existing is None:
-                member = TournamentMember(
-                    tournament_id=tournament_id,
-                    user_id=target_user_id,
-                    role_preset=resolved_preset,
-                    permissions=stored_permissions,
-                    granted_by=actor.user_id,
-                )
-                await repo.add_member(member)
-            else:
-                member = existing
-                member.role_preset = resolved_preset
-                member.permissions = stored_permissions
-                member.granted_by = actor.user_id
-                member.updated_at = datetime.now(dt_timezone.utc)
-            await session.commit()
+            try:
+                if existing is None:
+                    member = TournamentMember(
+                        tournament_id=tournament_id,
+                        user_id=target_user_id,
+                        role_preset=resolved_preset,
+                        permissions=stored_permissions,
+                        granted_by=actor.user_id,
+                    )
+                    await repo.add_member(member)
+                else:
+                    member = existing
+                    member.role_preset = resolved_preset
+                    member.permissions = stored_permissions
+                    member.granted_by = actor.user_id
+                    member.updated_at = datetime.now(dt_timezone.utc)
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise InvalidStateError("赛事成员记录发生并发冲突，请重试") from exc
             await session.refresh(member)
             return member
 
@@ -360,11 +394,12 @@ class TournamentService:
         target_user_id: str,
     ) -> None:
         async with self._session_factory() as session:
-            await self._load_event(session, tournament_id)
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
+            await self._load_event(session, tournament_id, for_update=True)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_EVENT
             )
-            repo = TournamentRepository(session)
             member = await repo.get_member(tournament_id, target_user_id)
             if member is None:
                 raise InvalidStateError("赛事成员不存在")
@@ -544,9 +579,6 @@ class TournamentService:
                 )
                 for team in team_rows
             ]
-            entry_map = {
-                (entry.stage_id, entry.participant_id): entry for entry in entries
-            }
             participant_team = {
                 participant.id: participant.team_id for participant in participant_rows
             }
@@ -568,22 +600,28 @@ class TournamentService:
                 for entry in entries
                 if len(entry.selected_games or []) >= stage_min_games.get(entry.stage_id, 1)
             ]
-            score_inputs = []
-            for record in records:
-                entry = entry_map.get((record.stage_id, record.participant_id))
-                score_inputs.append(
-                    ScoreRecordInput(
-                        participant_id=str(record.participant_id),
-                        stage_id=record.stage_id,
-                        game_id=record.game_id,
+            score_inputs = [
+                ScoreRecordInput(
+                    participant_id=str(record.participant_id),
+                    stage_id=record.stage_id,
+                    game_id=record.game_id,
+                    task_id=record.task_id,
+                    task_score=ComputedTaskScore(
                         task_id=record.task_id,
+                        game_id=record.game_id,
+                        components=dict(record.computed_components or {}),
+                        total_points=record.total_points,
+                        tie_metrics=dict(record.tie_metrics or {}),
                         raw_payload=dict(record.raw_payload or {}),
-                        achieved_at=record.achieved_at,
-                        track_id=entry.track_id if entry is not None else None,
-                        is_voided=record.status == "voided",
-                        record_id=str(record.id),
-                    )
+                    ),
+                    raw_payload=dict(record.raw_payload or {}),
+                    achieved_at=record.achieved_at,
+                    track_id=None,
+                    is_voided=record.status == "voided",
+                    record_id=str(record.id),
                 )
+                for record in records
+            ]
 
             return compute_leaderboard(
                 rule,

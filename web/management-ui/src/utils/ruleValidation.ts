@@ -111,6 +111,36 @@ export function validateRuleSpec(rawSpec: any): RuleValidationIssue[] {
   };
 
   const spec = rawSpec && typeof rawSpec === "object" ? rawSpec : {};
+  const allowedTopKeys = new Set([
+    "schema_version",
+    "participation",
+    "games",
+    "tracks",
+    "stages",
+    "leaderboards",
+  ]);
+  if (spec.schema_version !== undefined && spec.schema_version !== 1) {
+    push(
+      "error",
+      0,
+      "schema_version",
+      "顶层规则结构",
+      `schema_version 必须为 1（当前为 ${String(spec.schema_version)}）`,
+    );
+  }
+  const extraTopKeys = Object.keys(spec).filter((k) => !allowedTopKeys.has(k));
+  if (extraTopKeys.length > 0) {
+    push(
+      "error",
+      0,
+      "extra_fields",
+      "顶层规则结构",
+      `存在未声明的顶层字段：${extraTopKeys.join("、")}`,
+    );
+  }
+  if (Array.isArray(spec.tracks) && spec.tracks.length === 0) {
+    push("error", 2, "tracks", "步骤 3 · 阶段与曲池", "至少需要配置 1 条赛道");
+  }
   const participation = spec.participation || {};
   const games: any[] = Array.isArray(spec.games) ? spec.games : [];
   const tracks: any[] = Array.isArray(spec.tracks) ? spec.tracks : [];

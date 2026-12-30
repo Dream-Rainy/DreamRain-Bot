@@ -946,3 +946,72 @@ async def test_should_serialize_concurrent_team_joins_at_team_max_size(
         assert "FOR UPDATE" in locked_sql
     finally:
         await engine.dispose()
+
+
+async def test_should_enforce_status_and_staff_guards_on_selection_track_and_team_mutations(
+    harness: Harness,
+):
+    from src.plugins.tournament.domain import InvalidStateError, PermissionDeniedError
+    from src.plugins.tournament.service.permissions import ActorContext
+
+    # Arrange: team tournament with team_max_size=1
+    rule = build_rule(
+        participation_mode="team",
+        team_max_size=1,
+        include_team_board=True,
+        allow_change_after_submit=True,
+    )
+    event = await create_event(harness, slug="guards-cup", rule=rule)
+    team = await harness.participants.create_team(
+        harness.admin, event.id, code="T1", name="一队"
+    )
+    u1 = ActorContext(user_id="7001")
+    u2 = ActorContext(user_id="7002")
+    p1 = await harness.participants.self_register(u1, event.id, display_name="选手一")
+    await harness.participants.self_register(u2, event.id, display_name="选手二")
+
+    # 1. Non-staff cannot pass lock=True to set_stage_selection
+    with pytest.raises(PermissionDeniedError):
+        await harness.participants.set_stage_selection(
+            u1, event.id, "qual", selected_games=["g1"], lock=True
+        )
+
+    # 2. Disqualified member does not block team_max_size slot for an active member
+    await harness.participants.self_join_team(u1, event.id, team.id)
+    await harness.participants.update_participant(
+        harness.admin, event.id, p1.id, status="disqualified"
+    )
+    joined_u2 = await harness.participants.self_join_team(u2, event.id, team.id)
+    assert joined_u2.team_id == team.id
+
+    # 3. Withdrawn / disqualified participant cannot call set_stage_selection or self_join_team
+    with pytest.raises(ParticipantError):
+        await harness.participants.set_stage_selection(
+            u1, event.id, "qual", selected_games=["g1"]
+        )
+
+    # 4. Frozen tournament rejects non-staff selection & team leave mutations
+    current = await harness.tournaments.get_tournament(harness.admin, tournament_id=event.id)
+    await harness.tournaments.update_meta(
+        harness.admin, event.id, expected_version=current.rule_version, status="frozen"
+    )
+    with pytest.raises(InvalidStateError):
+        await harness.participants.set_stage_selection(
+            u2, event.id, "qual", selected_games=["g1"]
+        )
+    with pytest.raises(InvalidStateError):
+        await harness.participants.modify_stage_selection(
+            u2, event.id, "qual", add_games=["g1"]
+        )
+    with pytest.raises(InvalidStateError):
+        await harness.participants.self_leave_team(u2, event.id)
+
+    # 5. assign_participant_team rejects team assignment in individual-mode tournament
+    ind_event = await create_event(harness, slug="ind-only", rule=build_rule())
+    ind_p = await harness.participants.register_participant(
+        harness.admin, ind_event.id, display_name="个人选手"
+    )
+    with pytest.raises(ParticipantError):
+        await harness.participants.assign_participant_team(
+            harness.admin, ind_event.id, ind_p.id, team.id
+        )

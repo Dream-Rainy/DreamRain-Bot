@@ -463,3 +463,58 @@ def test_should_escape_qq_markdown_tags_in_user_controlled_names():
     assert "&lt;qqbot-at-everyone /&gt;" in lb_view.markdown
     assert evil_tag not in info_view.markdown
     assert "&lt;qqbot-at-everyone /&gt;" in info_view.markdown
+
+
+def test_should_include_stage_flag_in_score_guide_prefill_and_survive_deleted_selected_game():
+    from urllib.parse import unquote
+    from src.plugins.tournament.commands.formatter import render_score_guide
+    from src.plugins.tournament.service.participant_service import ParticipantStageDetail
+
+    # Arrange: rule with per_game quota scope; participant still has a deleted game_id in selected_games
+    base_rule = _rule()
+    per_game_stage = base_rule.stages[0].model_copy(
+        update={
+            "stage_id": "final",
+            "submission_policy": base_rule.stages[0].submission_policy.model_copy(
+                update={"quota_mode": "updates_only", "quota_scope": "per_game", "max_count": 2}
+            ),
+        }
+    )
+    rule = base_rule.model_copy(update={"stages": [per_game_stage]})
+    participant = SimpleNamespace(id=7, display_name="小明")
+    entry = SimpleNamespace(track_id="default", selected_games=["g1", "removed_game"])
+    detail = ParticipantStageDetail(
+        participant_id=7,
+        display_name="小明",
+        stage_id="final",
+        track_id="default",
+        selected_games=("g1", "removed_game"),
+        selection_locked=False,
+        advancement_status="active",
+        scores=(),
+    )
+
+    # Act 1: render_participant_me survives removed_game and does NOT claim "不限" for per_game quota
+    me_view = render_participant_me(
+        _event(), rule, detail, used_updates=2, remaining_updates=None, group=True
+    )
+    # Act 2: render_score_guide survives removed_game in game-selection step
+    game_guide = render_score_guide(
+        _event(), rule, per_game_stage, participant=participant, entry=entry, stage_option="final", group=True
+    )
+    # Act 3: render_score_guide includes --stage=final in QQ markdown prefill commands (task list & field prompt)
+    game = rule.get_game("g1")
+    task = rule.get_task("final", "default", "g1", "t1")
+    task_guide = render_score_guide(
+        _event(), rule, per_game_stage, participant=participant, entry=entry, game=game, stage_option="final", group=True
+    )
+    field_guide = render_score_guide(
+        _event(), rule, per_game_stage, participant=participant, entry=entry, game=game, task=task, fields=game.input_fields, stage_option="final", group=True
+    )
+
+    # Assert
+    assert "removed_game" in me_view.plain_text
+    assert "剩余更新次数：不限" not in me_view.plain_text
+    assert "removed_game" in game_guide.plain_text
+    assert "--stage=final" in unquote(task_guide.markdown)
+    assert "--stage=final" in unquote(field_guide.markdown)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import cmp_to_key
 from typing import Any
 
@@ -102,6 +102,8 @@ class ParticipantStageSummary:
     task_count: int
     last_achieved_at: datetime | None
     game_scores: dict[str, GameScoreSummary] = field(default_factory=dict)
+    counted_game_ids: tuple[str, ...] = ()
+    track_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -148,17 +150,28 @@ def validate_raw_payload(
         elif spec.field_type == "integer":
             if type(value) is not int:
                 raise ScoreValidationError(f"字段 {key} 必须是整数")
+            try:
+                if not math.isfinite(float(value)):
+                    raise ScoreValidationError(f"字段 {key} 超出有限数值范围")
+            except OverflowError as exc:
+                raise ScoreValidationError(f"字段 {key} 超出有限数值范围") from exc
         elif spec.field_type == "number":
             if type(value) not in (int, float) or (
                 isinstance(value, float) and not math.isfinite(value)
             ):
                 raise ScoreValidationError(f"字段 {key} 必须是有限数值")
+            if type(value) is int:
+                try:
+                    float(value)
+                except OverflowError as exc:
+                    raise ScoreValidationError(f"字段 {key} 超出有限数值范围") from exc
         elif type(value) is not bool:
             raise ScoreValidationError(f"字段 {key} 必须是布尔值")
-        if spec.min_value is not None and value < spec.min_value:
-            raise ScoreValidationError(f"字段 {key} 小于下限 {spec.min_value}")
-        if spec.max_value is not None and value > spec.max_value:
-            raise ScoreValidationError(f"字段 {key} 大于上限 {spec.max_value}")
+        if spec.field_type in ("integer", "number"):
+            if spec.min_value is not None and value < spec.min_value:
+                raise ScoreValidationError(f"字段 {key} 小于下限 {spec.min_value}")
+            if spec.max_value is not None and value > spec.max_value:
+                raise ScoreValidationError(f"字段 {key} 大于上限 {spec.max_value}")
         validated[key] = value
     return validated
 
@@ -249,8 +262,11 @@ def compute_task_score(
         else:
             source_value = validated.get(component.source_field or "")
             if component.source_field not in validated:
-                raise ScoreValidationError(f"组件 {component.key} 缺少来源字段")
-            if component.kind == "lookup":
+                if component.default is not None:
+                    value = component.default
+                else:
+                    raise ScoreValidationError(f"组件 {component.key} 缺少来源字段")
+            elif component.kind == "lookup":
                 value = _lookup_value(component, source_value)
             elif component.kind == "range_table":
                 value = _range_value(
@@ -324,7 +340,7 @@ def check_quota_and_update_eligibility(
             raise ScoreValidationError("新成绩必须严格高于已有成绩")
 
     max_count = policy.max_count
-    if counts_toward_quota and policy.quota_mode != "unlimited":
+    if not is_override and counts_toward_quota and policy.quota_mode != "unlimited":
         if max_count is not None and used_quota_count >= max_count:
             raise QuotaExceededError("更新次数已用尽")
 
@@ -341,7 +357,10 @@ def check_quota_and_update_eligibility(
 
 
 def _timestamp(value: datetime | None) -> float | None:
-    return value.timestamp() if value is not None else None
+    if value is None:
+        return None
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return aware.timestamp()
 
 
 def _later(left: datetime | None, right: datetime | None) -> datetime | None:
@@ -390,8 +409,8 @@ def _record_matches_entry(
     if entry.selected_game_ids and record.game_id not in entry.selected_game_ids:
         return False
     if entry.track_id is not None:
-        if record.track_id is not None:
-            return record.track_id == entry.track_id
+        if record.track_id is not None and record.track_id != entry.track_id:
+            return False
         return _task_belongs_to_track(stage, entry.track_id, record.game_id, record.task_id)
     return True
 
@@ -649,6 +668,8 @@ def compute_participant_stage_summary(
         task_count=task_count,
         last_achieved_at=last_achieved_at,
         game_scores=game_scores,
+        counted_game_ids=tuple(summary.game_id for summary in selected_games),
+        track_id=entry.track_id,
     )
 
 
@@ -658,9 +679,9 @@ def _combine_summaries(
 ) -> dict[str, Any]:
     raw_sum: dict[str, float] = {}
     tie_sum: dict[str, float] = {}
-    task_scores: dict[tuple[str, str, str], ComputedTaskScore] = {}
-    task_achieved_at: dict[tuple[str, str, str], datetime | None] = {}
-    task_weights: dict[tuple[str, str, str], float] = {}
+    task_scores: dict[tuple[str, str | None, str, str], ComputedTaskScore] = {}
+    task_achieved_at: dict[tuple[str, str | None, str, str], datetime | None] = {}
+    task_weights: dict[tuple[str, str | None, str, str], float] = {}
     selected_games: list[str] = []
     game_points: dict[str, float] = {}
     total_points = 0.0
@@ -671,9 +692,16 @@ def _combine_summaries(
         _add_sums(raw_sum, summary.raw_sum)
         _add_sums(tie_sum, summary.tie_sum)
         last_achieved_at = _later(last_achieved_at, summary.last_achieved_at)
+        counted_ids = (
+            set(summary.counted_game_ids)
+            if summary.counted_game_ids
+            else set(summary.game_scores)
+        )
         for game_id, game_summary in summary.game_scores.items():
             if game_id not in selected_games:
                 selected_games.append(game_id)
+            if game_id not in counted_ids:
+                continue
             weight = (
                 rule_spec.get_game(game_id).weight
                 if stage.game_aggregation.mode == "weighted_sum"
@@ -684,7 +712,7 @@ def _combine_summaries(
                     game_points.get(game_id, 0.0) + game_summary.total_points * weight
                 )
             for score in game_summary.task_scores:
-                key = (summary.stage_id, game_id, score.task_id)
+                key = (summary.stage_id, summary.track_id, game_id, score.task_id)
                 task_scores[key] = score
                 task_achieved_at[key] = game_summary.task_achieved_at.get(score.task_id)
                 task_weights[key] = weight
@@ -818,7 +846,7 @@ def _team_summary(
         if aggregate["task_count"] > 0
     ]
     best_entries: dict[
-        tuple[str, str, str], tuple[ComputedTaskScore, datetime | None, float]
+        tuple[str, str | None, str, str], tuple[ComputedTaskScore, datetime | None, float]
     ] = {}
     for _, aggregate in sorted(active, key=lambda item: item[0]):
         task_times = aggregate.get("task_achieved_at", {})

@@ -1772,3 +1772,174 @@ class TestSummaryAndLeaderboard:
         # Assert: missing timestamp always sorts after present timestamp regardless of asc/desc
         assert [row.participant_id for row in asc_rows] == ["p_dated", "p_missing"]
         assert [row.participant_id for row in desc_rows] == ["p_dated", "p_missing"]
+
+    def test_should_handle_utc_naive_timestamps_cross_track_best_per_task_and_top_n_game_isolation(
+        self,
+    ) -> None:
+        from datetime import timezone
+
+        # Arrange: naive UTC 10:00 vs aware UTC 09:00 -> aware 09:00 must rank earlier even on non-UTC hosts
+        scoring = ScoringSpec(
+            components=[
+                ScoreComponentSpec(key="base", label="底分", kind="formula", expression="score")
+            ]
+        )
+        rule = RuleSpec(
+            games=[
+                GameSpec(game_id="g1", name="G1", input_fields=_fields(), scoring=scoring),
+                GameSpec(game_id="g2", name="G2", input_fields=_fields(), scoring=scoring),
+            ],
+            tracks=[
+                TrackSpec(track_id="track_a", name="赛道A"),
+                TrackSpec(track_id="track_b", name="赛道B"),
+            ],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="阶段",
+                    game_selection=GameSelectionSpec(min_games=1, max_games=2),
+                    game_aggregation=AggregationSpec(mode="top_n", top_n=1),
+                    track_pools={
+                        "track_a": {
+                            "g1": [TaskSpec(task_id="t1")],
+                            "g2": [TaskSpec(task_id="t2")],
+                        },
+                        "track_b": {
+                            "g1": [TaskSpec(task_id="t1")],
+                        },
+                    },
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="ind_time",
+                    title="个人时间榜",
+                    subject="participant",
+                    stage_ids=["s1"],
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "asc"},
+                    ],
+                ),
+                LeaderboardSpec(
+                    leaderboard_id="team_cross_track",
+                    title="跨赛道团队榜",
+                    subject="team",
+                    stage_ids=["s1"],
+                    track_id=None,
+                    team_aggregation=TeamAggregationSpec(mode="best_per_task"),
+                ),
+            ],
+        )
+        participants = [
+            ParticipantInfo("p_naive", "Naive10UTC", team_id="team_1"),
+            ParticipantInfo("p_aware", "Aware09UTC", team_id="team_1"),
+        ]
+        teams = [TeamInfo("team_1", "一队", member_ids=("p_naive", "p_aware"))]
+        entries = [
+            StageEntryInfo("p_naive", "s1", selected_game_ids=["g1", "g2"], team_id="team_1", track_id="track_a"),
+            StageEntryInfo("p_aware", "s1", selected_game_ids=["g1"], team_id="team_1", track_id="track_b"),
+        ]
+        records = [
+            # p_naive: g1=100 at 10:00 naive UTC, g2=50 (excluded by game_aggregation=top_n(1))
+            ScoreRecordInput(
+                "p_naive", "s1", "g1", "t1",
+                ComputedTaskScore("t1", "g1", {"base": 100.0}, 100.0),
+                achieved_at=datetime(2026, 5, 1, 10, 0),
+                track_id="track_a",
+            ),
+            ScoreRecordInput(
+                "p_naive", "s1", "g2", "t2",
+                ComputedTaskScore("t2", "g2", {"base": 50.0}, 50.0),
+                achieved_at=datetime(2026, 5, 1, 10, 5),
+                track_id="track_a",
+            ),
+            # p_aware: g1=100 at 09:00+00:00 on track_b (same task_id="t1" as track_a!)
+            ScoreRecordInput(
+                "p_aware", "s1", "g1", "t1",
+                ComputedTaskScore("t1", "g1", {"base": 100.0}, 100.0),
+                achieved_at=datetime(2026, 5, 1, 9, 0, tzinfo=timezone.utc),
+                track_id="track_b",
+            ),
+        ]
+
+        # Act
+        ind_rows = compute_leaderboard(rule, "ind_time", participants, teams, entries, records)
+        team_rows = compute_leaderboard(rule, "team_cross_track", participants, teams, entries, records)
+
+        # Assert 1: 09:00 UTC beats 10:00 naive UTC, and dropped g2 is excluded from game_points
+        assert [r.participant_id for r in ind_rows] == ["p_aware", "p_naive"]
+        assert ind_rows[1].game_points == {"g1": pytest.approx(100.0)}
+        # Assert 2: cross-track t1 scores don't collide (100 + 100 = 200) and dropped g2 (50) is NOT leaked
+        assert team_rows[0].total_points == pytest.approx(200.0)
+        assert team_rows[0].task_count == 2
+
+    def test_should_verify_track_pool_membership_optional_default_overflow_int_and_override_quota(
+        self,
+    ) -> None:
+        # Arrange 1: optional source_field with default + huge integer overflow check
+        opt_fields = [
+            InputFieldSpec(key="score", label="分数", field_type="integer", required=False),
+        ]
+        game = GameSpec(
+            game_id="g1",
+            name="G1",
+            input_fields=opt_fields,
+            scoring=ScoringSpec(
+                components=[
+                    ScoreComponentSpec(
+                        key="pt",
+                        label="分",
+                        kind="range_table",
+                        source_field="score",
+                        rules=[RangeRuleSpec(min=100, value=5.0)],
+                        default=1.0,
+                    )
+                ]
+            ),
+        )
+        rule = RuleSpec(
+            games=[game],
+            tracks=[
+                TrackSpec(track_id="track_a", name="A"),
+                TrackSpec(track_id="track_b", name="B"),
+            ],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="阶段",
+                    track_pools={
+                        "track_a": {"g1": [TaskSpec(task_id="t_a")]},
+                        "track_b": {"g1": [TaskSpec(task_id="t_b")]},
+                    },
+                )
+            ],
+        )
+
+        # Act & Assert 1: omitted optional field uses component.default; huge int raises ScoreValidationError
+        computed_default = compute_task_score({}, game, TaskSpec(task_id="t_a"))
+        assert computed_default.total_points == pytest.approx(1.0)
+        with pytest.raises(ScoreValidationError):
+            validate_raw_payload({"score": 10**309}, opt_fields)
+
+        # Act & Assert 2: record from track_a stamped with track_b is ignored cleanly (no crash)
+        entry_b = StageEntryInfo("p1", "s1", selected_game_ids=["g1"], track_id="track_b")
+        stale_record = ScoreRecordInput(
+            "p1", "s1", "g1", "t_a", raw_payload={"score": 100}, track_id="track_b"
+        )
+        summary = compute_participant_stage_summary(rule, "s1", entry_b, [stale_record])
+        assert summary.task_count == 0
+
+        # Act & Assert 3: override with override_counts_quota=True succeeds even when quota is exhausted
+        policy = SubmissionPolicySpec(quota_mode="all_submissions", max_count=1)
+        score = ComputedTaskScore("t_a", "g1", {"pt": 5.0}, 5.0)
+        override_check = check_quota_and_update_eligibility(
+            policy,
+            existing_score=score,
+            new_score=score,
+            used_quota_count=1,
+            is_override=True,
+            override_counts_quota=True,
+        )
+        assert override_check.action == "override"
+        assert override_check.counts_toward_quota is True

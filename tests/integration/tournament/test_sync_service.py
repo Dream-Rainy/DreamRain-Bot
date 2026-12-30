@@ -430,3 +430,171 @@ async def test_scheduler_skips_inactive_and_out_of_window_events_and_respects_in
     assert second == []
     assert len(third) == 1
     assert third[0].total_skipped == 1
+
+
+async def test_should_isolate_invalid_timezone_and_bad_cron_during_scheduled_sync(
+    harness: Harness,
+):
+    from sqlalchemy import update
+    from src.plugins.tournament.service.sync_service import SyncScheduler
+    from src.plugins.tournament.storage.models import TournamentEvent
+
+    now = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+    cron_rule = build_sync_rule(
+        policies={
+            "g1": sync_policy(
+                "mock",
+                auto_sync_enabled=True,
+                schedule_kind="cron",
+                cron_expr="0 * * * *",
+            )
+        }
+    )
+    bad_event = await create_event(harness, slug="sched-bad-tz", rule=cron_rule)
+    good_rule = build_sync_rule(
+        policies={
+            "g1": sync_policy(
+                "mock",
+                auto_sync_enabled=True,
+                schedule_kind="interval",
+                interval_minutes=5,
+            )
+        }
+    )
+    good_event = await create_event(harness, slug="sched-good", rule=good_rule)
+
+    # Corrupt bad_event's persisted timezone directly in DB (simulating legacy bad row)
+    async with harness.sessions() as session:
+        await session.execute(
+            update(TournamentEvent)
+            .where(TournamentEvent.id == bad_event.id)
+            .values(timezone="Invalid/Zone")
+        )
+        await session.commit()
+
+    participant = await register_and_select(harness, good_event, games=("g1",))
+    register_score_provider(
+        MockScoreProvider(
+            "mock",
+            candidates=(candidate(participant.id, external_record_id="rec-good"),),
+        )
+    )
+    scheduler = SyncScheduler(
+        session_factory=harness.sessions,
+        sync_service=make_sync(harness),
+        poll_interval_seconds=60,
+    )
+
+    # Act: bad_event must NOT abort good_event's scheduled sync
+    summaries = await scheduler.run_due_once(now=now)
+
+    # Assert
+    assert len(summaries) == 1
+    assert summaries[0].tournament_id == good_event.id
+    assert summaries[0].total_applied == 1
+
+
+async def test_should_deduplicate_concurrent_sync_submissions_with_same_external_record_id(
+    app, tmp_path, monkeypatch
+):
+    import asyncio
+    import nonebot
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.tournament.service import (
+        ActorContext,
+        ParticipantService,
+        PermissionService,
+        ScoringService,
+        SyncService,
+        TournamentService,
+    )
+    from src.plugins.tournament.storage import TOURNAMENT_TABLES
+    from src.plugins.tournament.storage.models import TournamentScoreLog
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    Model = nonebot.require("nonebot_plugin_orm").Model
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'concurrent_sync_dedup.db'}"
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Model.metadata.create_all, tables=TOURNAMENT_TABLES)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        manager = PermissionManager()
+        monkeypatch.setattr(PermissionManager, "_persist_to_disk", lambda self: None)
+        manager.grant_capability("tournament.admin", 1001)
+        permissions = PermissionService(lambda: manager)
+        tournaments = TournamentService(sessions, permissions)
+        participants = ParticipantService(sessions, permissions)
+        scoring = ScoringService(sessions, permissions)
+        sync = SyncService(sessions, permissions, scoring)
+        admin = ActorContext(user_id="1001")
+
+        rule = build_sync_rule(
+            quota_mode="all_submissions",
+            max_count=2,
+            policies={"g1": sync_policy("mock")},
+        )
+        event = await tournaments.create_tournament(
+            admin, slug="sync-dedup", name="并发去重赛", rule_spec=rule
+        )
+        event = await tournaments.update_meta(
+            admin, event.id, expected_version=event.rule_version, status="active"
+        )
+        p = await participants.register_participant(admin, event.id, display_name="同步选手")
+        await participants.set_stage_selection(
+            admin, event.id, "qual", participant_id=p.id, selected_games=["g1"]
+        )
+        register_score_provider(
+            MockScoreProvider(
+                "mock",
+                candidates=(candidate(p.id, external_record_id="ext-dup-1"),),
+            )
+        )
+
+        # Force both concurrent apply_sync runs to finish pre-check before either submits
+        original_precheck = SyncService._has_external_record_log
+        entered = 0
+        both_checked = asyncio.Event()
+
+        async def synced_precheck(self, loaded, cand):
+            nonlocal entered
+            res = await original_precheck(self, loaded, cand)
+            entered += 1
+            if entered >= 2:
+                both_checked.set()
+            else:
+                try:
+                    await asyncio.wait_for(both_checked.wait(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    pass
+            return res
+
+        monkeypatch.setattr(SyncService, "_has_external_record_log", synced_precheck)
+
+        # Act: two concurrent apply_sync calls for the exact same external_record_id
+        s1, s2 = await asyncio.gather(
+            sync.apply_sync(admin, event.id, "qual"),
+            sync.apply_sync(admin, event.id, "qual"),
+        )
+
+        # Assert: only 1 applied, the other skipped_duplicate, and only 1 quota log written
+        assert s1.total_applied + s2.total_applied == 1
+        outcomes = [s1.games[0].decisions[0].outcome, s2.games[0].decisions[0].outcome]
+        assert sorted(outcomes) == ["applied", "skipped_duplicate"]
+        async with sessions() as session:
+            logs = (
+                await session.execute(
+                    select(TournamentScoreLog).where(
+                        TournamentScoreLog.tournament_id == event.id,
+                        TournamentScoreLog.counts_toward_quota.is_(True),
+                    )
+                )
+            ).scalars().all()
+        assert len(logs) == 1
+    finally:
+        await engine.dispose()

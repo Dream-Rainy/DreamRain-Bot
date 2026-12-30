@@ -35,8 +35,18 @@ class TournamentRepository:
     async def add_event(self, event: TournamentEvent) -> TournamentEvent:
         return await self._add(event)
 
-    async def get_event(self, tournament_id: int) -> TournamentEvent | None:
-        return await self.session.get(TournamentEvent, tournament_id)
+    async def get_event(
+        self, tournament_id: int, *, for_update: bool = False
+    ) -> TournamentEvent | None:
+        if not for_update:
+            return await self.session.get(TournamentEvent, tournament_id)
+        statement = (
+            select(TournamentEvent)
+            .where(TournamentEvent.id == tournament_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return (await self.session.execute(statement)).scalar_one_or_none()
 
     async def get_event_by_slug(self, slug: str) -> TournamentEvent | None:
         return (

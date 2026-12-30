@@ -48,9 +48,10 @@ export const VISIBILITY_OPTIONS: LabeledOption[] = [
 
 export const ROLE_PRESET_LABELS: Record<string, string> = {
   owner: "赛事所有者（全部权限）",
-  co_admin: "联合管理员（规则/选手/录分/同步）",
-  referee: "裁判（选手/录分/强改）",
+  co_admin: "联合管理员（选手/录分/强改/同步）",
+  referee: "裁判（选手/录分）",
   scorer: "录分员（仅录分与预览）",
+  custom: "自定义权限",
 };
 
 export const TOURNAMENT_PERM_META: Record<
@@ -92,6 +93,7 @@ export const SCORE_LOG_ACTION_META: Record<
   string,
   { label: string; color: string }
 > = {
+  create: { label: "首次提交", color: "blue" },
   submit: { label: "首次提交", color: "blue" },
   update: { label: "更新成绩", color: "cyan" },
   override: { label: "管理员强改", color: "orange" },
@@ -138,8 +140,8 @@ export const COMPONENT_KIND_OPTIONS: LabeledOption[] = [
   },
   {
     value: "linear",
-    label: "线性换算（加偏移乘系数）",
-    description: "按 (原值 + 偏移量) × 系数 线性转换，可选上下限截断与小数位",
+    label: "线性换算（乘系数加偏移）",
+    description: "按 原值 × 系数 + 偏移量 线性转换，可选上下限截断与小数位",
   },
   {
     value: "formula",

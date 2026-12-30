@@ -752,6 +752,8 @@ _USER_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 def _mention_target(token: _Token) -> str | None:
     if token.mention is not None:
+        if token.mention == "all":
+            raise InvalidStateError("每次只能 @ 一名成员，不能 @ 全体成员")
         return token.mention
     text = token.text
     if text in {"-", "无", "offline"}:
@@ -1034,7 +1036,7 @@ async def _handle_me(
             task_id=score.task_id,
             raw_payload=score.raw_payload,
             achieved_at=score.achieved_at,
-            track_id=detail.track_id,
+            track_id=None,
             is_voided=score.status != "active",
         )
         for score in detail.scores
@@ -1051,9 +1053,11 @@ async def _handle_me(
         )
     policy = stage.submission_policy
     remaining_updates = (
-        None
-        if policy.quota_mode == "unlimited" or policy.max_count is None
-        else max(0, policy.max_count - used_updates)
+        max(0, policy.max_count - used_updates)
+        if policy.quota_mode != "unlimited"
+        and policy.quota_scope == "participant_total"
+        and policy.max_count is not None
+        else None
     )
     return render_participant_me(
         tournament,
@@ -1456,12 +1460,32 @@ async def _dispatch(
             for value in (track.track_id, track.name)
         }
         display_name = rest[1].text
-        remaining = rest[2:]
+        oob_mentions = _extract_oob_mentions(bot, event, tokens)
+        after_name = rest[2:]
+        inline_mentions = [
+            token.mention for token in after_name if token.mention is not None
+        ]
+        all_mentions = list(dict.fromkeys([*inline_mentions, *oob_mentions]))
+        if len(all_mentions) > 1 or "all" in all_mentions:
+            raise InvalidStateError("每次只能 @ 一名成员，不能 @ 全体成员")
         user_id: str | None = None
-        if remaining and remaining[0].text in {"-", "无", "offline"}:
-            remaining.pop(0)
-        elif remaining and _is_register_user_token(remaining[0], known_tracks, len(remaining)):
-            user_id = await _resolve_mention_target(bot, event, remaining.pop(0))
+        if all_mentions:
+            user_id = await _resolve_mention_target(
+                bot, event, _Token(all_mentions[0], mention=all_mentions[0])
+            )
+            remaining = [
+                token
+                for token in after_name
+                if token.mention is None and not token.text.startswith("@")
+            ]
+        else:
+            remaining = list(after_name)
+            if remaining and remaining[0].text in {"-", "无", "offline"}:
+                remaining.pop(0)
+            elif remaining and _is_register_user_token(
+                remaining[0], known_tracks, len(remaining)
+            ):
+                user_id = await _resolve_mention_target(bot, event, remaining.pop(0))
         track_id = remaining[0].text if remaining else None
         if len(remaining) > 1:
             raise InvalidStateError("register 参数过多")
@@ -1487,22 +1511,36 @@ async def _dispatch(
 
     if subcommand == "bind":
         oob_mentions = _extract_oob_mentions(bot, event, tokens)
-        if len(rest) < 2 or (len(rest) < 3 and not oob_mentions):
+        if len(rest) < 2:
             raise InvalidStateError("用法：/tour bind <赛事> <选手ID或昵称> <@|QQ/OpenID/UUID>")
         tournament = await _resolve_tournament(runtime, actor, rest[0].text)
         await _require_perm(
             runtime, actor, tournament.id, TournamentPerm.MANAGE_PARTICIPANTS
         )
-        if len(rest) == 2:
-            if len(oob_mentions) > 1 or "all" in oob_mentions:
-                raise InvalidStateError("每次只能 @ 一名成员，不能 @ 全体成员")
+        after_tournament = rest[1:]
+        inline_mentions = [
+            token.mention for token in after_tournament if token.mention is not None
+        ]
+        all_mentions = list(dict.fromkeys([*inline_mentions, *oob_mentions]))
+        if len(all_mentions) > 1 or "all" in all_mentions:
+            raise InvalidStateError("每次只能 @ 一名成员，不能 @ 全体成员")
+        if all_mentions:
+            non_mention = [
+                token
+                for token in after_tournament
+                if token.mention is None and not token.text.startswith("@")
+            ]
+            if not non_mention:
+                raise InvalidStateError("用法：/tour bind <赛事> <选手ID或昵称> <@|QQ/OpenID/UUID>")
             participant = await _resolve_participant(
-                runtime, tournament.id, rest[1].text
+                runtime, tournament.id, non_mention[0].text
             )
             user_id = await _resolve_mention_target(
-                bot, event, _Token(oob_mentions[0], mention=oob_mentions[0])
+                bot, event, _Token(all_mentions[0], mention=all_mentions[0])
             )
         else:
+            if len(rest) < 3:
+                raise InvalidStateError("用法：/tour bind <赛事> <选手ID或昵称> <@|QQ/OpenID/UUID>")
             participant = await _resolve_participant(
                 runtime, tournament.id, rest[1].text
             )

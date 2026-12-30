@@ -735,6 +735,7 @@ async def _participants(actor: ActorContext, query, body) -> dict[str, Any]:
         {
             TournamentPerm.MANAGE_PARTICIPANTS,
             TournamentPerm.SUBMIT_SCORE,
+            TournamentPerm.OVERRIDE_SCORE,
             TournamentPerm.MANAGE_EVENT,
         },
     )
@@ -766,9 +767,11 @@ async def _participants(actor: ActorContext, query, body) -> dict[str, Any]:
             )
             policy = stage.submission_policy
             remaining_updates = (
-                None
-                if policy.quota_mode == "unlimited" or policy.max_count is None
-                else max(0, policy.max_count - used_updates)
+                max(0, policy.max_count - used_updates)
+                if policy.quota_mode != "unlimited"
+                and policy.quota_scope == "participant_total"
+                and policy.max_count is not None
+                else None
             )
             rows.append(
                 {
@@ -835,6 +838,15 @@ async def _participant_upsert(actor: ActorContext, query, body) -> dict[str, Any
         participant = await runtime.participants.update_participant(
             actor, tournament_id, participant_id, **update
         )
+        if "user_id" in body:
+            participant = await runtime.participants.bind_participant_identity(
+                actor,
+                tournament_id,
+                participant_id,
+                user_id=_optional_text(body, "user_id", limit=64),
+                platform=_optional_text(body, "platform", limit=32)
+                or participant.platform,
+            )
     else:
         participant = await runtime.participants.register_participant(
             actor,

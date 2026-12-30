@@ -343,3 +343,59 @@ class TestTaskAndRuleValidation:
 
         # Assert
         assert True
+
+    def test_should_reject_invalid_bounds_mixed_tz_nan_sort_keys_source_type_and_bad_cron(
+        self,
+    ) -> None:
+        from datetime import timezone
+
+        # 1. min_value / max_value forbidden on enum and boolean fields
+        with pytest.raises(ValidationError):
+            InputFieldSpec(key="grade", label="评级", field_type="enum", options=["S", "A"], min_value=0)
+        with pytest.raises(ValidationError):
+            InputFieldSpec(key="fc", label="全连", field_type="boolean", max_value=1)
+
+        # 2. Mixed naive/aware datetimes in StageSpec: valid range succeeds, reversed raises ValidationError (not TypeError)
+        valid_stage = _stage().model_dump()
+        valid_stage["start_time"] = datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc)
+        valid_stage["end_time"] = datetime(2026, 5, 2, 0, 0)
+        assert StageSpec.model_validate(valid_stage).stage_id == "qualifier"
+
+        reversed_stage = _stage().model_dump()
+        reversed_stage["start_time"] = datetime(2026, 5, 2, 0, 0, tzinfo=timezone.utc)
+        reversed_stage["end_time"] = datetime(2026, 5, 1, 0, 0)
+        with pytest.raises(ValidationError):
+            StageSpec.model_validate(reversed_stage)
+
+        # 3. Non-finite floats rejected by _RuleModel
+        nan_rule = _rule().model_dump()
+        nan_rule["games"][0]["weight"] = float("nan")
+        with pytest.raises(ValidationError):
+            RuleSpec.model_validate(nan_rule)
+
+        # 4. Unknown or empty-suffix sort_keys rejected
+        for bad_field in ("points", "raw_sum.", "tie_sum."):
+            bad_sort = _rule().model_dump()
+            bad_sort["leaderboards"][0]["sort_keys"] = [{"field": bad_field, "order": "desc"}]
+            with pytest.raises(ValidationError):
+                RuleSpec.model_validate(bad_sort)
+
+        # 5. linear / range_table pointing at enum field rejected
+        bad_source = _rule().model_dump()
+        bad_source["games"][0]["scoring"]["components"] = [
+            {
+                "key": "lin",
+                "label": "线性",
+                "kind": "linear",
+                "source_field": "difficulty",
+                "factor": 1.0,
+            }
+        ]
+        with pytest.raises(ValidationError):
+            RuleSpec.model_validate(bad_source)
+
+        # 6. Invalid cron expression or auto_sync_enabled without schedule_kind rejected
+        with pytest.raises(ValidationError):
+            SyncPolicySpec(provider_id="mock", auto_sync_enabled=True, schedule_kind="cron", cron_expr="99 * * * *")
+        with pytest.raises(ValidationError):
+            SyncPolicySpec(provider_id="mock", auto_sync_enabled=True, schedule_kind=None)

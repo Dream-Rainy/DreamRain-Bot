@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..domain import (
+    DuplicateSubmissionError,
     InvalidStateError,
     RecordLockedError,
     RuleSpec,
@@ -610,6 +611,8 @@ class SyncService:
                 skip_permission_check=skip_permission_check,
                 required_perm=TournamentPerm.SYNC_SCORE,
             )
+        except DuplicateSubmissionError:
+            return self._duplicate_decision(candidate)
         except RecordLockedError as exc:
             return SyncCandidateDecision(
                 **base, outcome="skipped_locked", reason=exc.message
@@ -728,12 +731,23 @@ class SyncScheduler:
                         if get_score_provider(policy.provider_id) is None:
                             continue
                         key = (event.id, stage.stage_id, game_id)
-                        if not is_policy_due(
-                            policy,
-                            now=current,
-                            last_run_at=self._last_run_at.get(key),
-                            tz_name=timezone_name,
-                        ):
+                        try:
+                            due = is_policy_due(
+                                policy,
+                                now=current,
+                                last_run_at=self._last_run_at.get(key),
+                                tz_name=timezone_name,
+                            )
+                        except (TournamentError, ZoneInfoNotFoundError, ValueError) as exc:
+                            logger.warning(
+                                "tournament sync skipped invalid schedule for %s/%s/%s: %s",
+                                event.id,
+                                stage.stage_id,
+                                game_id,
+                                exc,
+                            )
+                            continue
+                        if not due:
                             continue
                         plans.append(key)
 

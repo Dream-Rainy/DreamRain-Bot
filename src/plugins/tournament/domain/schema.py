@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -9,10 +9,55 @@ from .errors import RuleValidationError
 from .formula import validate_formula
 
 KEY_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
+_VALID_SORT_SCALARS = frozenset(
+    {"total_points", "task_count", "display_name", "last_achieved_at"}
+)
+
+
+def _validate_cron_field(field: str, minimum: int, maximum: int) -> None:
+    field = field.strip()
+    if not field:
+        raise ValueError("cron 字段不能为空")
+    for raw_part in field.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"cron 字段包含空项: {field}")
+        step = 1
+        base = part
+        if "/" in part:
+            base, step_text = part.split("/", 1)
+            if not step_text.isdigit() or int(step_text) <= 0:
+                raise ValueError(f"cron 步长非法: {part}")
+            step = int(step_text)
+        if base == "*":
+            start, end = minimum, maximum
+        elif "-" in base:
+            start_text, end_text = base.split("-", 1)
+            if not start_text.isdigit() or not end_text.isdigit():
+                raise ValueError(f"cron 范围非法: {part}")
+            start, end = int(start_text), int(end_text)
+        else:
+            if not base.isdigit():
+                raise ValueError(f"cron 数值非法: {part}")
+            start = int(base)
+            end = maximum if step > 1 else start
+        if start < minimum or end > maximum or start > end:
+            raise ValueError(f"cron 数值超出范围 [{minimum}, {maximum}]: {part}")
+
+
+def _validate_cron_expression(expr: str) -> None:
+    parts = expr.split()
+    if len(parts) != 5:
+        raise ValueError("cron 表达式必须包含 5 个字段")
+    _validate_cron_field(parts[0], 0, 59)
+    _validate_cron_field(parts[1], 0, 23)
+    _validate_cron_field(parts[2], 1, 31)
+    _validate_cron_field(parts[3], 1, 12)
+    _validate_cron_field(parts[4], 0, 7)
 
 
 class _RuleModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class InputFieldSpec(_RuleModel):
@@ -31,6 +76,9 @@ class InputFieldSpec(_RuleModel):
                 raise ValueError("枚举字段必须提供非空 options")
             if len(set(self.options)) != len(self.options):
                 raise ValueError("枚举字段 options 不能重复")
+        if self.field_type in ("enum", "boolean"):
+            if self.min_value is not None or self.max_value is not None:
+                raise ValueError(f"{self.field_type} 字段不支持 min_value/max_value 边界")
         if self.min_value is not None and self.max_value is not None:
             if self.min_value > self.max_value:
                 raise ValueError("min_value 不能大于 max_value")
@@ -180,14 +228,18 @@ class SyncPolicySpec(_RuleModel):
 
     @model_validator(mode="after")
     def _validate_sync(self) -> SyncPolicySpec:
-        if self.auto_sync_enabled and not self.provider_id:
-            raise ValueError("启用自动同步时必须提供 provider_id")
+        if self.auto_sync_enabled:
+            if not self.provider_id:
+                raise ValueError("启用自动同步时必须提供 provider_id")
+            if self.schedule_kind is None:
+                raise ValueError("启用自动同步时必须提供 schedule_kind")
         if self.schedule_kind == "interval":
             if self.interval_minutes is None or self.interval_minutes < 5:
                 raise ValueError("interval 调度必须提供 interval_minutes >= 5")
         elif self.schedule_kind == "cron":
             if not self.cron_expr or not self.cron_expr.strip():
                 raise ValueError("cron 调度必须提供非空 cron_expr")
+            _validate_cron_expression(self.cron_expr)
         return self
 
 
@@ -220,7 +272,17 @@ class StageSpec(_RuleModel):
     @model_validator(mode="after")
     def _validate_time_window(self) -> StageSpec:
         if self.start_time is not None and self.end_time is not None:
-            if self.start_time >= self.end_time:
+            start = (
+                self.start_time
+                if self.start_time.tzinfo is not None
+                else self.start_time.replace(tzinfo=timezone.utc)
+            )
+            end = (
+                self.end_time
+                if self.end_time.tzinfo is not None
+                else self.end_time.replace(tzinfo=timezone.utc)
+            )
+            if start >= end:
                 raise ValueError("start_time 必须早于 end_time")
         return self
 
@@ -294,13 +356,21 @@ def _validate_scoring(
     fields: list[InputFieldSpec],
     label: str,
 ) -> None:
-    field_keys = {field.key for field in fields}
+    fields_by_key = {field.key: field for field in fields}
     raw_vars = _raw_formula_vars(fields)
     component_keys: set[str] = set()
     for component in scoring.components:
         if component.kind != "formula":
-            if component.source_field not in field_keys:
+            source_spec = fields_by_key.get(component.source_field or "")
+            if source_spec is None:
                 raise ValueError(f"{label} 组件的 source_field 不存在: {component.source_field}")
+            if component.kind in ("linear", "range_table") and source_spec.field_type not in (
+                "number",
+                "integer",
+            ):
+                raise ValueError(
+                    f"{label} 的 {component.kind} 组件 {component.key} 只能引用数值型字段: {source_spec.key}"
+                )
         else:
             try:
                 validate_formula(component.expression or "", raw_vars | component_keys)
@@ -406,6 +476,17 @@ class RuleSpec(_RuleModel):
                 raise ValueError(
                     f"榜单 {leaderboard.leaderboard_id} 引用了不存在的赛道: {leaderboard.track_id}"
                 )
+            for sort_key in leaderboard.sort_keys:
+                field_name = sort_key.field
+                valid_sort = (
+                    field_name in _VALID_SORT_SCALARS
+                    or (field_name.startswith("raw_sum.") and len(field_name) > len("raw_sum."))
+                    or (field_name.startswith("tie_sum.") and len(field_name) > len("tie_sum."))
+                )
+                if not valid_sort:
+                    raise ValueError(
+                        f"榜单 {leaderboard.leaderboard_id} 包含不支持的排序字段: {field_name}"
+                    )
             aggregation = leaderboard.team_aggregation
             if leaderboard.subject == "team" and aggregation is not None:
                 if aggregation.mode == "formula":

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nonebot_plugin_orm import get_session
@@ -189,12 +190,16 @@ class ParticipantService:
         participant: TournamentParticipant,
         stage_id: str,
         track_id: str | None = None,
+        *,
+        for_update: bool = False,
     ) -> TournamentStageEntry:
         try:
             rule.get_stage(stage_id)
         except KeyError as exc:
             raise InvalidStateError(f"阶段不存在: {stage_id}") from exc
-        existing = await repo.get_stage_entry(event.id, stage_id, participant.id)
+        existing = await repo.get_stage_entry(
+            event.id, stage_id, participant.id, for_update=for_update
+        )
         if existing is not None:
             return existing
 
@@ -214,7 +219,16 @@ class ParticipantService:
             selection_locked=False,
             advancement_status="active",
         )
-        return await repo.add_stage_entry(entry)
+        try:
+            async with repo.session.begin_nested():
+                return await repo.add_stage_entry(entry)
+        except IntegrityError:
+            found = await repo.get_stage_entry(
+                event.id, stage_id, participant.id, for_update=for_update
+            )
+            if found is not None:
+                return found
+            raise
 
     async def _create_participant(
         self,
@@ -295,19 +309,23 @@ class ParticipantService:
             if event.status == "archived":
                 raise InvalidStateError("赛事已归档，不能新增选手")
             rule = _parse_rule(event.rule_spec)
-            participant = await self._create_participant(
-                repo,
-                event,
-                rule,
-                display_name=display_name,
-                user_id=user_id,
-                platform=platform,
-                external_code=external_code,
-                track_id=track_id,
-                team_id=team_id,
-                created_by=actor.user_id,
-            )
-            await session.commit()
+            try:
+                participant = await self._create_participant(
+                    repo,
+                    event,
+                    rule,
+                    display_name=display_name,
+                    user_id=user_id,
+                    platform=platform,
+                    external_code=external_code,
+                    track_id=track_id,
+                    team_id=team_id,
+                    created_by=actor.user_id,
+                )
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ParticipantError("该平台账号或外部编号已被占用") from exc
             await session.refresh(participant)
             return participant
 
@@ -424,28 +442,42 @@ class ParticipantService:
         stage_id: str | None = None,
     ) -> TournamentParticipant:
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             await self._require_view(session, actor, event)
             if event.status not in {"registration", "active"}:
                 raise InvalidStateError("当前赛事未开放切换赛道")
             rule = _parse_rule(event.rule_spec)
-            repo = TournamentRepository(session)
             participant = await self._load_self_participant(repo, event, actor)
             if participant.status != "active":
                 raise ParticipantError("当前未处于有效参赛状态，无法切换赛道")
             resolved_track = self._resolve_track_id(rule, track_id)
             if stage_id is not None:
                 try:
-                    target_stages = [rule.get_stage(stage_id)]
+                    target_stage = rule.get_stage(stage_id)
                 except KeyError as exc:
                     raise InvalidStateError(f"阶段不存在: {stage_id}") from exc
+                if target_stage.status == "frozen":
+                    raise InvalidStateError("该阶段已冻结，无法切换赛道")
+                target_stages = [target_stage]
             else:
-                target_stages = list(rule.stages)
+                target_stages = [
+                    stage for stage in rule.stages if stage.status != "frozen"
+                ]
+                if not target_stages:
+                    raise InvalidStateError("当前所有阶段均已冻结，无法切换赛道")
 
             entries: list[tuple[Any, TournamentStageEntry]] = []
             for stage in target_stages:
                 entry = await self._ensure_stage_entry(
-                    repo, event, rule, participant, stage.stage_id, resolved_track
+                    repo,
+                    event,
+                    rule,
+                    participant,
+                    stage.stage_id,
+                    resolved_track,
+                    for_update=True,
                 )
                 if (
                     entry.selection_locked
@@ -495,7 +527,11 @@ class ParticipantService:
                 participant.platform = platform
             participant.user_id = user_id
             participant.updated_at = _now()
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ParticipantError("该平台账号已绑定其他选手") from exc
             await session.refresh(participant)
             return participant
 
@@ -596,6 +632,7 @@ class ParticipantService:
             1
             for participant in participants
             if participant.team_id == team_id
+            and participant.status == "active"
             and participant.id != exclude_participant_id
         )
 
@@ -628,8 +665,12 @@ class ParticipantService:
                 meta={},
                 created_by=actor.user_id,
             )
-            await repo.add_team(team)
-            await session.commit()
+            try:
+                await repo.add_team(team)
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ParticipantError(f"队伍短码已存在: {code}") from exc
             await session.refresh(team)
             return team
 
@@ -689,6 +730,7 @@ class ParticipantService:
             if participant is None or participant.tournament_id != tournament_id:
                 raise ParticipantError("选手不存在")
             if team_id is not None:
+                self._require_team_mode(rule)
                 team = await repo.get_team(team_id, for_update=True)
                 if team is None or team.tournament_id != tournament_id:
                     raise ParticipantError("队伍不存在")
@@ -717,12 +759,16 @@ class ParticipantService:
         async with self._session_factory() as session:
             event = await self._load_event(session, tournament_id)
             await self._require_view(session, actor, event)
+            if event.status not in {"registration", "active"}:
+                raise InvalidStateError("当前赛事未开放自行组队")
             rule = _parse_rule(event.rule_spec)
             if not rule.participation.self_team_manage:
                 raise PermissionDeniedError("当前赛事不允许自行组队")
             self._require_team_mode(rule)
             repo = TournamentRepository(session)
             participant = await self._load_self_participant(repo, event, actor)
+            if participant.status != "active":
+                raise ParticipantError("当前未处于有效参赛状态，无法创建队伍")
             if participant.team_id is not None:
                 raise ParticipantError("已加入队伍，不能重复创建")
             if not code.strip() or not name.strip():
@@ -737,10 +783,14 @@ class ParticipantService:
                 meta={},
                 created_by=actor.user_id,
             )
-            await repo.add_team(team)
-            participant.team_id = team.id
-            participant.updated_at = _now()
-            await session.commit()
+            try:
+                await repo.add_team(team)
+                participant.team_id = team.id
+                participant.updated_at = _now()
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ParticipantError(f"队伍短码已存在: {code}") from exc
             await session.refresh(team)
             return team
 
@@ -755,11 +805,15 @@ class ParticipantService:
             await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             await self._require_view(session, actor, event)
+            if event.status not in {"registration", "active"}:
+                raise InvalidStateError("当前赛事未开放加入队伍")
             rule = _parse_rule(event.rule_spec)
             if not rule.participation.self_team_manage:
                 raise PermissionDeniedError("当前赛事不允许自行组队")
             self._require_team_mode(rule)
             participant = await self._load_self_participant(repo, event, actor)
+            if participant.status != "active":
+                raise ParticipantError("当前未处于有效参赛状态，无法加入队伍")
             if participant.team_id is not None:
                 raise ParticipantError("已加入队伍")
             team = await repo.get_team(team_id, for_update=True)
@@ -782,12 +836,16 @@ class ParticipantService:
         async with self._session_factory() as session:
             event = await self._load_event(session, tournament_id)
             await self._require_view(session, actor, event)
+            if event.status not in {"registration", "active"}:
+                raise InvalidStateError("当前赛事未开放退出队伍")
             rule = _parse_rule(event.rule_spec)
             if not rule.participation.self_team_manage:
                 raise PermissionDeniedError("当前赛事不允许自行组队")
             self._require_team_mode(rule)
             repo = TournamentRepository(session)
             participant = await self._load_self_participant(repo, event, actor)
+            if participant.status != "active":
+                raise ParticipantError("当前未处于有效参赛状态，无法退出队伍")
             if participant.team_id is None:
                 return participant
             team = await repo.get_team(participant.team_id)
@@ -857,17 +915,25 @@ class ParticipantService:
         async with self._session_factory() as session:
             if not await self._permissions.is_context_allowed(actor):
                 raise PermissionDeniedError("无权操作该赛事")
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             rule = _parse_rule(event.rule_spec)
             try:
                 stage = rule.get_stage(stage_id)
             except KeyError as exc:
                 raise InvalidStateError(f"阶段不存在: {stage_id}") from exc
-            repo = TournamentRepository(session)
             member_perms = await self._permissions.get_member_permissions(
                 session, actor, tournament_id
             )
             is_staff = TournamentPerm.MANAGE_PARTICIPANTS in member_perms
+            if not is_staff:
+                if not self._permissions.can_view_tournament(event, actor, member_perms):
+                    raise PermissionDeniedError("无权查看该赛事")
+                if event.status not in {"registration", "active"}:
+                    raise InvalidStateError("当前赛事未开放选报游戏")
+                if stage.status == "frozen":
+                    raise InvalidStateError("该阶段已冻结，无法修改选报")
             if participant_id is None:
                 participant = await self._load_self_participant(repo, event, actor)
             else:
@@ -879,11 +945,13 @@ class ParticipantService:
                 or not actor.matches_user(participant.user_id)
             ):
                 raise PermissionDeniedError("只能修改自己的选报")
-            if force_unlock and not is_staff:
-                raise PermissionDeniedError("只有赛事工作人员可以强制解锁选报")
+            if not is_staff and participant.status != "active":
+                raise ParticipantError("当前未处于有效参赛状态，无法选报游戏")
+            if (force_unlock or lock is not None) and not is_staff:
+                raise PermissionDeniedError("只有赛事工作人员可以修改选报锁定状态")
 
             entry = await self._ensure_stage_entry(
-                repo, event, rule, participant, stage_id, track_id
+                repo, event, rule, participant, stage_id, track_id, for_update=True
             )
             if entry.selection_locked and not stage.game_selection.allow_change_after_submit:
                 if is_staff and force_unlock:
@@ -931,17 +999,25 @@ class ParticipantService:
         async with self._session_factory() as session:
             if not await self._permissions.is_context_allowed(actor):
                 raise PermissionDeniedError("无权操作该赛事")
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             rule = _parse_rule(event.rule_spec)
             try:
                 stage = rule.get_stage(stage_id)
             except KeyError as exc:
                 raise InvalidStateError(f"阶段不存在: {stage_id}") from exc
-            repo = TournamentRepository(session)
             member_perms = await self._permissions.get_member_permissions(
                 session, actor, tournament_id
             )
             is_staff = TournamentPerm.MANAGE_PARTICIPANTS in member_perms
+            if not is_staff:
+                if not self._permissions.can_view_tournament(event, actor, member_perms):
+                    raise PermissionDeniedError("无权查看该赛事")
+                if event.status not in {"registration", "active"}:
+                    raise InvalidStateError("当前赛事未开放选报游戏")
+                if stage.status == "frozen":
+                    raise InvalidStateError("该阶段已冻结，无法修改选报")
             if participant_id is None:
                 participant = await self._load_self_participant(repo, event, actor)
             else:
@@ -959,7 +1035,7 @@ class ParticipantService:
                 raise PermissionDeniedError("只有赛事工作人员可以强制解锁选报")
 
             entry = await self._ensure_stage_entry(
-                repo, event, rule, participant, stage_id
+                repo, event, rule, participant, stage_id, for_update=True
             )
             if entry.selection_locked and not stage.game_selection.allow_change_after_submit:
                 if is_staff and force_unlock:

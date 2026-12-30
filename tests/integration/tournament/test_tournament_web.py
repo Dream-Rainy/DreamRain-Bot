@@ -921,3 +921,52 @@ async def test_should_revoke_creator_access_after_member_removal_and_reject_idor
     assert void_probe.status_code == 403
     assert test_rule_probe.status_code == 403
 
+
+async def test_should_allow_override_only_member_to_list_participants_and_bind_user_id_on_upsert(
+    console,
+):
+    # Arrange: create an offline participant and grant user 2002 ONLY override_score permission
+    console.login(1001)
+    created = await console.client.post(
+        "/manage/api/tournament/participant-upsert",
+        json={"id": console.seeded.id, "display_name": "待编辑选手"},
+    )
+    assert created.status_code == 200
+    pid = created.json()["id"]
+
+    granted = await console.client.post(
+        "/manage/api/tournament/member-upsert",
+        json={
+            "id": console.seeded.id,
+            "user_id": "2002",
+            "role_preset": "custom",
+            "permissions": ["override_score"],
+        },
+    )
+    assert granted.status_code == 200
+
+    # Act 1: override_score-only user loads participants list for Scoring & Audit tab
+    console.login(2002)
+    parts_resp = await console.client.get(
+        "/manage/api/tournament/participants",
+        params={"id": console.seeded.id, "stage": "qual"},
+    )
+
+    # Act 2: staff edits existing participant and passes user_id to bind identity in one upsert
+    console.login(1001)
+    updated = await console.client.post(
+        "/manage/api/tournament/participant-upsert",
+        json={
+            "id": console.seeded.id,
+            "participant_id": pid,
+            "display_name": "已绑定选手",
+            "user_id": "88888",
+        },
+    )
+
+    # Assert
+    assert parts_resp.status_code == 200
+    assert updated.status_code == 200
+    assert updated.json()["display_name"] == "已绑定选手"
+    assert updated.json()["user_id"] == "88888"
+

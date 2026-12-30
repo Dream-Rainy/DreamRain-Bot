@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   App as AntdApp,
@@ -220,8 +220,44 @@ export const TournamentPage: React.FC = () => {
     [tourApi, currentId, message],
   );
 
+  const detailReqRef = useRef(0);
+
+  const reconcileRuleSelectors = useCallback(
+    (ruleSpec: any, resetAll = false) => {
+      const nextStages: any[] = ruleSpec?.stages || [];
+      const nextTracks: any[] = ruleSpec?.tracks || [];
+      const nextGames: any[] = ruleSpec?.games || [];
+      const nextBoards: any[] = ruleSpec?.leaderboards || [];
+      const firstStage = nextStages[0]?.stage_id || "";
+      const firstTrack = nextTracks[0]?.track_id || "";
+      const firstGame = nextGames[0]?.game_id || "";
+      const firstBoard = nextBoards[0]?.leaderboard_id || "";
+
+      const pick = (prev: string, list: any[], key: string, fallback: string) =>
+        !resetAll && prev && list.some((item) => item[key] === prev) ? prev : fallback;
+
+      setRecalcStage((prev) => pick(prev, nextStages, "stage_id", firstStage));
+      setSbStage((prev) => pick(prev, nextStages, "stage_id", firstStage));
+      setSbTrack((prev) => pick(prev, nextTracks, "track_id", firstTrack));
+      setSbGame((prev) => pick(prev, nextGames, "game_id", firstGame));
+      setPartStage((prev) => pick(prev, nextStages, "stage_id", firstStage));
+      setScoreStage((prev) => pick(prev, nextStages, "stage_id", firstStage));
+      setScoreGame((prev) => pick(prev, nextGames, "game_id", firstGame));
+      setSyncStage((prev) => pick(prev, nextStages, "stage_id", firstStage));
+      setRankingId((prev) => pick(prev, nextBoards, "leaderboard_id", firstBoard));
+      if (resetAll) {
+        setPartPage(1);
+        setScorePage(1);
+        setLogPage(1);
+        partForm.setFieldsValue({ track_id: firstTrack || undefined });
+      }
+    },
+    [partForm],
+  );
+
   const loadDetail = useCallback(
     async (id: number, forceRefresh = false) => {
+      const reqId = ++detailReqRef.current;
       setLoading(true);
       try {
         const d = await tourApi<any>(
@@ -229,6 +265,7 @@ export const TournamentPage: React.FC = () => {
           undefined,
           { forceRefresh, onMeta: setSnapshotMeta },
         );
+        if (reqId !== detailReqRef.current) return;
         setDetail(d);
         setRuleDraft(JSON.parse(JSON.stringify(d.rule_spec || {})));
         setRuleJsonError("");
@@ -242,32 +279,28 @@ export const TournamentPage: React.FC = () => {
             : [],
           timezone: d.timezone,
         });
-        const firstStage = d.rule_spec?.stages?.[0]?.stage_id || "";
-        const firstTrack = d.rule_spec?.tracks?.[0]?.track_id || "";
-        const firstGame = d.rule_spec?.games?.[0]?.game_id || "";
-        const firstBoard = d.rule_spec?.leaderboards?.[0]?.leaderboard_id || "";
-        setRecalcStage(firstStage);
-        setSbStage(firstStage);
-        setSbTrack(firstTrack);
-        setSbGame(firstGame);
-        setPartStage(firstStage);
-        setPartPage(1);
-        setScoreStage(firstStage);
-        setScorePage(1);
-        setLogPage(1);
-        setScoreGame(firstGame);
-        setSyncStage(firstStage);
-        setRankingId(firstBoard);
+        setMembersData(null);
+        setPartData(null);
+        setScoreParticipants([]);
+        setScoreParticipantId(undefined);
+        setScorePayload({});
+        setScoresData(null);
+        setLogsData(null);
+        setRankingData(null);
+        partForm.resetFields();
+        bindForm.resetFields();
+        entryForm.resetFields();
+        reconcileRuleSelectors(d.rule_spec, true);
         setSbResult(null);
         setScorePreview(null);
         setSyncSummary(null);
       } catch (err: any) {
-        message.error(err.message);
+        if (reqId === detailReqRef.current) message.error(err.message);
       } finally {
-        setLoading(false);
+        if (reqId === detailReqRef.current) setLoading(false);
       }
     },
-    [tourApi, metaForm, message],
+    [tourApi, metaForm, partForm, bindForm, entryForm, reconcileRuleSelectors, message],
   );
 
   useEffect(() => {
@@ -384,20 +417,33 @@ export const TournamentPage: React.FC = () => {
     [activeTab, loadList, loadRanking],
   );
 
-  useEffect(() => {
-    if (!detail) return;
-    if (activeTab === "members") loadMembers();
-    else if (activeTab === "participants") loadParticipants();
-    else if (activeTab === "scoring") loadScoresAndLogs();
-    else if (activeTab === "rankings") loadRanking();
-  }, [activeTab, detail, partStage, partPage, scoreStage, scorePage, logPage, rankingId]);
-
   const perms = new Set<string>(detail?.permissions || []);
   const canManageEvent = perms.has("manage_event");
-  const canManageParticipants = perms.has("manage_participants") || canManageEvent;
-  const canScore = perms.has("submit_score") || perms.has("override_score") || canManageEvent;
-  const canOverride = perms.has("override_score") || canManageEvent;
-  const canSync = perms.has("sync_score") || canManageEvent;
+  const canManageParticipants = perms.has("manage_participants");
+  const canSubmitScore = perms.has("submit_score");
+  const canOverride = perms.has("override_score");
+  const canScore = canSubmitScore || canOverride;
+  const canSync = perms.has("sync_score");
+
+  useEffect(() => {
+    if (!detail) return;
+    if (activeTab === "members" && canManageEvent) loadMembers();
+    else if (activeTab === "participants" && canManageParticipants && partStage) loadParticipants();
+    else if (activeTab === "scoring" && canScore && scoreStage) loadScoresAndLogs();
+    else if (activeTab === "rankings" && rankingId) loadRanking();
+  }, [
+    activeTab,
+    detail,
+    canManageEvent,
+    canManageParticipants,
+    canScore,
+    partStage,
+    partPage,
+    scoreStage,
+    scorePage,
+    logPage,
+    rankingId,
+  ]);
 
   useEffect(() => {
     if (!detail) return;
@@ -415,13 +461,20 @@ export const TournamentPage: React.FC = () => {
   const games: any[] = detail?.rule_spec?.games || [];
   const boards: any[] = detail?.rule_spec?.leaderboards || [];
 
-  const sbStageSpec = stages.find((s) => s.stage_id === sbStage);
+  const sbRule = ruleDraft && typeof ruleDraft === "object" ? ruleDraft : detail?.rule_spec;
+  const sbStages: any[] = sbRule?.stages || [];
+  const sbTracks: any[] = sbRule?.tracks || [];
+  const sbGames: any[] = sbRule?.games || [];
+  const sbStageSpec = sbStages.find((s) => s.stage_id === sbStage);
   const sbTasks: any[] = sbStageSpec?.track_pools?.[sbTrack]?.[sbGame] || [];
+  const sbTaskKey = sbTasks.map((t) => t.task_id).join(",");
   useEffect(() => {
-    if (sbTasks.length && !sbTasks.some((t) => t.task_id === sbTask)) {
+    if (!sbTasks.length) {
+      if (sbTask) setSbTask("");
+    } else if (!sbTasks.some((t) => t.task_id === sbTask)) {
       setSbTask(sbTasks[0].task_id);
     }
-  }, [sbStage, sbTrack, sbGame, sbTasks.length]);
+  }, [sbStage, sbTrack, sbGame, sbTaskKey]);
 
   const scoreStageSpec = stages.find((s) => s.stage_id === scoreStage);
   const currentScoringParticipant = scoreParticipants.find((p) => p.id === scoreParticipantId);
@@ -435,6 +488,7 @@ export const TournamentPage: React.FC = () => {
   const scoreTrackId = currentScoringParticipant?.stage_entry?.track_id || tracks[0]?.track_id || "";
   const scoreTrackSpec = tracks.find((t) => t.track_id === scoreTrackId);
   const scoreTasks: any[] = scoreStageSpec?.track_pools?.[scoreTrackId]?.[scoreGame] || [];
+  const scoreTaskKey = scoreTasks.map((t) => t.task_id).join(",");
   useEffect(() => {
     if (
       currentScoringParticipant &&
@@ -445,10 +499,12 @@ export const TournamentPage: React.FC = () => {
     }
   }, [scoreParticipantId, currentScoringParticipant?.stage_entry?.selected_games?.join(",")]);
   useEffect(() => {
-    if (scoreTasks.length && !scoreTasks.some((t) => t.task_id === scoreTask)) {
+    if (!scoreTasks.length) {
+      if (scoreTask) setScoreTask("");
+    } else if (!scoreTasks.some((t) => t.task_id === scoreTask)) {
       setScoreTask(scoreTasks[0].task_id);
     }
-  }, [scoreStage, scoreTrackId, scoreGame, scoreTasks.length]);
+  }, [scoreStage, scoreTrackId, scoreGame, scoreTaskKey]);
 
   const activeGameSpec = games.find((g) => g.game_id === scoreGame);
   const activeTaskSpec = scoreTasks.find((t) => t.task_id === scoreTask);
@@ -650,6 +706,7 @@ export const TournamentPage: React.FC = () => {
       });
       setDetail(updated);
       setRuleDraft(JSON.parse(JSON.stringify(updated.rule_spec || {})));
+      reconcileRuleSelectors(updated.rule_spec, false);
       await loadList(updated.id);
       message.success("规则已保存");
     } catch (err: any) {
@@ -997,7 +1054,7 @@ export const TournamentPage: React.FC = () => {
                               style={{ width: "100%" }}
                               value={sbStage}
                               onChange={setSbStage}
-                              options={stages.map((s) => ({
+                              options={sbStages.map((s) => ({
                                 value: s.stage_id,
                                 label: s.name || s.stage_id,
                               }))}
@@ -1008,7 +1065,7 @@ export const TournamentPage: React.FC = () => {
                               style={{ width: "100%" }}
                               value={sbTrack}
                               onChange={setSbTrack}
-                              options={tracks.map((t) => ({
+                              options={sbTracks.map((t) => ({
                                 value: t.track_id,
                                 label: t.name || t.track_id,
                               }))}
@@ -1019,7 +1076,7 @@ export const TournamentPage: React.FC = () => {
                               style={{ width: "100%" }}
                               value={sbGame}
                               onChange={setSbGame}
-                              options={games.map((g) => ({
+                              options={sbGames.map((g) => ({
                                 value: g.game_id,
                                 label: g.name || g.game_id,
                               }))}
@@ -1142,12 +1199,16 @@ export const TournamentPage: React.FC = () => {
                             <Popconfirm
                               title={`移除成员 ${m.user_id}？`}
                               onConfirm={async () => {
-                                await tourApi("member-remove", {
-                                  id: detail.id,
-                                  user_id: m.user_id,
-                                });
-                                message.success("成员已移除");
-                                loadMembers();
+                                try {
+                                  await tourApi("member-remove", {
+                                    id: detail.id,
+                                    user_id: m.user_id,
+                                  });
+                                  message.success("成员已移除");
+                                  loadMembers();
+                                } catch (err: any) {
+                                  message.error(err.message);
+                                }
                               }}
                             >
                               <Button size="small" danger>
@@ -1328,15 +1389,26 @@ export const TournamentPage: React.FC = () => {
                             initialValues={{ status: "active", track_id: tracks[0]?.track_id }}
                             onFinish={async (v) => {
                               try {
-                                await tourApi("participant-upsert", {
+                                const isEdit =
+                                  v.participant_id !== undefined &&
+                                  v.participant_id !== null &&
+                                  v.participant_id !== "";
+                                const body: Record<string, any> = {
                                   id: detail.id,
-                                  participant_id: v.participant_id ? Number(v.participant_id) : undefined,
+                                  participant_id: isEdit ? Number(v.participant_id) : undefined,
                                   display_name: v.display_name.trim(),
-                                  user_id: v.user_id?.trim() || null,
                                   track_id: v.track_id,
-                                  team_id: v.team_id ? Number(v.team_id) : null,
+                                  team_id:
+                                    v.team_id !== undefined && v.team_id !== null && v.team_id !== ""
+                                      ? Number(v.team_id)
+                                      : null,
                                   status: v.status,
-                                });
+                                };
+                                const trimmedUid = v.user_id?.trim() || "";
+                                if (!isEdit || trimmedUid) {
+                                  body.user_id = trimmedUid || null;
+                                }
+                                await tourApi("participant-upsert", body);
                                 message.success("选手已保存");
                                 partForm.resetFields(["participant_id", "display_name", "user_id"]);
                                 loadParticipants();
@@ -1348,7 +1420,12 @@ export const TournamentPage: React.FC = () => {
                             <Row gutter={8}>
                               <Col xs={24} sm={12}>
                                 <Form.Item label="选手 ID（留空新建）" name="participant_id">
-                                  <Input placeholder="留空表示新建" />
+                                  <InputNumber
+                                    style={{ width: "100%" }}
+                                    min={1}
+                                    precision={0}
+                                    placeholder="留空表示新建"
+                                  />
                                 </Form.Item>
                               </Col>
                               <Col xs={24} sm={12}>
@@ -1362,7 +1439,7 @@ export const TournamentPage: React.FC = () => {
                               </Col>
                               <Col xs={24} sm={12}>
                                 <Form.Item label="绑定用户 ID（可选）" name="user_id">
-                                  <Input />
+                                  <Input placeholder="留空不修改已有绑定" />
                                 </Form.Item>
                               </Col>
                               <Col xs={24} sm={12}>
@@ -1377,7 +1454,12 @@ export const TournamentPage: React.FC = () => {
                               </Col>
                               <Col xs={24} sm={12}>
                                 <Form.Item label="队伍 ID（可选）" name="team_id">
-                                  <Input />
+                                  <InputNumber
+                                    style={{ width: "100%" }}
+                                    min={1}
+                                    precision={0}
+                                    placeholder="留空表示无队伍"
+                                  />
                                 </Form.Item>
                               </Col>
                               <Col xs={24} sm={12}>
@@ -1462,7 +1544,12 @@ export const TournamentPage: React.FC = () => {
                                 name="participant_id"
                                 rules={[{ required: true, message: "选手 ID" }]}
                               >
-                                <Input style={{ width: 100 }} placeholder="选手 ID" />
+                                <InputNumber
+                                  style={{ width: 110 }}
+                                  min={1}
+                                  precision={0}
+                                  placeholder="选手 ID"
+                                />
                               </Form.Item>
                               <Form.Item name="user_id">
                                 <Input placeholder="QQ/OpenID（留空解绑）" />
@@ -1586,7 +1673,11 @@ export const TournamentPage: React.FC = () => {
                             <Select
                               style={{ width: "100%" }}
                               value={scoreStage}
-                              onChange={setScoreStage}
+                              onChange={(v) => {
+                                setScoreStage(v);
+                                setScorePage(1);
+                                setLogPage(1);
+                              }}
                               options={stages.map((s) => ({
                                 value: s.stage_id,
                                 label: s.name || s.stage_id,
@@ -1870,38 +1961,42 @@ export const TournamentPage: React.FC = () => {
                               ) : null}
 
                               <Space wrap>
-                                <Button
-                                  onClick={async () => {
-                                    if (!validateBeforeScoreAction()) return;
-                                    try {
-                                      const res = await tourApi("score-preview", scoreRequestBody());
-                                      setScorePreview(res);
-                                    } catch (err: any) {
-                                      message.error(err.message);
-                                    }
-                                  }}
-                                >
-                                  试算预览
-                                </Button>
-                                <Button
-                                  type="primary"
-                                  onClick={async () => {
-                                    if (!validateBeforeScoreAction()) return;
-                                    try {
-                                      const res = await tourApi<any>("score-submit", scoreRequestBody());
-                                      message.success(
-                                        `已提交：总分 ${res.total_points}，剩余更新 ${res.remaining_quota_after ?? "不限"}`,
-                                      );
-                                      setScorePreview(res);
-                                      setScoreValidationShown(false);
-                                      loadScoresAndLogs();
-                                    } catch (err: any) {
-                                      message.error(err.message);
-                                    }
-                                  }}
-                                >
-                                  提交成绩
-                                </Button>
+                                {canSubmitScore ? (
+                                  <>
+                                    <Button
+                                      onClick={async () => {
+                                        if (!validateBeforeScoreAction()) return;
+                                        try {
+                                          const res = await tourApi("score-preview", scoreRequestBody());
+                                          setScorePreview(res);
+                                        } catch (err: any) {
+                                          message.error(err.message);
+                                        }
+                                      }}
+                                    >
+                                      试算预览
+                                    </Button>
+                                    <Button
+                                      type="primary"
+                                      onClick={async () => {
+                                        if (!validateBeforeScoreAction()) return;
+                                        try {
+                                          const res = await tourApi<any>("score-submit", scoreRequestBody());
+                                          message.success(
+                                            `已提交：总分 ${res.total_points}，剩余更新 ${res.remaining_quota_after ?? "不限"}`,
+                                          );
+                                          setScorePreview(res);
+                                          setScoreValidationShown(false);
+                                          loadScoresAndLogs();
+                                        } catch (err: any) {
+                                          message.error(err.message);
+                                        }
+                                      }}
+                                    >
+                                      提交成绩
+                                    </Button>
+                                  </>
+                                ) : null}
                                 {canOverride ? (
                                   <Button
                                     danger
@@ -1962,35 +2057,43 @@ export const TournamentPage: React.FC = () => {
                                 </Tag>
                               </Space>
                             }
-                            description={
-                              <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                                {scorePreview.reason ? (
-                                  <Text type="danger">{scorePreview.reason}</Text>
-                                ) : null}
-                                {scorePreview.computed?.components ? (
-                                  <Space wrap size={6}>
-                                    <Text type="secondary" style={{ fontSize: 12 }}>
-                                      换算明细：
-                                    </Text>
-                                    {Object.entries(scorePreview.computed.components).map(
-                                      ([k, v]) => (
+                            description={(() => {
+                              const previewReason =
+                                scorePreview.blocked_reason || scorePreview.reason;
+                              const previewComponents =
+                                scorePreview.computed?.components || scorePreview.components;
+                              const hasComponents =
+                                previewComponents &&
+                                typeof previewComponents === "object" &&
+                                Object.keys(previewComponents).length > 0;
+                              return (
+                                <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                                  {previewReason ? (
+                                    <Text type="danger">{previewReason}</Text>
+                                  ) : null}
+                                  {hasComponents ? (
+                                    <Space wrap size={6}>
+                                      <Text type="secondary" style={{ fontSize: 12 }}>
+                                        换算明细：
+                                      </Text>
+                                      {Object.entries(previewComponents).map(([k, v]) => (
                                         <Tag key={k}>
                                           {k}: {String(v)}
                                         </Tag>
-                                      ),
-                                    )}
-                                  </Space>
-                                ) : null}
-                                <details>
-                                  <summary style={{ cursor: "pointer", fontSize: 12 }}>
-                                    查看完整回执 JSON
-                                  </summary>
-                                  <pre className="dr-pre" style={{ marginTop: 6 }}>
-                                    {JSON.stringify(scorePreview, null, 2)}
-                                  </pre>
-                                </details>
-                              </Space>
-                            }
+                                      ))}
+                                    </Space>
+                                  ) : null}
+                                  <details>
+                                    <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                                      查看完整回执 JSON
+                                    </summary>
+                                    <pre className="dr-pre" style={{ marginTop: 6 }}>
+                                      {JSON.stringify(scorePreview, null, 2)}
+                                    </pre>
+                                  </details>
+                                </Space>
+                              );
+                            })()}
                           />
                         ) : null}
                       </Space>

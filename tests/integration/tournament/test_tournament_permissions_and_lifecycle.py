@@ -720,3 +720,186 @@ async def test_should_block_blacklisted_and_plugin_blocked_users_from_view_and_s
     assert await harness.tournaments.list_visible_tournaments(blocked_su) == []
     with pytest.raises(PermissionDeniedError):
         await harness.tournaments.get_tournament(blocked_su, tournament_id=event.id)
+
+
+async def test_should_keep_leaderboard_consistent_after_track_switch_rule_edit_and_reject_bad_timezone(
+    harness: Harness,
+):
+    from src.plugins.tournament.domain import RuleValidationError
+
+    # 1. Invalid IANA timezone rejected on create_tournament and update_meta
+    with pytest.raises(RuleValidationError):
+        await harness.tournaments.create_tournament(
+            harness.admin,
+            slug="bad-tz",
+            name="坏时区",
+            rule_spec=build_rule(),
+            timezone="UTC+8",
+        )
+
+    # 2. Multi-track rule: participant scores on track_a then switches to track_b -> leaderboard does not crash
+    base = build_rule(allow_change_after_submit=True)
+    multi_track_rule = base.model_copy(
+        update={
+            "tracks": [
+                TrackSpec(track_id="track_a", name="赛道A"),
+                TrackSpec(track_id="track_b", name="赛道B"),
+            ],
+            "stages": [
+                base.stages[0].model_copy(
+                    update={
+                        "track_pools": {
+                            "track_a": {"g1": [TaskSpec(task_id="t_a")]},
+                            "track_b": {"g1": [TaskSpec(task_id="t_b")]},
+                        }
+                    }
+                )
+            ],
+        }
+    )
+    event = await create_event(harness, slug="track-switch-lb", rule=multi_track_rule)
+    with pytest.raises(RuleValidationError):
+        await harness.tournaments.update_meta(
+            harness.admin,
+            event.id,
+            expected_version=event.rule_version,
+            timezone="Mars/Phobos",
+        )
+
+    p1 = await harness.participants.register_participant(
+        harness.admin, event.id, display_name="切赛道选手", user_id="5001", track_id="track_a"
+    )
+    await harness.participants.set_stage_selection(
+        harness.admin, event.id, "qual", participant_id=p1.id, selected_games=["g1"]
+    )
+    await harness.scoring.submit_score(
+        harness.admin, event.id, "qual", p1.id, "g1", "t_a", payload(difficulty="1", score=100)
+    )
+    # Before switch: persisted total is 2.0 (diff 1 + score 1)
+    assert (await harness.tournaments.get_leaderboard(harness.admin, event.id, "individual"))[
+        0
+    ].total_points == pytest.approx(2.0)
+
+    # Rule update changes difficulty "1" -> 9.0 WITHOUT calling recalculate_stage yet:
+    # leaderboard must still reflect persisted score (2.0) until recalculate_stage runs!
+    updated_rule = multi_track_rule.model_copy(
+        update={
+            "games": [
+                multi_track_rule.games[0].model_copy(
+                    update={
+                        "scoring": multi_track_rule.games[0].scoring.model_copy(
+                            update={
+                                "components": [
+                                    multi_track_rule.games[0].scoring.components[0].model_copy(
+                                        update={"mapping": {"1": 9.0, "2": 2.0, "3": 3.0, "4": 4.0}}
+                                    ),
+                                    multi_track_rule.games[0].scoring.components[1],
+                                ]
+                            }
+                        )
+                    }
+                )
+            ]
+        }
+    )
+    current = await harness.tournaments.get_tournament(harness.admin, tournament_id=event.id)
+    await harness.tournaments.update_rule(
+        harness.admin, event.id, expected_version=current.rule_version, rule_spec=updated_rule
+    )
+    before_recalc = await harness.tournaments.get_leaderboard(harness.admin, event.id, "individual")
+    assert before_recalc[0].total_points == pytest.approx(2.0)
+
+    # Now switch p1 to track_b (which only has t_b) -> get_leaderboard must NOT crash on old t_a record!
+    await harness.participants.set_stage_selection(
+        harness.admin,
+        event.id,
+        "qual",
+        participant_id=p1.id,
+        track_id="track_b",
+        selected_games=["g1"],
+    )
+    after_switch = await harness.tournaments.get_leaderboard(harness.admin, event.id, "individual")
+    assert after_switch == []
+
+
+async def test_should_enforce_optimistic_lock_under_concurrent_meta_and_rule_updates(
+    app, tmp_path, monkeypatch
+):
+    import asyncio
+    import nonebot
+
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.tournament.service import (
+        ActorContext,
+        PermissionService,
+        TournamentService,
+    )
+    from src.plugins.tournament.storage import TOURNAMENT_TABLES
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    Model = nonebot.require("nonebot_plugin_orm").Model
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'concurrent_opt_lock.db'}"
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Model.metadata.create_all, tables=TOURNAMENT_TABLES)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        manager = PermissionManager()
+        monkeypatch.setattr(PermissionManager, "_persist_to_disk", lambda self: None)
+        manager.grant_capability("tournament.admin", 1001)
+        permissions = PermissionService(lambda: manager)
+        tournaments = TournamentService(sessions, permissions)
+        admin = ActorContext(user_id="1001")
+
+        event = await tournaments.create_tournament(
+            admin, slug="opt-lock", name="并发版本赛", rule_spec=build_rule()
+        )
+        assert event.rule_version == 1
+
+        original_get_event = TournamentRepository.get_event
+        entered = 0
+        both_entered = asyncio.Event()
+
+        async def synced_get_event(self, *args, **kwargs):
+            nonlocal entered
+            result = await original_get_event(self, *args, **kwargs)
+            entered += 1
+            if entered >= 2:
+                both_entered.set()
+            else:
+                try:
+                    await asyncio.wait_for(both_entered.wait(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    pass
+            return result
+
+        monkeypatch.setattr(TournamentRepository, "get_event", synced_get_event)
+
+        # Act: two concurrent updates targeting the same expected_version=1
+        results = await asyncio.gather(
+            tournaments.update_meta(
+                admin, event.id, expected_version=1, name="改名A"
+            ),
+            tournaments.update_rule(
+                admin,
+                event.id,
+                expected_version=1,
+                rule_spec=build_rule(difficulty_points={"1": 2.0, "2": 3.0, "3": 4.0, "4": 5.0}),
+            ),
+            return_exceptions=True,
+        )
+
+        # Assert: exactly one succeeds and the other fails with RuleVersionConflictError
+        successes = [r for r in results if not isinstance(r, BaseException)]
+        conflicts = [r for r in results if isinstance(r, RuleVersionConflictError)]
+        other = [
+            r
+            for r in results
+            if isinstance(r, BaseException) and not isinstance(r, RuleVersionConflictError)
+        ]
+        assert other == []
+        assert len(successes) == 1
+        assert len(conflicts) == 1
+    finally:
+        await engine.dispose()

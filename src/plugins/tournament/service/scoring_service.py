@@ -14,6 +14,7 @@ from nonebot_plugin_orm import get_session
 
 from ..domain import (
     ComputedTaskScore,
+    DuplicateSubmissionError,
     InvalidStateError,
     PermissionDeniedError,
     QuotaCheckResult,
@@ -419,6 +420,15 @@ class ScoringService:
                 ),
                 lock_entry=True,
             )
+            if external_record_id and await repo.has_external_record_log(
+                tournament_id,
+                stage_id,
+                participant_id,
+                game_id,
+                task_id,
+                external_record_id,
+            ):
+                raise DuplicateSubmissionError("external_record_id 已处理")
             record, before_payload = await self._upsert_record(
                 repo,
                 prepared,
