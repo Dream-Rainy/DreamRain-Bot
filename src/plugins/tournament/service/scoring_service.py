@@ -609,11 +609,15 @@ class ScoringService:
             raise ScoreValidationError("作废成绩必须填写原因")
         current = _now()
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             await self._load_event(session, tournament_id)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.OVERRIDE_SCORE
             )
-            repo = TournamentRepository(session)
+            await repo.get_stage_entry(
+                tournament_id, stage_id, participant_id, for_update=True
+            )
             record = await repo.get_score_record(
                 tournament_id, stage_id, participant_id, game_id, task_id
             )

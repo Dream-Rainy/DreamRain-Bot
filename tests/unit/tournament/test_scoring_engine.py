@@ -1351,3 +1351,424 @@ class TestSummaryAndLeaderboard:
         assert normal_rows[0].total_points == swapped_rows[0].total_points
         assert normal_rows[0].tie_sum == swapped_rows[0].tie_sum
         assert normal_rows[0].raw_sum == swapped_rows[0].raw_sum
+
+    def test_should_evaluate_all_tasks_completion_from_valid_submissions_under_top_n_aggregation(
+        self,
+    ) -> None:
+        # Arrange: 2 required tasks (t1, t2) with top_n=1 scoring + all_tasks completion + cutoff=1.
+        # p1 submits both (t1=10, t2=5) -> complete, rank=1, above_cutoff=True, total_points=10 (top-1).
+        # p2 submits only t1=20 -> incomplete, rank=0, above_cutoff=False.
+        # p3 submits t1=15 and voided t2=8 -> incomplete, rank=0, above_cutoff=False.
+        rule = RuleSpec(
+            games=[
+                GameSpec(
+                    game_id="g1",
+                    name="GAME 1",
+                    input_fields=_fields(),
+                    scoring=ScoringSpec(
+                        components=[
+                            ScoreComponentSpec(
+                                key="base",
+                                label="底分",
+                                kind="formula",
+                                expression="score",
+                            )
+                        ]
+                    ),
+                )
+            ],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="预选",
+                    game_selection=GameSelectionSpec(min_games=1, max_games=1),
+                    task_aggregation=AggregationSpec(mode="top_n", top_n=1),
+                    track_pools={
+                        "default": {
+                            "g1": [TaskSpec(task_id="t1"), TaskSpec(task_id="t2")],
+                        }
+                    },
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="top1_all_tasks",
+                    title="Top1 全曲完赛榜",
+                    stage_ids=["s1"],
+                    cutoff=CutoffSpec(rank=1, label="晋级线"),
+                    completion_requirement="all_tasks",
+                )
+            ],
+        )
+        participants = [
+            ParticipantInfo(participant_id="p1", display_name="完赛选手"),
+            ParticipantInfo(participant_id="p2", display_name="缺曲高分"),
+            ParticipantInfo(participant_id="p3", display_name="作废未完赛"),
+        ]
+        entries = [
+            StageEntryInfo(
+                participant_id=p.participant_id,
+                stage_id="s1",
+                selected_game_ids=["g1"],
+                track_id="default",
+            )
+            for p in participants
+        ]
+        records = [
+            ScoreRecordInput("p1", "s1", "g1", "t1", ComputedTaskScore("t1", "g1", {"base": 10.0}, 10.0)),
+            ScoreRecordInput("p1", "s1", "g1", "t2", ComputedTaskScore("t2", "g1", {"base": 5.0}, 5.0)),
+            ScoreRecordInput("p2", "s1", "g1", "t1", ComputedTaskScore("t1", "g1", {"base": 20.0}, 20.0)),
+            ScoreRecordInput("p3", "s1", "g1", "t1", ComputedTaskScore("t1", "g1", {"base": 15.0}, 15.0)),
+            ScoreRecordInput(
+                "p3",
+                "s1",
+                "g1",
+                "t2",
+                ComputedTaskScore("t2", "g1", {"base": 8.0}, 8.0),
+                is_voided=True,
+            ),
+        ]
+
+        # Act
+        rows = compute_leaderboard(rule, "top1_all_tasks", participants, [], entries, records)
+
+        # Assert
+        assert [
+            (r.participant_id, r.rank, r.is_complete, r.above_cutoff, r.total_points, r.task_count)
+            for r in rows
+        ] == [
+            ("p1", 1, True, True, pytest.approx(10.0), 1),
+            ("p2", 0, False, False, pytest.approx(20.0), 1),
+            ("p3", 0, False, False, pytest.approx(15.0), 1),
+        ]
+
+    def test_should_break_task_and_game_top_n_ties_and_ignore_unsubmitted_games(self) -> None:
+        # Arrange: task_aggregation=top_n(1), game_aggregation=top_n(1), tie broken by accuracy desc then earlier time.
+        scoring = ScoringSpec(
+            components=[
+                ScoreComponentSpec(
+                    key="base",
+                    label="底分",
+                    kind="range_table",
+                    source_field="score",
+                    rules=[
+                        RangeRuleSpec(min=90, value=10.0),
+                        RangeRuleSpec(min=0, value=0.0),
+                    ],
+                )
+            ],
+            tie_metrics={"accuracy": "score"},
+        )
+        rule = RuleSpec(
+            games=[
+                GameSpec(game_id="g1", name="G1", input_fields=_fields(), scoring=scoring),
+                GameSpec(game_id="g2", name="G2", input_fields=_fields(), scoring=scoring),
+            ],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="预选",
+                    game_selection=GameSelectionSpec(min_games=2, max_games=2),
+                    task_aggregation=AggregationSpec(mode="top_n", top_n=1),
+                    game_aggregation=AggregationSpec(mode="top_n", top_n=1),
+                    track_pools={
+                        "default": {
+                            "g1": [TaskSpec(task_id="a1"), TaskSpec(task_id="a2")],
+                            "g2": [TaskSpec(task_id="b1")],
+                        }
+                    },
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="board",
+                    title="Top1 榜",
+                    stage_ids=["s1"],
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "tie_sum.accuracy", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "asc"},
+                    ],
+                )
+            ],
+        )
+        t_10 = datetime(2026, 1, 1, 10, 0)
+        t_11 = datetime(2026, 1, 1, 11, 0)
+        participants = [
+            ParticipantInfo("p_tie", "同分择优"),
+            ParticipantInfo("p_zero", "零分有效提交"),
+        ]
+        entries = [
+            StageEntryInfo("p_tie", "s1", selected_game_ids=["g1", "g2"], track_id="default"),
+            StageEntryInfo("p_zero", "s1", selected_game_ids=["g1", "g2"], track_id="default"),
+        ]
+        records = [
+            # p_tie: g1 has two 10pt tasks (a1 acc=91 later, a2 acc=94 earlier -> must pick a2),
+            # g2 has 10pt b1 acc=96 (even higher than g1's a2 -> top_n(1) game must pick g2 over g1!)
+            ScoreRecordInput(
+                "p_tie",
+                "s1",
+                "g1",
+                "a1",
+                ComputedTaskScore("a1", "g1", {"base": 10.0}, 10.0, {"accuracy": 91.0}, {"score": 91.0}),
+                raw_payload={"score": 91.0},
+                achieved_at=t_11,
+                track_id="default",
+            ),
+            ScoreRecordInput(
+                "p_tie",
+                "s1",
+                "g1",
+                "a2",
+                ComputedTaskScore("a2", "g1", {"base": 10.0}, 10.0, {"accuracy": 94.0}, {"score": 94.0}),
+                raw_payload={"score": 94.0},
+                achieved_at=t_10,
+                track_id="default",
+            ),
+            ScoreRecordInput(
+                "p_tie",
+                "s1",
+                "g2",
+                "b1",
+                ComputedTaskScore("b1", "g2", {"base": 10.0}, 10.0, {"accuracy": 96.0}, {"score": 96.0}),
+                raw_payload={"score": 96.0},
+                achieved_at=t_11,
+                track_id="default",
+            ),
+            # p_zero: g1 unsubmitted (0 tasks), g2 submitted valid 0pt score -> must NOT be dropped by empty g1
+            ScoreRecordInput(
+                "p_zero",
+                "s1",
+                "g2",
+                "b1",
+                ComputedTaskScore("b1", "g2", {"base": 0.0}, 0.0, {"accuracy": 50.0}, {"score": 50.0}),
+                raw_payload={"score": 50.0},
+                achieved_at=t_10,
+                track_id="default",
+            ),
+        ]
+
+        # Act
+        rows = compute_leaderboard(rule, "board", participants, [], entries, records)
+        # Also check standalone stage summary picks a2 (acc=94) inside g1 and g2 (acc=96) overall
+        stage_summary = compute_participant_stage_summary(rule, "s1", entries[0], records)
+
+        # Assert
+        assert [row.participant_id for row in rows] == ["p_tie", "p_zero"]
+        assert rows[0].tie_sum["accuracy"] == pytest.approx(96.0)
+        assert rows[1].total_points == pytest.approx(0.0)
+        assert rows[1].task_count == 1
+        assert stage_summary.game_scores["g1"].task_scores[0].task_id == "a2"
+        assert stage_summary.tie_sum["accuracy"] == pytest.approx(96.0)
+
+    def test_should_break_top_k_members_ties_invariantly_and_apply_weighted_sum_in_best_per_task(
+        self,
+    ) -> None:
+        # Arrange
+        scoring = ScoringSpec(
+            components=[
+                ScoreComponentSpec(
+                    key="base",
+                    label="底分",
+                    kind="formula",
+                    expression="score",
+                )
+            ],
+            tie_metrics={"accuracy": "score"},
+        )
+        rule = RuleSpec(
+            games=[
+                GameSpec(game_id="g1", name="G1", weight=2.0, input_fields=_fields(), scoring=scoring),
+                GameSpec(game_id="g2", name="G2", weight=0.5, input_fields=_fields(), scoring=scoring),
+            ],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="团队赛",
+                    game_selection=GameSelectionSpec(min_games=1, max_games=2),
+                    game_aggregation=AggregationSpec(mode="weighted_sum"),
+                    track_pools={
+                        "default": {
+                            "g1": [TaskSpec(task_id="t1")],
+                            "g2": [TaskSpec(task_id="t2")],
+                        }
+                    },
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="top1_member",
+                    title="最强成员",
+                    subject="team",
+                    stage_ids=["s1"],
+                    team_aggregation=TeamAggregationSpec(mode="top_k_members", top_k=1),
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "tie_sum.accuracy", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "asc"},
+                    ],
+                ),
+                LeaderboardSpec(
+                    leaderboard_id="weighted_best",
+                    title="加权每题最高",
+                    subject="team",
+                    stage_ids=["s1"],
+                    team_aggregation=TeamAggregationSpec(mode="best_per_task"),
+                ),
+                LeaderboardSpec(
+                    leaderboard_id="weighted_formula",
+                    title="加权公式",
+                    subject="team",
+                    stage_ids=["s1"],
+                    team_aggregation=TeamAggregationSpec(
+                        mode="formula", formula="best_per_task_sum"
+                    ),
+                ),
+            ],
+        )
+        t_10 = datetime(2026, 1, 1, 10, 0)
+        t_11 = datetime(2026, 1, 1, 11, 0)
+
+        def run_top_k(first_acc: float, second_acc: float):
+            participants = [
+                ParticipantInfo("a1", "甲一", team_id="team_a"),
+                ParticipantInfo("a2", "甲二", team_id="team_a"),
+                ParticipantInfo("b1", "乙一", team_id="team_b"),
+            ]
+            teams = [
+                TeamInfo("team_a", "甲队", member_ids=("a1", "a2")),
+                TeamInfo("team_b", "乙队", member_ids=("b1",)),
+            ]
+            entries = [
+                StageEntryInfo(p.participant_id, "s1", selected_game_ids=["g1"], team_id=p.team_id, track_id="default")
+                for p in participants
+            ]
+            records = [
+                ScoreRecordInput(
+                    "a1", "s1", "g1", "t1",
+                    ComputedTaskScore("t1", "g1", {"base": 10.0}, 10.0, {"accuracy": first_acc}, {"score": first_acc}),
+                    raw_payload={"score": first_acc},
+                    achieved_at=t_11,
+                    track_id="default",
+                ),
+                ScoreRecordInput(
+                    "a2", "s1", "g1", "t1",
+                    ComputedTaskScore("t1", "g1", {"base": 10.0}, 10.0, {"accuracy": second_acc}, {"score": second_acc}),
+                    raw_payload={"score": second_acc},
+                    achieved_at=t_10,
+                    track_id="default",
+                ),
+                ScoreRecordInput(
+                    "b1", "s1", "g1", "t1",
+                    ComputedTaskScore("t1", "g1", {"base": 10.0}, 10.0, {"accuracy": 92.0}, {"score": 92.0}),
+                    raw_payload={"score": 92.0},
+                    achieved_at=t_10,
+                    track_id="default",
+                ),
+            ]
+            return compute_leaderboard(rule, "top1_member", participants, teams, entries, records)
+
+        # Act 1: top_k_members tie-break invariance
+        normal_top_k = run_top_k(90.0, 95.0)
+        swapped_top_k = run_top_k(95.0, 90.0)
+
+        # Act 2: best_per_task & formula best_per_task_sum apply game weights (g1=2.0, g2=0.5)
+        w_participants = [
+            ParticipantInfo("m1", "队员1", team_id="team_w"),
+            ParticipantInfo("m2", "队员2", team_id="team_w"),
+        ]
+        w_teams = [TeamInfo("team_w", "加权队", member_ids=("m1", "m2"))]
+        w_entries = [
+            StageEntryInfo("m1", "s1", selected_game_ids=["g1", "g2"], team_id="team_w", track_id="default"),
+            StageEntryInfo("m2", "s1", selected_game_ids=["g1", "g2"], team_id="team_w", track_id="default"),
+        ]
+        w_records = [
+            ScoreRecordInput("m1", "s1", "g1", "t1", ComputedTaskScore("t1", "g1", {"base": 10.0}, 10.0), track_id="default"),
+            ScoreRecordInput("m2", "s1", "g1", "t1", ComputedTaskScore("t1", "g1", {"base": 6.0}, 6.0), track_id="default"),
+            ScoreRecordInput("m2", "s1", "g2", "t2", ComputedTaskScore("t2", "g2", {"base": 20.0}, 20.0), track_id="default"),
+        ]
+        weighted_best_rows = compute_leaderboard(rule, "weighted_best", w_participants, w_teams, w_entries, w_records)
+        weighted_formula_rows = compute_leaderboard(rule, "weighted_formula", w_participants, w_teams, w_entries, w_records)
+
+        # Assert
+        assert [row.team_id for row in normal_top_k] == ["team_a", "team_b"]
+        assert [row.team_id for row in swapped_top_k] == ["team_a", "team_b"]
+        assert normal_top_k[0].tie_sum["accuracy"] == pytest.approx(95.0)
+        assert swapped_top_k[0].tie_sum["accuracy"] == pytest.approx(95.0)
+        # g1: 10 * 2.0 = 20, g2: 20 * 0.5 = 10 -> total 30.0
+        assert weighted_best_rows[0].total_points == pytest.approx(30.0)
+        assert weighted_formula_rows[0].total_points == pytest.approx(30.0)
+
+    def test_should_sort_missing_last_achieved_at_after_present_timestamps_in_asc_and_desc(
+        self,
+    ) -> None:
+        # Arrange
+        scoring = ScoringSpec(
+            components=[
+                ScoreComponentSpec(key="base", label="底分", kind="formula", expression="score")
+            ]
+        )
+        rule = RuleSpec(
+            games=[GameSpec(game_id="g1", name="G1", input_fields=_fields(), scoring=scoring)],
+            tracks=[TrackSpec(track_id="default", name="默认赛道")],
+            stages=[
+                StageSpec(
+                    stage_id="s1",
+                    name="阶段",
+                    track_pools={"default": {"g1": [TaskSpec(task_id="t1")]}},
+                )
+            ],
+            leaderboards=[
+                LeaderboardSpec(
+                    leaderboard_id="asc_board",
+                    title="早达成优先",
+                    stage_ids=["s1"],
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "asc"},
+                    ],
+                ),
+                LeaderboardSpec(
+                    leaderboard_id="desc_board",
+                    title="晚达成优先",
+                    stage_ids=["s1"],
+                    sort_keys=[
+                        {"field": "total_points", "order": "desc"},
+                        {"field": "last_achieved_at", "order": "desc"},
+                    ],
+                ),
+            ],
+        )
+        participants = [
+            ParticipantInfo("p_missing", "无时间"),
+            ParticipantInfo("p_dated", "有时间"),
+        ]
+        entries = [
+            StageEntryInfo(p.participant_id, "s1", selected_game_ids=["g1"], track_id="default")
+            for p in participants
+        ]
+        records = [
+            ScoreRecordInput(
+                "p_missing", "s1", "g1", "t1",
+                ComputedTaskScore("t1", "g1", {"base": 100.0}, 100.0),
+                achieved_at=None,
+                track_id="default",
+            ),
+            ScoreRecordInput(
+                "p_dated", "s1", "g1", "t1",
+                ComputedTaskScore("t1", "g1", {"base": 100.0}, 100.0),
+                achieved_at=datetime(2026, 1, 1, 10, 0),
+                track_id="default",
+            ),
+        ]
+
+        # Act
+        asc_rows = compute_leaderboard(rule, "asc_board", participants, [], entries, records)
+        desc_rows = compute_leaderboard(rule, "desc_board", participants, [], entries, records)
+
+        # Assert: missing timestamp always sorts after present timestamp regardless of asc/desc
+        assert [row.participant_id for row in asc_rows] == ["p_dated", "p_missing"]
+        assert [row.participant_id for row in desc_rows] == ["p_dated", "p_missing"]

@@ -808,3 +808,141 @@ async def test_should_serialize_concurrent_score_submissions_for_last_remaining_
         assert "FOR UPDATE" not in unlocked_sql
     finally:
         await engine.dispose()
+
+
+async def test_should_serialize_concurrent_team_joins_at_team_max_size(
+    app, tmp_path, monkeypatch
+):
+    import asyncio
+
+    import nonebot
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.plugins.permission_admin.core import PermissionManager
+    from src.plugins.tournament.service import (
+        ActorContext,
+        ParticipantService,
+        PermissionService,
+        TournamentService,
+    )
+    from src.plugins.tournament.storage import TOURNAMENT_TABLES
+    from src.plugins.tournament.storage.models import TournamentParticipant
+    from src.plugins.tournament.storage.repository import TournamentRepository
+
+    Model = nonebot.require("nonebot_plugin_orm").Model
+
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'concurrent_team_join.db'}"
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                Model.metadata.create_all, tables=TOURNAMENT_TABLES
+            )
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        manager = PermissionManager()
+        monkeypatch.setattr(PermissionManager, "_persist_to_disk", lambda self: None)
+        manager.grant_capability("tournament.admin", 1001)
+        permissions = PermissionService(lambda: manager)
+        tournaments = TournamentService(sessions, permissions)
+        participants = ParticipantService(sessions, permissions)
+        admin = ActorContext(user_id="1001")
+        user_a = ActorContext(user_id="6001")
+        user_b = ActorContext(user_id="6002")
+
+        rule = build_rule(
+            participation_mode="team",
+            team_max_size=1,
+            include_team_board=True,
+        )
+        event = await tournaments.create_tournament(
+            admin,
+            slug="concurrent-team-join",
+            name="并发入队测试",
+            rule_spec=rule,
+        )
+        event = await tournaments.update_meta(
+            admin,
+            event.id,
+            expected_version=event.rule_version,
+            status="active",
+        )
+        team = await participants.create_team(
+            admin, event.id, code="T1", name="单人名额队"
+        )
+        await participants.self_register(user_a, event.id, display_name="选手甲")
+        await participants.self_register(user_b, event.id, display_name="选手乙")
+
+        # Force maximum interleaving at the team size check
+        original_list_participants = TournamentRepository.list_participants
+        entered = 0
+        both_entered = asyncio.Event()
+
+        async def synced_list_participants(self, *args, **kwargs):
+            nonlocal entered
+            result = await original_list_participants(self, *args, **kwargs)
+            entered += 1
+            if entered >= 2:
+                both_entered.set()
+            else:
+                try:
+                    await asyncio.wait_for(both_entered.wait(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    pass
+            return result
+
+        monkeypatch.setattr(
+            TournamentRepository, "list_participants", synced_list_participants
+        )
+
+        # Act: two participants concurrently join a team with max_size=1
+        results = await asyncio.gather(
+            participants.self_join_team(user_a, event.id, team.id),
+            participants.self_join_team(user_b, event.id, team.id),
+            return_exceptions=True,
+        )
+
+        # Assert: exactly one succeeds and the other receives ParticipantError
+        successes = [r for r in results if not isinstance(r, BaseException)]
+        team_errors = [r for r in results if isinstance(r, ParticipantError)]
+        other_errors = [
+            r
+            for r in results
+            if isinstance(r, BaseException) and not isinstance(r, ParticipantError)
+        ]
+        assert other_errors == []
+        assert len(successes) == 1
+        assert len(team_errors) == 1
+
+        async with sessions() as session:
+            members = (
+                await session.execute(
+                    select(TournamentParticipant).where(
+                        TournamentParticipant.tournament_id == event.id,
+                        TournamentParticipant.team_id == team.id,
+                    )
+                )
+            ).scalars().all()
+        assert len(members) == 1
+
+        # Verify PostgreSQL dialect compiles get_team(for_update=True) with FOR UPDATE
+        captured: list[object] = []
+
+        class _CaptureSession:
+            async def execute(self, statement):
+                captured.append(statement)
+
+                class _Empty:
+                    def scalar_one_or_none(self):
+                        return None
+
+                return _Empty()
+
+        capture_repo = TournamentRepository(_CaptureSession())  # type: ignore[arg-type]
+        await capture_repo.get_team(team.id, for_update=True)
+        locked_sql = str(captured[0].compile(dialect=postgresql.dialect()))
+        assert "FOR UPDATE" in locked_sql
+    finally:
+        await engine.dispose()

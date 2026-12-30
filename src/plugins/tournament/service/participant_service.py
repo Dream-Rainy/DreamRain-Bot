@@ -233,7 +233,7 @@ class ParticipantService:
         resolved_track = self._resolve_track_id(rule, track_id)
         if team_id is not None:
             self._require_team_mode(rule)
-            team = await repo.get_team(team_id)
+            team = await repo.get_team(team_id, for_update=True)
             if team is None or team.tournament_id != event.id:
                 raise ParticipantError("队伍不存在")
             count = await self._team_member_count(repo, event.id, team_id)
@@ -283,6 +283,9 @@ class ParticipantService:
         team_id: int | None = None,
     ) -> TournamentParticipant:
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            if team_id is not None:
+                await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_PARTICIPANTS
@@ -290,7 +293,6 @@ class ParticipantService:
             if event.status == "archived":
                 raise InvalidStateError("赛事已归档，不能新增选手")
             rule = _parse_rule(event.rule_spec)
-            repo = TournamentRepository(session)
             participant = await self._create_participant(
                 repo,
                 event,
@@ -508,12 +510,14 @@ class ParticipantService:
         external_code: str | None | object = _UNSET,
     ) -> TournamentParticipant:
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            if team_id is not _UNSET and team_id is not None:
+                await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_PARTICIPANTS
             )
             rule = _parse_rule(event.rule_spec)
-            repo = TournamentRepository(session)
             participant = await repo.get_participant(participant_id)
             if participant is None or participant.tournament_id != tournament_id:
                 raise ParticipantError("选手不存在")
@@ -530,7 +534,7 @@ class ParticipantService:
                     participant.team_id = None
                 else:
                     self._require_team_mode(rule)
-                    team = await repo.get_team(int(team_id))
+                    team = await repo.get_team(int(team_id), for_update=True)
                     if team is None or team.tournament_id != tournament_id:
                         raise ParticipantError("队伍不存在")
                     count = await self._team_member_count(
@@ -671,17 +675,19 @@ class ParticipantService:
         team_id: int | None,
     ) -> TournamentParticipant:
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            if team_id is not None:
+                await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             await self._permissions.require_tournament_perm(
                 session, actor, tournament_id, TournamentPerm.MANAGE_PARTICIPANTS
             )
             rule = _parse_rule(event.rule_spec)
-            repo = TournamentRepository(session)
             participant = await repo.get_participant(participant_id)
             if participant is None or participant.tournament_id != tournament_id:
                 raise ParticipantError("选手不存在")
             if team_id is not None:
-                team = await repo.get_team(team_id)
+                team = await repo.get_team(team_id, for_update=True)
                 if team is None or team.tournament_id != tournament_id:
                     raise ParticipantError("队伍不存在")
                 count = await self._team_member_count(
@@ -743,17 +749,18 @@ class ParticipantService:
         team_id: int,
     ) -> TournamentParticipant:
         async with self._session_factory() as session:
+            repo = TournamentRepository(session)
+            await repo.serialize_sqlite()
             event = await self._load_event(session, tournament_id)
             await self._require_view(session, actor, event)
             rule = _parse_rule(event.rule_spec)
             if not rule.participation.self_team_manage:
                 raise PermissionDeniedError("当前赛事不允许自行组队")
             self._require_team_mode(rule)
-            repo = TournamentRepository(session)
             participant = await self._load_self_participant(repo, event, actor)
             if participant.team_id is not None:
                 raise ParticipantError("已加入队伍")
-            team = await repo.get_team(team_id)
+            team = await repo.get_team(team_id, for_update=True)
             if team is None or team.tournament_id != tournament_id:
                 raise ParticipantError("队伍不存在")
             count = await self._team_member_count(repo, tournament_id, team_id)

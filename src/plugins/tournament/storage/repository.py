@@ -113,8 +113,18 @@ class TournamentRepository:
     async def add_team(self, team: TournamentTeam) -> TournamentTeam:
         return await self._add(team)
 
-    async def get_team(self, team_id: int) -> TournamentTeam | None:
-        return await self.session.get(TournamentTeam, team_id)
+    async def get_team(
+        self, team_id: int, *, for_update: bool = False
+    ) -> TournamentTeam | None:
+        if not for_update:
+            return await self.session.get(TournamentTeam, team_id)
+        statement = (
+            select(TournamentTeam)
+            .where(TournamentTeam.id == team_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return (await self.session.execute(statement)).scalar_one_or_none()
 
     async def get_team_by_code(
         self, tournament_id: int, code: str
