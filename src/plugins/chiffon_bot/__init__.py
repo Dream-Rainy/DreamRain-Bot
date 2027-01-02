@@ -75,7 +75,9 @@ async def init():
     await init_db()
     await lxns_client.data.lifecycle.start()
     logger.info("开始初始化乐曲数据...")
-    is_updated, msg = await lxns_client.catalog.refresh_song_data()
+    is_updated, msg = await lxns_client.catalog.refresh_song_data(
+        defer_if_local_available=True
+    )
     lxns_client.catalog.start_auto_sync()
     start_render_warmup()
     if is_updated:

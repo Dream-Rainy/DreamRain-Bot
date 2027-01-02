@@ -19,7 +19,7 @@ from src.plugins.platform_adapter.context import get_group_id, get_user_id
 from src.request_timing import timed_stage
 
 _RUN_PATCH_FLAG = "_dreamrain_perm_run_patched"
-_STORE_VERSION = 3
+_STORE_VERSION = 4
 _STORE_NAME = "permissions.json"
 _ORIGINAL_MATCHER_RUN: Callable[..., Awaitable[Any]] | None = None
 
@@ -66,6 +66,13 @@ def _group_id_from_event(event: Event) -> int | str | None:
     return get_group_id(event)
 
 
+def _normalize_capability(capability: str) -> str:
+    normalized = capability.strip().lower()
+    if not normalized:
+        raise ValueError("capability 不能为空")
+    return normalized
+
+
 def is_group_event_allowed(event: Event, whitelist: Iterable[int], *, allow_private: bool = True) -> bool:
     group_whitelist = whitelist if isinstance(whitelist, set) else normalize_group_whitelist(list(whitelist))
     return _is_group_allowed(event, group_whitelist, allow_private=allow_private)
@@ -92,13 +99,22 @@ class _PluginEntry:
 class PermissionManager:
     """按 plugin id 记录「在哪些群禁用」。未出现在表中的插件 = 全群可用。"""
 
-    __slots__ = ("_lock", "_by_plugin", "_global_blacklist", "_global_whitelist")
+    __slots__ = (
+        "_lock",
+        "_by_plugin",
+        "_global_blacklist",
+        "_global_whitelist",
+        "_capabilities",
+        "_group_capabilities",
+    )
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._by_plugin: dict[str, _PluginEntry] = {}
         self._global_blacklist: set[int] = set()
         self._global_whitelist: set[int] = set()
+        self._capabilities: dict[str, set[int]] = {}
+        self._group_capabilities: dict[str, set[int]] = {}
 
     def _snapshot_for_json(self) -> dict[str, Any]:
         plugins: dict[str, Any] = {}
@@ -117,6 +133,16 @@ class PermissionManager:
         result["global"] = {
             "blacklist": sorted(self._global_blacklist),
             "whitelist": sorted(self._global_whitelist),
+        }
+        result["capabilities"] = {
+            cap: sorted(uids)
+            for cap, uids in sorted(self._capabilities.items())
+            if uids
+        }
+        result["group_capabilities"] = {
+            cap: sorted(gids)
+            for cap, gids in sorted(self._group_capabilities.items())
+            if gids
         }
         return result
 
@@ -146,11 +172,15 @@ class PermissionManager:
 
         plugins = data.get("plugins")
         global_section = data.get("global")
+        capabilities = data.get("capabilities")
+        group_capabilities = data.get("group_capabilities")
 
         with self._lock:
             self._by_plugin.clear()
             self._global_blacklist.clear()
             self._global_whitelist.clear()
+            self._capabilities.clear()
+            self._group_capabilities.clear()
 
             if isinstance(global_section, dict):
                 bl = global_section.get("blacklist", [])
@@ -159,6 +189,42 @@ class PermissionManager:
                 wl = global_section.get("whitelist", [])
                 if isinstance(wl, list):
                     self._global_whitelist = {int(x) for x in wl}
+
+            if isinstance(capabilities, dict):
+                for raw_cap, raw_uids in capabilities.items():
+                    if not isinstance(raw_cap, str) or not isinstance(raw_uids, list):
+                        continue
+                    cap = raw_cap.strip().lower()
+                    if not cap:
+                        continue
+                    uids: set[int] = set()
+                    for raw_uid in raw_uids:
+                        try:
+                            uids.add(int(raw_uid))
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                f"permission_admin 跳过损坏的能力用户记录: {cap!r} {raw_uid!r}"
+                            )
+                    if uids:
+                        self._capabilities.setdefault(cap, set()).update(uids)
+
+            if isinstance(group_capabilities, dict):
+                for raw_cap, raw_gids in group_capabilities.items():
+                    if not isinstance(raw_cap, str) or not isinstance(raw_gids, list):
+                        continue
+                    cap = raw_cap.strip().lower()
+                    if not cap:
+                        continue
+                    gids: set[int] = set()
+                    for raw_gid in raw_gids:
+                        try:
+                            gids.add(int(raw_gid))
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                f"permission_admin 跳过损坏的群能力记录: {cap!r} {raw_gid!r}"
+                            )
+                    if gids:
+                        self._group_capabilities.setdefault(cap, set()).update(gids)
 
             if isinstance(plugins, dict):
                 for pid, row in plugins.items():
@@ -302,6 +368,99 @@ class PermissionManager:
         with self._lock:
             return sorted(self._global_whitelist)
 
+    # ── 全局能力 ──────────────────────────────────────────────
+
+    def grant_capability(self, capability: str, user_id: int) -> None:
+        cap = _normalize_capability(capability)
+        uid = int(user_id)
+        with self._lock:
+            self._capabilities.setdefault(cap, set()).add(uid)
+        self._persist_to_disk()
+
+    def revoke_capability(self, capability: str, user_id: int) -> None:
+        cap = _normalize_capability(capability)
+        uid = int(user_id)
+        with self._lock:
+            uids = self._capabilities.get(cap)
+            if uids is None:
+                return
+            uids.discard(uid)
+            if not uids:
+                self._capabilities.pop(cap, None)
+        self._persist_to_disk()
+
+    def list_capabilities(self, capability: str | None = None) -> dict[str, list[int]]:
+        cap = _normalize_capability(capability) if capability is not None else None
+        with self._lock:
+            if cap is not None:
+                uids = self._capabilities.get(cap)
+                return {cap: sorted(uids)} if uids else {}
+            return {
+                name: sorted(uids)
+                for name, uids in sorted(self._capabilities.items())
+                if uids
+            }
+
+    def list_user_capabilities(self, user_id: int) -> list[str]:
+        uid = int(user_id)
+        with self._lock:
+            if uid in self._global_blacklist:
+                return []
+            return sorted(
+                cap for cap, uids in self._capabilities.items() if uid in uids
+            )
+
+    def grant_group_capability(self, capability: str, group_id: int) -> None:
+        cap = _normalize_capability(capability)
+        gid = int(group_id)
+        with self._lock:
+            self._group_capabilities.setdefault(cap, set()).add(gid)
+        self._persist_to_disk()
+
+    def revoke_group_capability(self, capability: str, group_id: int) -> None:
+        cap = _normalize_capability(capability)
+        gid = int(group_id)
+        with self._lock:
+            gids = self._group_capabilities.get(cap)
+            if gids is None:
+                return
+            gids.discard(gid)
+            if not gids:
+                self._group_capabilities.pop(cap, None)
+        self._persist_to_disk()
+
+    def list_group_capabilities(
+        self, capability: str | None = None
+    ) -> dict[str, list[int]]:
+        cap = _normalize_capability(capability) if capability is not None else None
+        with self._lock:
+            if cap is not None:
+                gids = self._group_capabilities.get(cap)
+                return {cap: sorted(gids)} if gids else {}
+            return {
+                name: sorted(gids)
+                for name, gids in sorted(self._group_capabilities.items())
+                if gids
+            }
+
+    def has_capability(
+        self,
+        user_id: int | None,
+        capability: str,
+        *,
+        is_superuser: bool = False,
+    ) -> bool:
+        cap = _normalize_capability(capability)
+        uid = int(user_id) if user_id is not None else None
+        with self._lock:
+            if uid is not None and uid in self._global_blacklist:
+                return False
+            if is_superuser:
+                return True
+            if uid is None:
+                return False
+            return uid in self._capabilities.get(cap, set())
+
     def get_snapshot(self, plugin_id: str) -> dict[str, Any] | None:
         with self._lock:
             e = self._by_plugin.get(plugin_id)
@@ -320,11 +479,10 @@ class PermissionManager:
                 result["matcher_levels"] = dict(sorted(e.matcher_levels.items()))
             return result
 
-    def list_loaded_plugins_for_group(self, group_id: int) -> list[dict[str, Any]]:
-        """各已加载插件在指定群是否可用（未在 blocked 中即为可用）。
-
-        仅列出注册了 Matcher 的插件，纯工具/基础设施插件不显示。
-        """
+    def list_loaded_plugins_with_blocks(
+        self, blocked_plugins: set[str] | frozenset[str]
+    ) -> list[dict[str, Any]]:
+        """各已加载插件结合指定禁用集合计算可用状态。"""
         from nonebot.matcher import matchers
         from nonebot.plugin import get_loaded_plugins
 
@@ -338,20 +496,32 @@ class PermissionManager:
         loaded_ids = sorted(
             {p.id_ for p in get_loaded_plugins() if p.id_ in with_matchers}
         )
-        gid = int(group_id)
-        with self._lock:
-            by = dict(self._by_plugin)
-        rows: list[dict[str, Any]] = []
-        for pid in loaded_ids:
-            e = by.get(pid)
-            blocked = e.blocked_groups if e else set()
-            rows.append(
-                {
-                    "plugin_id": pid,
-                    "available": gid not in blocked,
-                }
-            )
-        return rows
+        return [
+            {
+                "plugin_id": pid,
+                "available": pid not in blocked_plugins,
+            }
+            for pid in loaded_ids
+        ]
+
+    def list_loaded_plugins_for_group(
+        self,
+        group_id: int | None,
+        *,
+        extra_blocked: set[str] | frozenset[str] = frozenset(),
+    ) -> list[dict[str, Any]]:
+        """各已加载插件在指定群是否可用（未在 blocked 中即为可用）。
+
+        仅列出注册了 Matcher 的插件，纯工具/基础设施插件不显示。
+        """
+        blocked = set(extra_blocked)
+        if group_id is not None:
+            gid = int(group_id)
+            with self._lock:
+                for pid, e in self._by_plugin.items():
+                    if gid in e.blocked_groups:
+                        blocked.add(pid)
+        return self.list_loaded_plugins_with_blocks(blocked)
 
     def is_context_allowed(self, plugin_id: str, user_id: int | str | None, group_id: int | str | None = None,
                            *, check_blacklist: bool = True) -> bool:
@@ -433,6 +603,8 @@ async def matcher_event_allowed(matcher: Matcher | type[Matcher], bot: Bot, even
             legacy = await resolve_event(bot, event)
             keys.append(ProviderKey.official(who, "user"))
             if who.group:
+                # Same app shares one personal openid across C2C and groups.
+                keys.append(ProviderKey.official(OfficialIdentity(who.app, who.member), "user"))
                 keys.append(ProviderKey.official(who, "group"))
             if legacy.qq:
                 keys.append(ProviderKey.onebot("user", legacy.qq))
@@ -464,8 +636,15 @@ async def matcher_event_allowed(matcher: Matcher | type[Matcher], bot: Bot, even
     required = max((levels.get(handler.call.__name__, 0) for handler in matcher.handlers), default=0)
     if (isinstance(event, InteractionCreateEvent) and event.chat_type == 1
             and level == PrivilegeLevel.NORMAL and level < required <= PrivilegeLevel.OWNER):
-        member = await bot.get_group_member(group_openid=event.group_openid, member_openid=event.group_member_openid)
-        if member.member_openid == event.group_member_openid and not member.bot:
+        from src.qq_group_members import is_qq_group_api_unavailable
+
+        try:
+            member = await bot.get_group_member(group_openid=event.group_openid, member_openid=event.group_member_openid)
+        except Exception as exc:
+            if not is_qq_group_api_unavailable(exc):
+                raise
+            member = None
+        if member is not None and member.member_openid == event.group_member_openid and not member.bot:
             level = {"admin": PrivilegeLevel.ADMIN, "owner": PrivilegeLevel.OWNER}.get(member.member_role, level)
     return level >= required
 

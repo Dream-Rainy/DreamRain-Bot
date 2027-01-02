@@ -67,8 +67,9 @@ async def test_should_bind_a_game_account_only_in_the_owners_friend_conversation
 
     assert calls == ["login"]
     assert len(sent) == 2
-    assert "私聊" in sent[0][1]["content"] and "绑定成功" in sent[1][1]["content"]
-    assert all("test-password" not in body["content"] for _, body in sent)
+    texts = [body["markdown"]["content"] if body.get("msg_type") == 2 else body["content"] for _, body in sent]
+    assert "私聊" in texts[0] and "绑定成功" in texts[1]
+    assert all("test-password" not in text for text in texts)
 
 
 @pytest.mark.parametrize("role", ["admin", "member"])

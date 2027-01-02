@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ghcr-pr-{0}', github.run_id) || 'ghcr-publish' }}
+  group: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && format('ghcr-pr-{0}', github.run_id) || 'ghcr-publish' }}
   queue: max
 
 env:
@@ -43,6 +43,8 @@ jobs:
           file: ./Dockerfile
           target: dependency-licenses
           outputs: type=local,dest=${{ runner.temp }}/dependency-licenses
+          build-args: |
+            APT_MIRROR=deb.debian.org
           cache-from: |
             type=gha,scope=image
             type=gha,scope=dependency-licenses
@@ -56,7 +58,7 @@ jobs:
           if-no-files-found: error
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -75,6 +77,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=branch
             type=ref,event=pr
@@ -84,7 +88,8 @@ jobs:
             type=raw,value=nightly,enable=${{ github.ref == 'refs/heads/master' }}
             type=raw,value=master-${{ steps.build_meta.outputs.time }},enable=${{ github.ref == 'refs/heads/master' }}
             type=raw,value=${{ steps.build_meta.outputs.version }}-${{ steps.build_meta.outputs.time }},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=sha,prefix=sha-
+            type=sha,prefix=pr-${{ github.event.pull_request.number }}-sha-,enable=${{ github.event_name == 'pull_request' }}
+            type=sha,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
 
       - name: Build Docker image
         id: image
@@ -92,7 +97,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -101,6 +106,7 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
           build-args: |
+            APT_MIRROR=deb.debian.org
             IMAGE_SOURCE=https://github.com/${{ github.repository }}
             VCS_REF=${{ github.sha }}
           cache-from: |
@@ -110,12 +116,95 @@ jobs:
 
       - name: Apply GHCR version retention
         timeout-minutes: 5
-        if: success() && github.event_name != 'pull_request'
+        if: success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PUBLISHED_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           python3 scripts/ghcr_retention.py \
             --repository "$GITHUB_REPOSITORY" \
+            --published-digest "$PUBLISHED_DIGEST" \
+            --apply
+
+  build-management:
+    name: Build and publish management image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate build metadata
+        id: build_meta
+        shell: bash
+        run: |
+          echo "time=$(TZ=Asia/Shanghai date +'%H%M%S')" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/dreamrain-management
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=raw,value=next,enable=${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-') }}
+            type=raw,value=nightly,enable=${{ github.ref == 'refs/heads/master' }}
+            type=raw,value=master-${{ steps.build_meta.outputs.time }},enable=${{ github.ref == 'refs/heads/master' }}
+            type=raw,value=${{ steps.build_meta.outputs.version }}-${{ steps.build_meta.outputs.time }},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,prefix=pr-${{ github.event.pull_request.number }}-sha-,enable=${{ github.event_name == 'pull_request' }}
+            type=sha,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
+
+      - name: Build management Docker image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.management
+          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=DreamRain-Bot standalone management web console
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.created=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          build-args: |
+            APT_MIRROR=deb.debian.org
+            IMAGE_SOURCE=https://github.com/${{ github.repository }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha,scope=management-image
+          cache-to: type=gha,scope=management-image,mode=max
+
+      - name: Apply GHCR version retention
+        timeout-minutes: 5
+        if: success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISHED_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          python3 scripts/ghcr_retention.py \
+            --repository "${GITHUB_REPOSITORY_OWNER}/dreamrain-management" \
             --published-digest "$PUBLISHED_DIGEST" \
             --apply

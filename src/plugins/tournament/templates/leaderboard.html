@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    {% if font_inter_uri %}
+    @font-face {
+      font-family: "TourInter";
+      src: url("{{ font_inter_uri }}") format("truetype");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    {% endif %}
+    {% if font_cjk_uri %}
+    @font-face {
+      font-family: "TourSans";
+      src: url("{{ font_cjk_uri }}") format("truetype");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    {% endif %}
+    {% if font_jp_uri %}
+    @font-face {
+      font-family: "TourJP";
+      src: url("{{ font_jp_uri }}") format("truetype");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    {% endif %}
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 780px;
+      background: #0b0e17;
+      font-family: "TourInter", "TourSans", "TourJP", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #f8fafc;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .canvas {
+      position: relative;
+      width: 780px;
+      padding: 20px 20px 18px;
+      background:
+        radial-gradient(ellipse 68% 36% at 18% 6%, rgba(56, 189, 248, 0.22) 0%, rgba(11, 14, 23, 0) 70%),
+        radial-gradient(ellipse 60% 34% at 86% 12%, rgba(234, 179, 8, 0.18) 0%, rgba(11, 14, 23, 0) 72%),
+        radial-gradient(ellipse 70% 40% at 50% 96%, rgba(37, 99, 235, 0.18) 0%, rgba(11, 14, 23, 0) 72%),
+        linear-gradient(180deg, #0d1220 0%, #090c14 100%);
+      overflow: hidden;
+    }
+
+    /* Subtle geometric top accent bar */
+    .top-banner {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 22px;
+      border-radius: 16px;
+      background:
+        linear-gradient(135deg, rgba(24, 28, 42, 0.96) 0%, rgba(16, 19, 29, 0.98) 100%);
+      border: 1.5px solid rgba(214, 185, 114, 0.62);
+      box-shadow:
+        0 10px 28px rgba(0, 0, 0, 0.45),
+        inset 0 1px 0 rgba(255, 244, 214, 0.14);
+    }
+
+    .banner-left {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .banner-kicker {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .slug-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #d8bc78 0%, #b3924b 100%);
+      color: #14120c;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    .diamond {
+      color: #d8bc78;
+      font-size: 11px;
+      line-height: 1;
+    }
+
+    .board-kicker-text {
+      font-size: 13px;
+      font-weight: 600;
+      color: #e6d19a;
+      letter-spacing: 0.04em;
+    }
+
+    .event-title {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1.24;
+      letter-spacing: -0.01em;
+      color: #ffffff;
+      word-break: break-word;
+    }
+
+    .banner-right {
+      flex: none;
+      text-align: right;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+    }
+
+    .update-time {
+      font-size: 13px;
+      font-weight: 600;
+      color: #cbd5e1;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .count-tag {
+      font-size: 11px;
+      font-weight: 600;
+      color: #94a3b8;
+      letter-spacing: 0.03em;
+    }
+
+    /* Main gold-bordered obsidian panel */
+    .board-panel {
+      margin-top: 14px;
+      padding: 18px 20px 18px;
+      border-radius: 18px;
+      background: rgba(15, 17, 24, 0.94);
+      border: 1.5px solid rgba(214, 185, 114, 0.56);
+      box-shadow:
+        0 14px 36px rgba(0, 0, 0, 0.5),
+        inset 0 1px 0 rgba(255, 245, 220, 0.08);
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .panel-title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .panel-title {
+      font-size: 18px;
+      font-weight: 800;
+      color: #f8fafc;
+      letter-spacing: 0.02em;
+    }
+
+    .top-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 11px;
+      border-radius: 4px;
+      background: linear-gradient(135deg, #c7ac6b 0%, #9b7f40 100%);
+      color: #13110c;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      transform: skewX(-10deg);
+    }
+
+    .top-badge > span {
+      transform: skewX(10deg);
+    }
+
+    .track-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .panel-sub {
+      font-size: 12px;
+      color: #94a3b8;
+      white-space: nowrap;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 46px 16px;
+      color: #94a3b8;
+      font-size: 15px;
+      background: rgba(255, 255, 255, 0.03);
+      border-radius: 10px;
+      border: 1px dashed rgba(148, 163, 184, 0.28);
+    }
+
+    /* Inner framed blocks (qualified vs chasing) */
+    .rank-frame {
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: #141720;
+    }
+
+    .rank-frame.chasing {
+      border-color: rgba(148, 163, 184, 0.35);
+    }
+
+    .rank-frame.incomplete {
+      border-style: dashed;
+      border-color: rgba(245, 158, 11, 0.45);
+      background: #14161e;
+    }
+
+    .incomplete-divider {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 14px 2px 10px;
+    }
+
+    .incomplete-divider::before,
+    .incomplete-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: linear-gradient(90deg, rgba(245, 158, 11, 0.15), rgba(245, 158, 11, 0.65), rgba(245, 158, 11, 0.15));
+    }
+
+    .incomplete-divider-text {
+      font-size: 12px;
+      font-weight: 700;
+      color: #fbbf24;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .incomplete-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      color: #fcd34d;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .rank-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 18px;
+      background: #161923;
+    }
+
+    .rank-row:nth-child(even) {
+      background: #1d212d;
+    }
+
+    .rank-row.rank-1 {
+      background: linear-gradient(90deg, rgba(245, 158, 11, 0.16) 0%, rgba(22, 25, 35, 0.96) 52%);
+    }
+
+    .rank-row.rank-2 {
+      background: linear-gradient(90deg, rgba(148, 163, 184, 0.15) 0%, rgba(29, 33, 45, 0.96) 52%);
+    }
+
+    .rank-row.rank-3 {
+      background: linear-gradient(90deg, rgba(234, 88, 12, 0.15) 0%, rgba(22, 25, 35, 0.96) 52%);
+    }
+
+    .rank-num {
+      flex: none;
+      width: 34px;
+      text-align: center;
+      font-size: 20px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: #cbd5e1;
+    }
+
+    .rank-1 .rank-num {
+      color: #fbbf24;
+      text-shadow: 0 0 12px rgba(251, 191, 36, 0.45);
+    }
+
+    .rank-2 .rank-num {
+      color: #e2e8f0;
+      text-shadow: 0 0 10px rgba(226, 232, 240, 0.32);
+    }
+
+    .rank-3 .rank-num {
+      color: #fb923c;
+      text-shadow: 0 0 10px rgba(251, 146, 60, 0.35);
+    }
+
+    .row-main {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .name-row {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .player-name {
+      font-size: 17px;
+      font-weight: 700;
+      color: #ffffff;
+      letter-spacing: 0.01em;
+      word-break: break-word;
+    }
+
+    .member-tag {
+      font-size: 12px;
+      font-weight: 500;
+      color: #94a3b8;
+    }
+
+    .gap-tag {
+      font-size: 12px;
+      font-weight: 700;
+      color: #f87171;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .games-row {
+      margin-top: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .game-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.35;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .game-pill.uploaded {
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+      color: #e0f2fe;
+    }
+
+    .game-pill.uploaded .game-score {
+      font-weight: 800;
+      color: #7dd3fc;
+    }
+
+    .game-pill.missing {
+      background: rgba(148, 163, 184, 0.08);
+      border: 1px dashed rgba(148, 163, 184, 0.3);
+      color: #94a3b8;
+    }
+
+    .row-score {
+      flex: none;
+      text-align: right;
+      min-width: 92px;
+    }
+
+    .score-value {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1.1;
+      color: #ffffff;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .rank-1 .score-value {
+      color: #fde68a;
+    }
+
+    .score-unit {
+      font-size: 12px;
+      font-weight: 600;
+      color: #94a3b8;
+      margin-left: 2px;
+    }
+
+    .score-sub {
+      margin-top: 3px;
+      font-size: 11px;
+      font-weight: 500;
+      color: #94a3b8;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Cyan cutoff line divider */
+    .cutoff-line {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 12px 2px;
+    }
+
+    .cutoff-line.bottom-only {
+      margin-bottom: 2px;
+    }
+
+    .cutoff-line::before,
+    .cutoff-line::after {
+      content: "";
+      flex: 1;
+      height: 1.5px;
+      background: linear-gradient(90deg, rgba(56, 189, 248, 0.2), rgba(56, 189, 248, 0.85), rgba(56, 189, 248, 0.2));
+    }
+
+    .cutoff-text {
+      font-size: 13px;
+      font-weight: 700;
+      color: #38bdf8;
+      letter-spacing: 0.03em;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    /* Bottom info bar */
+    .footer-bar {
+      margin-top: 12px;
+      padding: 10px 18px;
+      border-radius: 10px;
+      background: rgba(15, 17, 24, 0.9);
+      border: 1px solid rgba(214, 185, 114, 0.36);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+
+    .footer-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .footer-right {
+      color: #94a3b8;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+{% autoescape true %}
+  {% macro render_row(row) %}
+  <div class="rank-row{% if row.is_complete and row.rank <= 3 %} rank-{{ row.rank }}{% endif %}">
+    <div class="rank-num">{{ row.rank if row.is_complete else "—" }}</div>
+    <div class="row-main">
+      <div class="name-row">
+        <span class="player-name">{{ row.display_name }}</span>
+        {% if row.member_count %}
+        <span class="member-tag">{{ row.member_count }} 人队伍</span>
+        {% endif %}
+        {% if not row.is_complete %}
+        <span class="incomplete-pill">未完赛 · 暂不可晋级</span>
+        {% elif row.cutoff_gap %}
+        <span class="gap-tag">距晋级线 {{ row.cutoff_gap }}</span>
+        {% endif %}
+      </div>
+      {% if row.games %}
+      <div class="games-row">
+        {% for game in row.games %}
+        <span class="game-pill {% if game.uploaded %}uploaded{% else %}missing{% endif %}">
+          <span>{{ game.name }}</span>
+          <span class="game-score">{{ game.score }}</span>
+        </span>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+    <div class="row-score">
+      <div class="score-value">{{ row.total_points }}<span class="score-unit">pt</span></div>
+      {% if row.selected_count %}
+      <div class="score-sub">已传 {{ row.uploaded_count }}/{{ row.selected_count }} 项</div>
+      {% endif %}
+    </div>
+  </div>
+  {% endmacro %}
+
+  <div class="canvas">
+    <div class="top-banner">
+      <div class="banner-left">
+        <div class="banner-kicker">
+          {% if event_slug %}
+          <span class="slug-pill">{{ event_slug }}</span>
+          {% endif %}
+          <span class="diamond">✦</span>
+          <span class="board-kicker-text">{{ board_title }}</span>
+          <span class="diamond">✦</span>
+        </div>
+        <div class="event-title">{{ event_name }}</div>
+      </div>
+      <div class="banner-right">
+        <div class="update-time">更新 {{ generated_at }}</div>
+        <div class="count-tag">{{ total_participants }} 名上榜</div>
+      </div>
+    </div>
+
+    <div class="board-panel">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <span class="panel-title">{{ subject_label }}</span>
+          {% if cutoff_rank %}
+          <span class="top-badge"><span>TOP {{ cutoff_rank }}</span></span>
+          {% endif %}
+          {% if track_label %}
+          <span class="track-chip">{{ track_label }}</span>
+          {% endif %}
+        </div>
+        <div class="panel-sub">{{ completion_label or "实时积分排名" }}</div>
+      </div>
+
+      {% if not rows %}
+      <div class="empty-state">暂无排名成绩</div>
+      {% else %}
+      {% if qualified_rows %}
+      <div class="rank-frame">
+        {% for row in qualified_rows %}
+          {{ render_row(row) }}
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if cutoff_summary %}
+      <div class="cutoff-line{% if not chasing_rows and not incomplete_rows %} bottom-only{% endif %}">
+        <span class="cutoff-text">{{ cutoff_summary }}</span>
+      </div>
+      {% endif %}
+
+      {% if chasing_rows %}
+      <div class="rank-frame chasing">
+        {% for row in chasing_rows %}
+          {{ render_row(row) }}
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if incomplete_rows %}
+      <div class="incomplete-divider">
+        <span class="incomplete-divider-text">未完赛区 · 暂不计入正式排名与晋级名额（{{ incomplete_rows | length }} 名）</span>
+      </div>
+      <div class="rank-frame incomplete">
+        {% for row in incomplete_rows %}
+          {{ render_row(row) }}
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% endif %}
+    </div>
+
+    <div class="footer-bar">
+      <div class="footer-left">
+        <span class="diamond">✦</span>
+        <span>DreamRain Tournament</span>
+      </div>
+      <div class="footer-right">/tour me · /tour rank{% if event_slug %} {{ event_slug }}{% endif %} --text</div>
+    </div>
+  </div>
+{% endautoescape %}
+</body>
+</html>

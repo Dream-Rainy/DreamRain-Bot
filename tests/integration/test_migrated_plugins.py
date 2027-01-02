@@ -183,7 +183,9 @@ async def test_ended_event_preserves_historical_scores_and_members_when_registra
 
     assert await team.members.all().values_list("id", flat=True) == [historical.id]
     assert (await Team.get(id=team.id)).scores == {"song": {"achievements": 100.5}}
-    assert "赛事已暂停" in sent[-1][1]["content"]
+    body = sent[-1][1]
+    reply_text = body["markdown"]["content"] if body.get("msg_type") == 2 else body["content"]
+    assert "赛事已暂停" in reply_text
 
 
 async def test_scheduled_feature_disabled_on_the_selected_protocol_cannot_send(seeded_song_db, qq_transport, monkeypatch):

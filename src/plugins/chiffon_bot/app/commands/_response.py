@@ -100,6 +100,9 @@ async def send_qq_response(bot, event, response: BotResponse) -> None:
             ))
         log_qq_song_timing(event, menu_send=perf_counter() - started)
         return
+    if response.markdown and response.image is None:
+        await send_to_event(bot, event, QQMessage(QQSegment.markdown(response.markdown)))
+        return
     message = QQMessage()
     if response.text:
         message.append(QQSegment.text(response.text))

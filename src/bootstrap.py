@@ -81,4 +81,8 @@ def init_nonebot_app():
     if "qq" in protocols:
         restrict_legacy_matchers(nonebot.get_loaded_plugins())
 
+    from src.plugins import management
+
+    management.register_startup(driver)
+
     return driver

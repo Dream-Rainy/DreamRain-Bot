@@ -13,6 +13,7 @@ class AdapterCapability(StrEnum):
     PRIVATE_SEND = "private_send"
     IMAGE = "image"
     MENTION = "mention"
+    MARKDOWN = "markdown"
     MESSAGE_REFERENCE = "message_reference"
     GROUP_MEMBER_INFO = "group_member_info"
 
@@ -37,7 +38,30 @@ def get_capabilities(bot: Any) -> set[AdapterCapability]:
         capabilities.update((AdapterCapability.IMAGE, AdapterCapability.MENTION))
     if isinstance(bot, OneBot):
         capabilities.add(AdapterCapability.MESSAGE_REFERENCE)
+    if _supports_markdown(bot):
+        capabilities.add(AdapterCapability.MARKDOWN)
     return capabilities
+
+
+def _supports_markdown(bot: Any) -> bool:
+    if isinstance(bot, QQBot):
+        return True
+    if isinstance(bot, OneBot):
+        return False
+    # Dynamic Bot.__getattr__ is not evidence that an arbitrary flag exists.
+    if getattr(type(bot), "supports_markdown", False):
+        return True
+    instance_vars = getattr(bot, "__dict__", None)
+    if isinstance(instance_vars, dict) and instance_vars.get("supports_markdown"):
+        return True
+    adapter = getattr(bot, "adapter", None)
+    get_name = getattr(adapter, "get_name", None)
+    if not callable(get_name):
+        return False
+    name = str(get_name()).strip().lower()
+    if "onebot" in name:
+        return False
+    return name in {"qq", "qqguild", "qq official"} or name.startswith("qq")
 
 
 def require_capability(bot: Any, capability: AdapterCapability) -> None:

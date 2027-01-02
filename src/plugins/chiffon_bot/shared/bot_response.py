@@ -43,6 +43,7 @@ class BotResponse:
     reply_to: int | str | None = None
     suffix: str | None = None
     choices: CommandChoices | None = None
+    markdown: str | None = None
 
     def __bool__(self) -> bool:
-        return bool(self.text or self.image or self.suffix)
+        return bool(self.text or self.image or self.suffix or self.markdown)

@@ -1,0 +1,86 @@
+# syntax=docker/dockerfile:1.7
+
+ARG APT_MIRROR=deb.debian.org
+
+FROM node:22-slim AS web-builder
+WORKDIR /build/web/management-ui
+COPY web/management-ui/package.json web/management-ui/package-lock.json ./
+RUN npm ci
+COPY web/management-ui/index.html web/management-ui/tsconfig.json web/management-ui/vite.config.ts ./
+COPY web/management-ui/src ./src
+RUN npm run build
+
+FROM astral/uv:python3.12-bookworm-slim AS py-builder
+WORKDIR /app
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
+    UV_DEFAULT_INDEX="https://pypi.org/simple" \
+    UV_COMPILE_BYTECODE=1 \
+    UV_CACHE_DIR=/app/.cache/uv \
+    UV_HTTP_TIMEOUT=120 \
+    UV_LINK_MODE=copy
+
+RUN --mount=type=cache,target=/app/.cache/uv \
+    uv venv /app/.venv && \
+    uv pip install --python /app/.venv/bin/python \
+        "fastapi>=0.115,<1" \
+        "uvicorn[standard]>=0.32,<1" \
+        "sqlalchemy[asyncio]>=2.0,<3" \
+        "aiosqlite>=0.20,<1" \
+        "asyncpg>=0.30,<1" \
+        "greenlet>=3.0"
+
+FROM python:3.12-slim
+ARG APT_MIRROR
+
+RUN if [ -n "${APT_MIRROR}" ] && [ "${APT_MIRROR}" != "deb.debian.org" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates tini && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+ARG UID=1000
+ARG GID=1001
+
+ENV UID=${UID} \
+    GID=${GID} \
+    TZ=Asia/Shanghai \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONIOENCODING=utf-8 \
+    PYTHONPATH=/app \
+    PATH="/app/.venv/bin:$PATH"
+
+RUN if ! getent group "$GID" >/dev/null; then \
+        groupadd -g "$GID" appuser; \
+    fi && \
+    useradd -m -u "$UID" -g "$GID" -s /bin/bash appuser
+
+WORKDIR /app
+
+COPY --from=py-builder --chown=${UID}:${GID} /app/.venv /app/.venv
+COPY --chown=${UID}:${GID} src/management_web /app/src/management_web
+COPY --chown=${UID}:${GID} scripts/management_relay.py /app/scripts/management_relay.py
+COPY --from=web-builder --chown=${UID}:${GID} /build/web/management /app/web/management
+COPY --chown=${UID}:${GID} LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/dreamrain-management/
+COPY LICENSES/ /usr/share/doc/dreamrain-management/licenses/
+
+RUN mkdir -p /app/data && chown -R ${UID}:${GID} /app/data
+
+USER ${UID}:${GID}
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/manage/api/health', timeout=3)" || exit 1
+
+EXPOSE 8765
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["python", "scripts/management_relay.py", "--host", "0.0.0.0", "--port", "8765"]
+
+ARG IMAGE_SOURCE=""
+ARG VCS_REF=""
+ENV IMAGE_SOURCE="${IMAGE_SOURCE}" \
+    VCS_REF="${VCS_REF}"
+LABEL org.opencontainers.image.source="${IMAGE_SOURCE}" \
+      org.opencontainers.image.description="DreamRain-Bot standalone management web console" \
+      org.opencontainers.image.revision="${VCS_REF}"

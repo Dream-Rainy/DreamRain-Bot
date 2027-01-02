@@ -10,6 +10,7 @@ from datetime import timedelta
 from arcade_helper.search import MatchType, SongQueryResult
 from nonebot import on_message
 from nonebot.adapters import Bot, Event
+from nonebot.adapters.qq import GroupMessageCreateEvent
 from nonebot.internal.matcher import Matcher
 from nonebot.log import logger
 from nonebot.params import EventPlainText
@@ -417,12 +418,13 @@ def register_natural_language_commands() -> None:
     ):
         text = strip_command_start(plain_text.strip()).lstrip()
         message_id = get_message_id(event)
+        is_group = isinstance(event, GroupMessageCreateEvent)
         song_games_query = _extract_song_games_query(text)
         if song_games_query:
             await ack_message(event, bot)
             logger.info(f"[NL] arcade-songs 游戏查询: {song_games_query!r}")
             await finish_with(
-                await query_arcade_song_games(song_games_query, message_id)
+                await query_arcade_song_games(song_games_query, message_id, group=is_group)
             )
 
         artist_songs_query = _extract_artist_songs_query(text)
@@ -430,7 +432,7 @@ def register_natural_language_commands() -> None:
             game_code, artist = artist_songs_query
             await ack_message(event, bot)
             logger.info(f"[NL] arcade-songs 曲师查询: {game_code} {artist!r}")
-            await finish_with(await query_arcade_artist(game_code, artist, message_id))
+            await finish_with(await query_arcade_artist(game_code, artist, message_id, group=is_group))
 
         arcade_query = _extract_arcade_song_query(text)
         if arcade_query is not None:
@@ -441,7 +443,7 @@ def register_natural_language_commands() -> None:
             game_code, query = arcade_query
             await ack_message(event, bot)
             logger.info(f"[NL] arcade-songs 查歌: {game_code} {query!r}")
-            await finish_with(await query_arcade_song(game_code, query, message_id))
+            await finish_with(await query_arcade_song(game_code, query, message_id, group=is_group))
 
         song_query = _extract_song_query(text)
 

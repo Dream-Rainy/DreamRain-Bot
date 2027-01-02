@@ -30,13 +30,16 @@ PilotFeature = Literal[
     "mai.song", "chuni.song", "whateat.eat", "openid", "accounts", "events", "clanbattle",
     "arena", "autopcr", "calendar", "management", "aliases", "arcade.query", "fortune",
     "memes", "wordcloud", "guess_song", "wordle", "tarot", "picstatus",
-    "githubcard", "bilibili", "permission_admin",
+    "githubcard", "bilibili", "permission_admin", "tournament",
 ]
 ENTERTAINMENT_PLUGINS = {key: "nonebot_plugin_" + key for key in ("fortune", "memes", "wordcloud", "guess_song")}
 ENTERTAINMENT_PLUGINS["whateat.eat"] = "nonebot_plugin_whateat_pic"
 ENTERTAINMENT = set(ENTERTAINMENT_PLUGINS)
-BOUND_FEATURES = ENTERTAINMENT | {"accounts", "events", "clanbattle", "arena", "autopcr", "calendar", "management", "aliases", "wordle"}
-NATIVE_FEATURES = {"accounts", "calendar", "management", "aliases"}
+BOUND_FEATURES = ENTERTAINMENT | {
+    "accounts", "events", "clanbattle", "arena", "autopcr", "calendar",
+    "management", "aliases", "wordle", "tournament",
+}
+NATIVE_FEATURES = {"accounts", "calendar", "management", "aliases", "tournament"}
 SONG_LOOKUPS = {"mai.song", "chuni.song", "arcade.query"}
 
 
@@ -89,8 +92,8 @@ class RoutedPermission(Permission):
             if "qq" not in self.protocols:
                 return False
             if not (button or self.continuation or (self.passive and group) or is_qq_command_event(
-                event, bot.config.command_start, allow_targets=uses_bindings or self.feature == "openid",
-                bare_targets=self.member_target or self.feature in {"openid", "memes"},
+                event, bot.config.command_start, allow_targets=uses_bindings or self.feature in {"openid", "permission_admin"},
+                bare_targets=self.member_target or self.feature in {"openid", "memes", "permission_admin"},
             )):
                 return False
             if self.stateless:

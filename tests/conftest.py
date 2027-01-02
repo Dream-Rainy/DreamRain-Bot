@@ -202,7 +202,13 @@ async def seeded_song_db(tmp_path: Path, loaded_chiffon_bot, uuid_storage, monke
         await lxns_client.data.lifecycle.start()
         yield
     finally:
+        from tortoise.connection import connections
+
         await Tortoise.close_connections()
+        await Tortoise._reset_apps()
+        Tortoise._inited = False
+        if connections._db_config:
+            connections._db_config.clear()
 
 
 @pytest.fixture()

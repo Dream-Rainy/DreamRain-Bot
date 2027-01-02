@@ -267,6 +267,59 @@ def test_daily_table_lists_out_of_range_records_in_the_existing_review_group(rep
     ]
 
 
+def test_daily_data_includes_structured_per_player_boss_and_attack_details(reports):
+    from src.plugins.priconne.clanbattle.period import BattlePeriod
+
+    # Arrange: 3 roster members (one partial with 2 bosses, one finished, one unattacked) + 1 yesterday record
+    event = BattlePeriod(42, ts(1, 5), ts(6, 0))
+    now = ts(3, 19, 30)
+    records = [
+        {"id": 101, "pcrid": 1, "name": "甲", "time": ts(3, 8, 15), "flag": 0, "lap": 12, "boss": "3", "damage": 14_500_000, "effective_damage": 14_500_000, "killed": False},
+        {"id": 102, "pcrid": 1, "name": "甲", "time": ts(3, 12, 40), "flag": 1, "lap": 13, "boss": "1", "damage": 8_000_000, "effective_damage": 6_200_000, "killed": True},
+        {"id": 103, "pcrid": 2, "name": "乙", "time": ts(3, 9, 0), "flag": 0, "lap": 12, "boss": "5", "damage": 18_000_000},
+        {"id": 104, "pcrid": 2, "name": "乙", "time": ts(3, 10, 0), "flag": 0, "lap": 12, "boss": "5", "damage": 17_000_000},
+        {"id": 105, "pcrid": 2, "name": "乙", "time": ts(3, 11, 0), "flag": 0, "lap": 13, "boss": "4", "damage": 19_000_000},
+        {"id": 99, "pcrid": 3, "name": "丙", "time": ts(2, 22, 0), "flag": 0, "lap": 10, "boss": "2", "damage": 12_000_000},
+    ]
+    config = {"member_by_id": {"1": "甲", "2": "乙", "3": "丙"}, "member_updated_at": now}
+
+    # Act
+    data = reports.daily_data(records, config, now, event)
+
+    # Assert: keeps existing cards/sections untouched while adding structured players list
+    assert data["cards"] == []
+    assert "players" in data
+    by_id = {p["pcrid"]: p for p in data["players"]}
+    assert set(by_id) == {"1", "2", "3"}
+
+    p1 = by_id["1"]
+    assert p1["name"] == "甲"
+    assert p1["in_roster"] is True
+    assert p1["knife"] == 1.5
+    assert p1["remaining"] == 1.5
+    assert p1["knife_label"] == "1.5刀"
+    assert p1["bosses"] == [1, 3]
+    assert p1["full"] == 1 and p1["tail"] == 1 and p1["comp"] == 0
+    assert p1["total_damage"] == 22_500_000
+    assert [a["boss"] for a in p1["attacks"]] == [3, 1]
+    assert p1["attacks"][0]["time_text"] == "08:15"
+    assert p1["attacks"][1]["killed"] is True
+
+    p2 = by_id["2"]
+    assert p2["knife"] == 3
+    assert p2["remaining"] == 0
+    assert p2["bosses"] == [4, 5]
+    assert p2["total_damage"] == 54_000_000
+
+    p3 = by_id["3"]
+    assert p3["knife"] == 0
+    assert p3["remaining"] == 3
+    assert p3["status_group"] == "暂无记录"
+    assert p3["bosses"] == []
+    assert p3["attacks"] == []
+    assert p3["total_damage"] == 0
+
+
 def test_status_renders_the_japanese_middle_dot_with_a_font_that_lacks_it(reports, monkeypatch):
     from base64 import b64decode
     from io import BytesIO

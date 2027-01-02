@@ -27,6 +27,7 @@ from arcade_helper.core.errors import AccountConflictError, AccountNotBoundError
 from arcade_helper.users import PlatformIdentity
 from src.plugin_routing import register_feature
 from src.qq_identity import account_identity, resolve_event
+from src.qq_markdown import HelpItem
 from src.plugins.platform_adapter.context import get_message_id, get_reply_message
 from ...shared.bot_response import BotResponse
 from ...shared.handlers.generic_song_info import generic_song_info
@@ -79,7 +80,20 @@ def register_maimai_commands(maimai_group):
     register_game_commands(
         maimai_group,
         get_maimai_adapter(),
-        extra_help_lines=["拍照曲绘查歌：/mai.pic（附图或回复图片）"],
+        extra_help_lines=[
+            "查看 B50：/mai.b50",
+            "查看 R50：/mai.r50",
+            "玩家资料：/mai.profile",
+            "Rating 趋势：/mai.trend",
+            "拍照曲绘查歌：/mai.pic（附图或回复图片）",
+        ],
+        extra_help_items=[
+            HelpItem("/mai.b50", "查看 Best 50 成绩图", auto_send=True),
+            HelpItem("/mai.r50", "查看 Recent 50 成绩图", auto_send=True),
+            HelpItem("/mai.profile", "查看玩家资料卡", auto_send=True),
+            HelpItem("/mai.trend", "查看 Rating 趋势图", auto_send=True),
+            HelpItem("/mai.pic", "拍照曲绘查歌（附图或回复图片）", label="/mai.pic [附图]"),
+        ],
     )
 
     async def get_userinfo(matcher: type[Matcher], user_id: str) -> User | NoReturn:
@@ -175,11 +189,25 @@ def register_maimai_commands(maimai_group):
             await finish_with(BotResponse(text="没有识别到可匹配的 maimai 曲绘", reply_to=get_message_id(event)))
 
         if not result.is_confident:
+            from src.qq_markdown import render_help_markdown
+
             lines = ["识别结果不够确定，可能是："]
+            items = []
             for match in result.matches[:3]:
                 lines.append(f"[{match.song_id}] {match.title}（距离 {match.distance}）")
+                items.append(HelpItem(
+                    f"/mai.song {match.song_id}",
+                    f"距离 {match.distance}",
+                    label=f"[{match.song_id}] {match.title}",
+                    auto_send=True,
+                ))
             lines.append("\n可以用 /mai.song <ID> 查询其中一首。")
-            await finish_with(BotResponse(text="\n".join(lines), reply_to=get_message_id(event)))
+            markdown = render_help_markdown(
+                "识别结果不够确定，点击候选查歌",
+                items,
+                group=isinstance(event, GroupMessageCreateEvent),
+            )
+            await finish_with(BotResponse(text="\n".join(lines), markdown=markdown, reply_to=get_message_id(event)))
 
         response = await generic_song_info(best.song_id, event.get_user_id(), get_message_id(event), get_maimai_adapter())
         await finish_with(response)

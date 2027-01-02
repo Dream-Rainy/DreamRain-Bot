@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1.7
 
+ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+
 FROM astral/uv:python3.12-bookworm-slim AS builder
+ARG APT_MIRROR
 WORKDIR /app
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_DEFAULT_INDEX="https://pypi.org/simple" \
@@ -15,7 +18,9 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_HTTP_TIMEOUT=120 \
     UV_LINK_MODE=copy
 
-RUN sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources && \
+RUN if [ -n "${APT_MIRROR}" ] && [ "${APT_MIRROR}" != "deb.debian.org" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config libssl-dev && \
     apt-get clean && \
@@ -59,8 +64,11 @@ RUN mkdir -p /app/assets/plugins/chiffon_bot/shared/render_templates && \
        /app/assets/plugins/chiffon_bot/shared/render_templates/
 
 FROM astral/uv:python3.12-bookworm-slim
+ARG APT_MIRROR
 
-RUN sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources && \
+RUN if [ -n "${APT_MIRROR}" ] && [ "${APT_MIRROR}" != "deb.debian.org" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \

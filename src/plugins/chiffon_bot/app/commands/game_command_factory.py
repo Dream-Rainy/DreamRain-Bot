@@ -10,11 +10,15 @@ import re
 
 from nonebot import on_message, logger
 from nonebot.adapters import Bot, Event, Message
+from nonebot.adapters.qq import GroupMessageCreateEvent
 from nonebot.params import CommandArg, EventPlainText, RawCommand
 
+from src.command_syntax import bare_command_matcher
 from src.plugins.platform_adapter.context import get_message_id
 from src.plugin_routing import register_feature
+from src.qq_markdown import HelpItem, render_help_markdown
 
+from ...shared.bot_response import BotResponse
 from ...shared.game.adapter import DomainAdapter
 from ...shared.handlers.generic_random_song import generic_random_song
 from ...shared.handlers.generic_song_info import generic_song_info
@@ -29,6 +33,7 @@ def register_game_commands(
     adapter: DomainAdapter,
     *,
     extra_help_lines: list[str] | None = None,
+    extra_help_items: list[HelpItem] | None = None,
 ) -> None:
     """为一组命令前缀注册该游戏的所有标准命令。
 
@@ -42,14 +47,22 @@ def register_game_commands(
 
     # ── help ──────────────────────────────────────────────────────────────
     help_cmd = group.command("help", force_whitespace=True)
+    bare_cmd = bare_command_matcher(command_group)
     register_feature(help_cmd, feature, stateless=True)
+    register_feature(bare_cmd, feature, stateless=True)
 
-    @help_cmd.handle()
-    async def _help():
+    help_items: list[HelpItem] = [
+        HelpItem(f"/{command_group}.song ", "查询乐曲信息", label=f"/{command_group}.song [歌曲名/ID]"),
+        HelpItem(f"/{command_group}.alias ", "查询乐曲别名", label=f"/{command_group}.alias [歌曲名/ID]"),
+        HelpItem(f"/{command_group}.random", "随机乐曲（可附加难度范围）", auto_send=True),
+        *(extra_help_items or ()),
+    ]
+
+    async def _send_help(event: Event):
         extra = ""
         if extra_help_lines:
             extra = "".join(f"{line}\n" for line in extra_help_lines)
-        await help_cmd.finish(
+        plain = (
             f"[{adapter.display_name}] 帮助\n"
             f"查询乐曲信息：/{command_group}.song [歌曲名/ID]\n"
             f"查询乐曲别名：/{command_group}.alias [歌曲名/ID]\n"
@@ -58,6 +71,21 @@ def register_game_commands(
             f"  示例：13(定数13.0~13.5) / 13+(13.6~13.9)\n"
             f"       12-13 / 13.5 / 12-13+\n"
         )
+        markdown = render_help_markdown(
+            f"{adapter.display_name} 帮助",
+            help_items,
+            group=isinstance(event, GroupMessageCreateEvent),
+            footer="难度范围示例：13（13.0~13.5）/ 13+（13.6~13.9）/ 12-13 / 13.5 / 12-13+",
+        )
+        await finish_with(BotResponse(text=plain, markdown=markdown))
+
+    @help_cmd.handle()
+    async def _help(event: Event):
+        await _send_help(event)
+
+    @bare_cmd.handle()
+    async def _bare_help(event: Event):
+        await _send_help(event)
 
     # ── song ──────────────────────────────────────────────────────────────
     song_cmd = group.command("song", force_whitespace=True)
@@ -84,9 +112,16 @@ def register_game_commands(
         if not query:
             await alias_cmd.finish(f"请输入要查询的歌曲名或 ID，例如：/{gc}.alias 1")
 
-        from .alias import alias_query_text
-        from ...shared.bot_response import BotResponse
-        await finish_with(BotResponse(text=await alias_query_text(gc, query), reply_to=get_message_id(event)))
+        from .alias import alias_query_response
+        await finish_with(
+            await alias_query_response(
+                gc,
+                query,
+                group=isinstance(event, GroupMessageCreateEvent),
+                alias_command=f"/{command_group}.alias",
+                reply_to=get_message_id(event),
+            )
+        )
 
     # ── random ────────────────────────────────────────────────────────────
     random_cmd = group.command("random", force_whitespace=True)

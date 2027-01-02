@@ -54,6 +54,7 @@ class BotCatalogClient:
         auto_sync_interval_seconds: int = 86400,
         auto_sync_startup_delay_seconds: int = 300,
         background_refresh_delay_seconds: float = 5.0,
+        sync_pacing_seconds: float | None = None,
     ) -> None:
         self.data = data
         self.songs = song_store
@@ -64,11 +65,17 @@ class BotCatalogClient:
         self.auto_sync_interval_seconds = max(60, int(auto_sync_interval_seconds))
         self.auto_sync_startup_delay_seconds = max(0, int(auto_sync_startup_delay_seconds))
         self.background_refresh_delay_seconds = max(0.0, float(background_refresh_delay_seconds))
+        self.sync_pacing_seconds = (
+            max(0.0, float(sync_pacing_seconds))
+            if sync_pacing_seconds is not None
+            else (0.0 if self.background_refresh_delay_seconds == 0 else 5.0)
+        )
         self._refresh_task: asyncio.Task[str] | None = None
         self._last_refresh_result: str | None = None
         self._auto_sync_task: asyncio.Task[None] | None = None
         self._cache_task: asyncio.Task[None] | None = None
         self._identity_revision = None
+        self._warmed_cache_signature = None
         self._embedding_generations = {}
         self._embedding_inputs = {}
         self._input_locks = {}
@@ -538,21 +545,71 @@ class BotCatalogClient:
             self.logger.error(f"后台更新 {gc} 乐曲数据失败，继续使用本地数据: {e}")
             return False
 
+    async def _discover_generic_games_for_sync(self) -> list[str] | None:
+        arcade_songs = getattr(self.service, "arcade_songs", None)
+        sites_fn = getattr(arcade_songs, "sites", None)
+        if not callable(sites_fn):
+            return None
+        try:
+            sites = await sites_fn(force_refresh=True)
+        except Exception as exc:
+            self.logger.warning(f"获取 arcade-songs 站点列表失败，将回退整批同步: {exc}")
+            return None
+        if not isinstance(sites, list):
+            return None
+        return list(
+            dict.fromkeys(
+                code
+                for site in sites
+                if isinstance(site, dict)
+                and not site.get("isHidden")
+                and isinstance(code := site.get("gameCode"), str)
+                and 0 < len(code) <= 32
+                and code == code.strip().lower()
+                and code not in {"maimai", "chunithm"}
+            )
+        )
+
     async def sync_song_data_from_remote(self) -> str:
         adapters = self._domain_adapters()
-        results = await asyncio.gather(*(self._sync_adapter_from_remote(adapter) for adapter in adapters))
+        pacing = max(0.0, float(getattr(self, "sync_pacing_seconds", 5.0)))
+        results: list[bool] = []
+        succeeded: list[str] = []
+        failed: list[str] = []
 
-        succeeded = [adapter.display_name for adapter, ok in zip(adapters, results, strict=True) if ok]
-        failed = [adapter.display_name for adapter, ok in zip(adapters, results, strict=True) if not ok]
+        for idx, adapter in enumerate(adapters):
+            ok = await self._sync_adapter_from_remote(adapter)
+            results.append(ok)
+            (succeeded if ok else failed).append(adapter.display_name)
+            if pacing > 0 and (idx < len(adapters) - 1 or self.aliases_enabled):
+                await asyncio.sleep(pacing)
+
         if self.aliases_enabled:
-            try:
-                reports = await self.service.prepare_catalogs(force_refresh=True)
-                succeeded.extend(reports)
-                results.extend(True for _ in reports)
-            except Exception as exc:
-                self.logger.warning(f"通用街机曲库同步部分失败，继续使用已发布数据: {exc}")
-                failed.append("arcade-songs")
-                results.append(False)
+            generic_games = await self._discover_generic_games_for_sync()
+            if generic_games is None:
+                try:
+                    reports = await self.service.prepare_catalogs(force_refresh=True)
+                    succeeded.extend(reports)
+                    results.extend(True for _ in reports)
+                except Exception as exc:
+                    self.logger.warning(f"通用街机曲库同步部分失败，继续使用已发布数据: {exc}")
+                    failed.append("arcade-songs")
+                    results.append(False)
+            else:
+                generic_failed: list[str] = []
+                for idx, game in enumerate(generic_games):
+                    try:
+                        reports = await self.service.prepare_catalogs([game], force_refresh=True)
+                        succeeded.extend(reports or [game])
+                        results.append(True)
+                    except Exception as exc:
+                        self.logger.warning(f"通用街机曲库 [{game}] 同步失败，继续处理其余游戏: {exc}")
+                        generic_failed.append(game)
+                        results.append(False)
+                    if pacing > 0 and idx < len(generic_games) - 1:
+                        await asyncio.sleep(pacing)
+                if generic_failed:
+                    failed.append(f"arcade-songs({', '.join(generic_failed)})")
         ok_count = sum(1 for ok in results if ok)
         if ok_count == len(results):
             self.logger.info("全部乐曲数据后台同步完成")
@@ -620,10 +677,22 @@ class BotCatalogClient:
             return True, "已加载本地数据库曲库索引：" + "，".join(loaded_games)
         return False, "本地数据库暂无可用曲库索引"
 
-    async def refresh_song_data(self, *, manual: bool = False) -> tuple[bool, str]:
+    async def refresh_song_data(
+        self,
+        *,
+        manual: bool = False,
+        defer_if_local_available: bool = False,
+    ) -> tuple[bool, str]:
         local_available, local_msg = await self.load_song_data_from_db()
         if self._cache_task is None or self._cache_task.done():
-            self._cache_task = asyncio.create_task(self._cache_refresh_loop())
+            initial_delay = (
+                15.0 if (defer_if_local_available and not manual and local_available) else 0.0
+            )
+            self._cache_task = asyncio.create_task(
+                self._cache_refresh_loop(initial_delay=initial_delay)
+            )
+        if defer_if_local_available and not manual and local_available:
+            return local_available, f"{local_msg}；已延后至定时任务执行远程同步"
         started = self.start_background_refresh()
         if manual:
             self.start_auto_sync()
@@ -634,34 +703,46 @@ class BotCatalogClient:
 
     async def _refresh_search_caches(self) -> None:
         revision = await self.get_revision()
+        games = sorted(
+            await GameSong.filter(active=True).distinct().values_list('game_code', flat=True)
+            if self.aliases_enabled
+            else [a.game_code for a in self._domain_adapters()]
+        )
+        identities = getattr(self.service, "identities", None)
+        generation = (getattr(identities, "_db", None), revision, embedding_endpoint(), embedding_model())
+        cache_signature = (generation, tuple(games), embedding_enabled())
+        if self._warmed_cache_signature == cache_signature:
+            return
         if self.aliases_enabled and self._identity_revision != revision:
             first = await GameSong.filter(active=True).only('title').first()
             if first is not None:
                 await self.data.aliases.search_all(first.title)
             self._identity_revision = revision
-        games = (await GameSong.filter(active=True).distinct().values_list('game_code', flat=True)
-                 if self.aliases_enabled else [a.game_code for a in self._domain_adapters()])
-        identities = getattr(self.service, "identities", None)
-        generation = (getattr(identities, "_db", None), revision, embedding_endpoint(), embedding_model())
-        for game in sorted(games):
+        all_ok = True
+        for idx, game in enumerate(games):
             try:
                 search = identities.text_search if self.aliases_enabled else self.search
                 await search._warm_search_index(game)
             except Exception as exc:
+                all_ok = False
                 self.logger.warning(f'[{game}] 后台文本索引更新失败，稍后重试: {exc}')
-            if not embedding_enabled():
-                continue
-            if self._embedding_generations.get(game) == generation:
-                continue
-            try:
-                result = await self.rebuild_search_embeddings(game)
-                if await self.get_revision() == revision:
-                    self._embedding_generations[game] = generation
-                self.logger.info(f"[{game}] 后台 embedding 缓存更新完成：{result['songs']} 首")
-            except Exception as exc:
-                self.logger.warning(f'[{game}] 后台 embedding 更新失败，稍后重试: {exc}')
+            if embedding_enabled() and self._embedding_generations.get(game) != generation:
+                try:
+                    result = await self.rebuild_search_embeddings(game)
+                    if await self.get_revision() == revision:
+                        self._embedding_generations[game] = generation
+                    self.logger.info(f"[{game}] 后台 embedding 缓存更新完成：{result['songs']} 首")
+                except Exception as exc:
+                    all_ok = False
+                    self.logger.warning(f'[{game}] 后台 embedding 更新失败，稍后重试: {exc}')
+            if idx < len(games) - 1:
+                await asyncio.sleep(0.1)
+        if all_ok and await self.get_revision() == revision:
+            self._warmed_cache_signature = cache_signature
 
-    async def _cache_refresh_loop(self) -> None:
+    async def _cache_refresh_loop(self, *, initial_delay: float = 0.0) -> None:
+        if initial_delay > 0:
+            await asyncio.sleep(initial_delay)
         while True:
             try:
                 await self._refresh_search_caches()

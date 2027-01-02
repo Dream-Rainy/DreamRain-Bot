@@ -125,13 +125,48 @@ def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
                 fp.write("\n")
         os.replace(temp_name, path)
         _ROWS_CACHE.pop(str(path.resolve()), None)
+        _STATUS_CACHE.pop(str(path.resolve()), None)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
 
 
+_STATUS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
+
+
+def _status_fingerprint(target: Path) -> tuple[tuple[str, int, int], ...]:
+    files: list[tuple[str, int, int]] = []
+    parent = target.parent
+    if parent.exists():
+        for binary in sorted(parent.glob(f"{target.stem}.*.npz")):
+            try:
+                st = binary.stat()
+            except OSError:
+                continue
+            files.append((binary.name, st.st_mtime_ns, st.st_size))
+    if target.exists():
+        try:
+            st = target.stat()
+            files.append((target.name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    return tuple(files)
+
+
 def embedding_status(path: Path | None = None) -> dict[str, Any]:
     target = path or embedding_path()
+    cache_key = str(target.resolve())
+    fingerprint = _status_fingerprint(target)
+    cached = _STATUS_CACHE.get(cache_key)
+    if cached is not None and cached[0] == fingerprint:
+        payload = cached[1]
+        return {
+            "path": payload["path"],
+            "exists": payload["exists"],
+            "songs": dict(payload["songs"]),
+            "models": list(payload["models"]),
+        }
+
     counts: dict[str, int] = defaultdict(int)
     models: set[str] = set()
     # Read metadata only; status must not allocate the vector matrices.
@@ -154,12 +189,22 @@ def embedding_status(path: Path | None = None) -> dict[str, Any]:
         counts[str(row.get("game") or "")] += 1
         if row.get("model"):
             models.add(str(row["model"]))
-    return {
+    result = {
         "path": str(target),
         "exists": target.exists() or bool(counts),
         "songs": dict(sorted(counts.items())),
         "models": sorted(models),
     }
+    _STATUS_CACHE[cache_key] = (
+        fingerprint,
+        {
+            "path": result["path"],
+            "exists": result["exists"],
+            "songs": dict(result["songs"]),
+            "models": list(result["models"]),
+        },
+    )
+    return result
 
 
 def _unit_vector(vector):

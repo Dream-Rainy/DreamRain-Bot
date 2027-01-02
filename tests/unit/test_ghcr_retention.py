@@ -305,3 +305,47 @@ def test_should_keep_layer_probe_as_head_and_strip_credentials_on_redirect(regis
     plan = json.loads(capsys.readouterr().out)
     assert plan["keep_releases"] == [digest(8)]
     assert registry.redirected_requests == [("HEAD", None)]
+
+
+def test_should_keep_pr_previews_separate_from_formal_releases_and_expire_superseded_pr_commits(registry, capsys):
+    # Arrange 4 formal releases, 4 active PR previews, and a superseded PR commit tag.
+    registry.pages = [[
+        version(20, "pr-14", "pr-14-sha-new"),
+        version(19, "pr-13", "pr-13-sha-aaa"),
+        version(18, "pr-12", "pr-12-sha-aaa"),
+        version(17, "pr-14-sha-old"),
+        version(16, "pr-11", "pr-11-sha-aaa"),
+        version(15, "master-010101", "sha-r3"),
+        version(14, "1.2.3", "sha-r2"),
+        version(13, "1.2.2", "sha-r1"),
+        version(12, "1.2.1", "sha-r0"),
+        version(11, "latest"),
+    ]]
+
+    # Act
+    ghcr_retention.main(["--repository", REPOSITORY, "--published-digest", digest(20)])
+
+    # Assert formal releases keep their own 3 + floating, while PR previews keep 3 active pr-<n> digests.
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["keep_releases"] == [digest(value) for value in (11, 13, 14, 15, 18, 19, 20)]
+    assert [row["id"] for row in plan["delete"]] == [12, 16, 17]
+
+
+def test_should_treat_version_with_both_pr_and_formal_tags_as_formal_release(registry, capsys):
+    # Arrange a digest carrying both a PR tag and a formal master tag alongside older releases.
+    registry.pages = [[
+        version(10, "pr-5", "pr-5-sha-aaa"),
+        version(9, "pr-4", "master"),
+        version(8, "1.1.0"),
+        version(7, "1.0.0"),
+        version(6, "0.9.0"),
+    ]]
+
+    # Act
+    ghcr_retention.main(["--repository", REPOSITORY, "--published-digest", digest(9)])
+
+    # Assert the dual-tagged digest counts as formal (and floating) without expiring the active PR preview.
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["keep_releases"] == [digest(value) for value in (7, 8, 9, 10)]
+    assert [row["id"] for row in plan["delete"]] == [6]
+

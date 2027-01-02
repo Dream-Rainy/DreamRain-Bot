@@ -24,6 +24,7 @@ CORE_LOCAL_PLUGINS = {
 KNOWN_ORM_REVISIONS = {
     "e828532300c4",
     "c5e8b2d4a901",
+    "a1b2c3d4e5f6",
 }
 
 

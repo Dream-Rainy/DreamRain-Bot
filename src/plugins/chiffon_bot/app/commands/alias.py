@@ -11,10 +11,12 @@ from arcade_helper.core.errors import ArcadeHelperError
 from arcade_helper.aliases import AliasCandidate
 from arcade_helper.storage.tortoise.catalog_models import GameSong
 from nonebot.adapters import Bot, Event, Message
+from nonebot.adapters.qq import GroupMessageCreateEvent
 from nonebot.params import CommandArg
 from nonebot.permission import Permission
 from src.plugin_routing import register_feature
 from src.qq_identity import arcade_actor_write
+from src.qq_markdown import HelpItem, markdown_command_action, markdown_text, render_help_markdown
 from src.plugins.platform_adapter.context import get_message_id
 from nonebot import logger
 from tortoise.exceptions import DoesNotExist
@@ -50,6 +52,40 @@ _ADMIN_HELP = (
 )
 
 
+def _user_alias_help_markdown(*, group: bool) -> str:
+    return render_help_markdown(
+        "别名查询与投稿帮助",
+        [
+            HelpItem("/arcade.alias ", "查询指定游戏歌曲的有效别名", label="/arcade.alias <游戏> <歌曲ID或名称>"),
+            HelpItem("/arcade.alias add ", "提交新别名（可指定游戏或跨作品共享）", label="/arcade.alias add [游戏] <曲名/ID> <新别名>"),
+            HelpItem("/arcade.alias request ", "查看别名请求状态", label="/arcade.alias request <请求ID>"),
+            HelpItem("/arcade.alias withdraw ", "撤回待审核的别名请求", label="/arcade.alias withdraw <请求ID> <版本>"),
+        ],
+        group=group,
+        footer="含空格的查询词请用引号包住，提交后等待管理员审核。",
+    )
+
+
+def _admin_alias_help_markdown(*, group: bool) -> str:
+    return render_help_markdown(
+        "管理员别名审核帮助",
+        [
+            HelpItem("/admin.alias pending", "查看待审核请求列表", auto_send=True),
+            HelpItem("/admin.alias show ", "查看请求详情与目标版本", label="/admin.alias show <请求ID>"),
+            HelpItem("/admin.alias approve ", "通过别名请求", label="/admin.alias approve <ID> <版本> <理由>"),
+            HelpItem("/admin.alias reject ", "驳回别名请求", label="/admin.alias reject <ID> <版本> <理由>"),
+            HelpItem("/admin.alias confirm ", "带目标版本确认审核", label="/admin.alias confirm <ID> <版本> <版本JSON> <理由>"),
+            HelpItem("/admin.alias block ", "屏蔽指定歌曲别名", label="/admin.alias block <游戏> <歌曲ID> <别名>"),
+            HelpItem("/admin.alias unblock ", "解除屏蔽别名", label="/admin.alias unblock <游戏> <歌曲ID> <别名>"),
+            HelpItem("/admin.alias candidates", "查看作品关联候选列表", auto_send=True),
+            HelpItem("/admin.alias sync ", "同步指定游戏曲库", label="/admin.alias sync <游戏>"),
+            HelpItem("/admin.alias imports ", "查看曲库导入记录", label="/admin.alias imports <游戏>"),
+        ],
+        group=group,
+        footer="高级维护命令（retract/replace/relink/decide/map/source）请参考纯文本用法或在管理后台操作。",
+    )
+
+
 def _detail_text(detail: dict) -> str:
     return (
         f"请求 #{detail['id']} v{detail['version']} {detail['status']} {detail['operation']}\n"
@@ -67,18 +103,46 @@ async def _alias_candidates(game: str, query: str) -> list[AliasCandidate]:
     return list((await lxns_client.catalog.search_all(query, game_code=game, allow_semantic=False)).candidates)
 
 
-async def alias_query_text(game: str, query: str) -> str:
+async def alias_query_response(
+    game: str,
+    query: str,
+    *,
+    group: bool = True,
+    alias_command: str | None = None,
+    reply_to: int | str | None = None,
+) -> BotResponse:
     with stage("alias.resolve"):
         results = await _alias_candidates(game, query)
     exact = [r for r in results if r.match_type.startswith("exact_")]
     choices = exact or results
     if not choices:
-        return f"未找到 {game} 歌曲；通用曲库须先由管理员 /admin.alias sync {game} 导入。"
+        return BotResponse(
+            text=f"未找到 {game} 歌曲；通用曲库须先由管理员 /admin.alias sync {game} 导入。",
+            reply_to=reply_to,
+        )
     if len(choices) != 1 or not exact:
         displayed = choices[:10]
         ids = await lxns_client.catalog.public_song_ids([(game, r.game_song_id) for r in displayed])
         lines = [f"[{ids[(game, r.game_song_id)]}] {r.title}" for r in displayed]
-        return "请使用明确的歌曲 ID 查询：\n" + "\n".join(lines)
+        cmd_prefix = alias_command or f"/arcade.alias {game}"
+        items = [
+            HelpItem(
+                f"{cmd_prefix} {ids[(game, r.game_song_id)]}",
+                label=f"[{ids[(game, r.game_song_id)]}] {r.title}",
+                auto_send=True,
+            )
+            for r in displayed
+        ]
+        markdown = render_help_markdown(
+            "请选择明确的歌曲 ID 查询别名",
+            items,
+            group=group,
+        )
+        return BotResponse(
+            text="请使用明确的歌曲 ID 查询：\n" + "\n".join(lines),
+            markdown=markdown,
+            reply_to=reply_to,
+        )
     song = choices[0]
     internal_id = song.game_song_id
     song_id = await lxns_client.catalog.public_song_id(game, internal_id)
@@ -89,16 +153,20 @@ async def alias_query_text(game: str, query: str) -> str:
     for item in evidence:
         if item['kind'] != 'alias':
             continue
-        group = groups.setdefault((item['alias_key'], item['scope']), {"text": item['text'], "sources": []})
-        if item['source_key'] not in group['sources']:
-            group['sources'].append(item['source_key'])
+        group_entry = groups.setdefault((item['alias_key'], item['scope']), {"text": item['text'], "sources": []})
+        if item['source_key'] not in group_entry['sources']:
+            group_entry['sources'].append(item['source_key'])
     lines.extend(
-        f"{group['text']} | {scope} | 来源 {'、'.join(group['sources'])}"
-        for (_, scope), group in groups.items()
+        f"{entry['text']} | {scope} | 来源 {'、'.join(entry['sources'])}"
+        for (_, scope), entry in groups.items()
     )
     if len(lines) == 1:
         lines.append("暂无有效别名")
-    return "\n".join(lines)
+    return BotResponse(text="\n".join(lines), reply_to=reply_to)
+
+
+async def alias_query_text(game: str, query: str) -> str:
+    return (await alias_query_response(game, query)).text or ""
 
 
 async def _submit(bot: Bot, event: Event, actor: int, operation: str, payload: dict, reason: str = "") -> str:
@@ -297,6 +365,78 @@ async def handle_alias_command(text: str, bot: Bot, event: Event, *, admin: bool
         return "别名服务暂不可用，请管理员检查日志后重试。"
 
 
+async def handle_alias_response(
+    text: str,
+    bot: Bot,
+    event: Event,
+    *,
+    admin: bool = False,
+) -> BotResponse:
+    group = isinstance(event, GroupMessageCreateEvent)
+    parts = text.strip().split()
+    if not parts:
+        return BotResponse(
+            text=_ADMIN_HELP if admin else _USER_HELP,
+            markdown=_admin_alias_help_markdown(group=group) if admin else _user_alias_help_markdown(group=group),
+        )
+    action = parts[0].lower()
+    if not admin and action not in {"add", "request", "withdraw"} and len(parts) >= 2:
+        game, query = text.strip().split(maxsplit=1)
+        return await alias_query_response(game.lower(), query, group=group)
+    if admin and action == "pending" and len(parts) <= 2:
+        try:
+            actor = await lxns_client.alias_actor(bot, event)
+            if not await alias_admin(bot, event):
+                return BotResponse(text="需要 SUPERUSER 权限")
+            page = await lxns_client.data.aliases.list_requests(
+                actor_id=actor,
+                after_id=int(parts[1]) if len(parts) == 2 else 0,
+                limit=20,
+                include_details=False,
+            )
+            lines = []
+            md_lines = ["## 待审核别名请求"]
+            for detail in page["items"]:
+                payload = detail["payload"]
+                targets = "、".join(f"[{s['game_code']}] {s['title']}" for s in detail["songs"]) or "来源记录"
+                alias_text = f" → {payload['text']}" if "text" in payload else ""
+                scope = {"work": "（跨游戏）", "game_song": "（仅此游戏）"}.get(payload.get("scope"), "")
+                operation = "" if detail["operation"] == "ADD_ALIAS" else f"{detail['operation']} "
+                summary = f"#{detail['id']} v{detail['version']} {operation}{targets}{alias_text}{scope}"
+                lines.append(summary)
+                action_link = markdown_command_action(
+                    f"/admin.alias show {detail['id']}",
+                    label=f"#{detail['id']} v{detail['version']}",
+                    group=group,
+                    auto_send=True,
+                )
+                md_lines.append(f"- {action_link} {markdown_text(f'{operation}{targets}{alias_text}{scope}')}")
+            if lines:
+                lines.append("\n详情：/admin.alias show <请求编号>")
+            if page["has_more"]:
+                next_cmd = f"/admin.alias pending {page['next_cursor']}"
+                lines.append(f"下一页：{next_cmd}")
+                md_lines.append(
+                    "- " + markdown_command_action(next_cmd, label=f"下一页（游标 {page['next_cursor']}）", group=group, auto_send=True)
+                )
+            if not lines:
+                return BotResponse(text="暂无可见的待审核请求")
+            return BotResponse(text="\n".join(lines), markdown="\n".join(md_lines))
+        except (ValueError, KeyError, ArcadeHelperError, DoesNotExist) as exc:
+            return BotResponse(text=f"别名操作失败：{exc}")
+        except Exception:
+            logger.exception("别名命令服务异常")
+            return BotResponse(text="别名服务暂不可用，请管理员检查日志后重试。")
+
+    result_text = await handle_alias_command(text, bot, event, admin=admin)
+    markdown = None
+    if result_text == _USER_HELP:
+        markdown = _user_alias_help_markdown(group=group)
+    elif result_text == _ADMIN_HELP:
+        markdown = _admin_alias_help_markdown(group=group)
+    return BotResponse(text=result_text, markdown=markdown)
+
+
 def register_alias_commands(arcade_group, admin_group) -> None:
     user_cmd = arcade_group.command("alias", force_whitespace=True)
     async def may_review(bot: Bot, event: Event):
@@ -308,8 +448,8 @@ def register_alias_commands(arcade_group, admin_group) -> None:
 
     @user_cmd.handle()
     async def _alias(bot: Bot, event: Event, args: Message = CommandArg()):
-        await finish_with(BotResponse(text=await handle_alias_command(args.extract_plain_text(), bot, event)))
+        await finish_with(await handle_alias_response(args.extract_plain_text(), bot, event))
 
     @admin_cmd.handle()
     async def _admin_alias(bot: Bot, event: Event, args: Message = CommandArg()):
-        await finish_with(BotResponse(text=await handle_alias_command(args.extract_plain_text(), bot, event, admin=True)))
+        await finish_with(await handle_alias_response(args.extract_plain_text(), bot, event, admin=True))

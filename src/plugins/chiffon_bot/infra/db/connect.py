@@ -82,4 +82,12 @@ async def init(*, db_url: str | None = None, db_settings: dict | None = None):
 
 
 async def close():
+    from tortoise.connection import connections
+
+    if not Tortoise._inited:
+        return
     await Tortoise.close_connections()
+    await Tortoise._reset_apps()
+    Tortoise._inited = False
+    if connections._db_config:
+        connections._db_config.clear()

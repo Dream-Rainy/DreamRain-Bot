@@ -28,7 +28,7 @@ _captcha_auto = config.priconne_captcha_auto
 _captcha_local = config.priconne_captcha_local
 _pending: dict[str, "ManualCaptchaRequest"] = {}
 _PERSONAL_VERIFICATION_HINT = (
-    "会战账号如需验证，请持有人在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
+    "会战账号如需验证，请持有人前往管理后台「个人工具 → 公主连结会战」提交验证码，或在处理本次登录的 Bot 好友私聊发送 /priconne.validate。"
 )
 
 

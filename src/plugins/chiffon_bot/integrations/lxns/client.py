@@ -5,8 +5,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from nonebot import get_plugin_config, logger
+from pydantic import BaseModel
 from nonebot.permission import SUPERUSER
 from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from arcade_helper.core.errors import AccountConflictError
@@ -132,11 +134,50 @@ class BoundAccountStore(TortoiseAccountStore):
             "account_key", "game_profile__maimai_friend_code")
 
 
+def resolve_default_oauth_redirect_uri(
+    *,
+    explicit_redirect_uri: str,
+    oauth_relay_url: str,
+    management_enabled: bool,
+    management_relay_url: str,
+) -> str:
+    """Resolve LXNS OAuth redirect_uri, falling back to management /callback when enabled."""
+    explicit = str(explicit_redirect_uri or "").strip()
+    if explicit:
+        return explicit
+    if str(oauth_relay_url or "").strip():
+        return ""
+    if not management_enabled:
+        return ""
+    parsed = urlsplit(str(management_relay_url or "").strip())
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return urlunsplit((parsed.scheme, parsed.netloc, "/callback", "", ""))
+    return ""
+
+
+class _ManagementOAuthFallbackConfig(BaseModel):
+    management_web_enabled: bool = False
+    management_web_relay_url: str = ""
+
+
 class BotLxnsClient:
     """Single bot-wired entrypoint for LXNS data, OAuth, SSE, and storage."""
 
     def __init__(self) -> None:
         self._config = get_plugin_config(Config)
+        try:
+            mgmt_cfg = get_plugin_config(_ManagementOAuthFallbackConfig)
+            mgmt_enabled = bool(mgmt_cfg.management_web_enabled)
+            mgmt_relay_url = str(mgmt_cfg.management_web_relay_url or "")
+        except Exception:
+            mgmt_enabled = False
+            mgmt_relay_url = ""
+        resolved_redirect_uri = resolve_default_oauth_redirect_uri(
+            explicit_redirect_uri=getattr(self._config, "lxns_oauth_redirect_uri", ""),
+            oauth_relay_url=getattr(self._config, "lxns_oauth_relay_url", ""),
+            management_enabled=mgmt_enabled,
+            management_relay_url=mgmt_relay_url,
+        )
         self.accounts = BoundAccountStore()
         self.songs = TortoiseSongStore(logger=logger)
         self.identities = TortoiseCatalogStore(enable_aliases=True)
@@ -150,7 +191,7 @@ class BotLxnsClient:
             logger=logger,
             lxns_client_id=getattr(self._config, "lxns_client_id", ""),
             lxns_client_secret=getattr(self._config, "lxns_client_secret", ""),
-            lxns_oauth_redirect_uri=getattr(self._config, "lxns_oauth_redirect_uri", ""),
+            lxns_oauth_redirect_uri=resolved_redirect_uri,
             lxns_oauth_scope=getattr(self._config, "lxns_oauth_scope", ""),
             lxns_oauth_state_ttl_seconds=getattr(self._config, "lxns_oauth_state_ttl_seconds", 600),
             lxns_oauth_relay_url=getattr(self._config, "lxns_oauth_relay_url", ""),

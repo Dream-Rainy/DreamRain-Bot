@@ -16,6 +16,8 @@ from src.qq_first_command import MEMBER_PROOF, clear_first_commands, first_comma
 from src.qq_mail import confirm_email, request_email
 from src.platform_identity import IdentityConflict
 from src.plugin_routing import register_feature
+from src.plugins.platform_adapter import send_rendered
+from src.qq_markdown import HelpItem, render_help_markdown
 
 __plugin_meta__ = PluginMetadata(
     name="OpenID 身份",
@@ -35,7 +37,7 @@ def _mentions(event):
 
 
 def _staff(bot, event):
-    if not links.official_superuser(bot, event):
+    if not (isinstance(event, C2CMessageCreateEvent) and links.official_superuser(bot, event)):
         raise links.BindingError("此操作需要当前应用的超管私聊。")
 
 
@@ -166,6 +168,50 @@ async def clear_pending_commands(bot: Bot):
 matcher = on_command("openid", priority=3, block=True)
 register_feature(matcher, "openid")
 
+def _openid_identity_markdown(who: links.OfficialIdentity, *, group: bool) -> str:
+    raw_lines = [f"AppID {who.app}"]
+    if who.group:
+        raw_lines += [f"group_openid {who.group}", f"member_openid {who.member}", "群绑定标识", who.room]
+    else:
+        raw_lines.append(f"user_openid {who.member}")
+    raw_lines += ["个人绑定标识", who.key]
+    actions = render_help_markdown(
+        "OpenID 快捷操作",
+        [
+            HelpItem("/openid uuid", "查看当前内部身份 UUID", auto_send=True),
+            HelpItem("/openid status", "查看当前账号与群绑定状态", auto_send=True),
+            HelpItem("/openid link ", "关联官方私聊和群成员身份（私聊发送）", label="/openid link <群内个人绑定标识>"),
+            HelpItem("/openid email ", "旧 Bot 已停用时通过 QQ 邮箱认领旧 QQ（私聊）", label="/openid email <旧QQ号>"),
+            HelpItem("/openid recover ", "申请人工核验认领旧 QQ", label="/openid recover <旧QQ号>"),
+            *(
+                [HelpItem("/openid group-request ", "申请人工核验绑定旧群（群管理员）", label="/openid group-request <旧群号>")]
+                if who.group
+                else []
+            ),
+        ],
+        group=group,
+        footer="认领旧 QQ：私聊旧 Bot 发 /openid bind <个人绑定标识>。",
+    )
+    return "\n".join(raw_lines) + "\n\n" + actions
+
+
+def _openid_usage_markdown(*, group: bool) -> str:
+    return render_help_markdown(
+        "OpenID 身份命令帮助",
+        [
+            HelpItem("/openid", "获取当前身份与绑定标识", auto_send=True),
+            HelpItem("/openid uuid", "查看当前内部身份 UUID", auto_send=True),
+            HelpItem("/openid status", "查看绑定与群路由状态", auto_send=True),
+            HelpItem("/openid link ", "关联官方私聊和群身份", label="/openid link <个人绑定标识>"),
+            HelpItem("/openid email ", "通过 QQ 邮箱验证认领旧 QQ", label="/openid email <旧QQ号>"),
+            HelpItem("/openid recover ", "申请人工核验旧 QQ", label="/openid recover <旧QQ号>"),
+            HelpItem("/openid group-request ", "申请人工核验旧群", label="/openid group-request <旧群号>"),
+        ],
+        group=group,
+        footer="旧群仍有旧 Bot 时，可在旧群发 /openid group-bind <群绑定标识>。",
+    )
+
+
 @matcher.handle()
 async def handle(bot: Bot, event: Event, args: Message = CommandArg()):
     parts = args.extract_plain_text().strip().split(maxsplit=1)
@@ -177,12 +223,21 @@ async def handle(bot: Bot, event: Event, args: Message = CommandArg()):
         return
     if isinstance(event, GroupMessageCreateEvent) and command == "group-bind":
         return
+    markdown: str | None = None
     try:
         result = await _execute(bot, event, command, parts[1].strip() if len(parts) > 1 else "")
+        if not command and isinstance(event, OFFICIAL):
+            who = links.OfficialIdentity.from_event(bot, event)
+            markdown = _openid_identity_markdown(who, group=isinstance(event, GroupMessageCreateEvent))
     except links.BindingError as exc:
         result = str(exc)
+        if isinstance(event, OFFICIAL) and result.startswith("发 /openid 获取标识"):
+            markdown = _openid_usage_markdown(group=isinstance(event, GroupMessageCreateEvent))
     except IdentityConflict as exc:
         result = f"{exc}。核对冲突后可在原会话发送 /openid uuid 重试。"
+    if markdown is not None:
+        await send_rendered(bot, event, plain_text=str(result), markdown=markdown)
+        await matcher.finish()
     with binding_reply(bot, event.group_id) if isinstance(event, GroupMessageEvent) else nullcontext():
         await matcher.finish(result)
 

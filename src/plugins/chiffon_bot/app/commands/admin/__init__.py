@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 
 from nonebot.adapters import Bot, Event, Message
-from nonebot.adapters.qq import C2CMessageCreateEvent
+from nonebot.adapters.qq import C2CMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.params import CommandArg
 
+from src.command_syntax import bare_command_matcher
 from src.plugin_adapters.context import BOT_ADMIN
 from src.plugin_routing import register_feature
+from src.plugins.platform_adapter import send_rendered
+from src.qq_markdown import HelpItem, render_help_markdown
 
 from ....integrations.lxns.client import lxns_client
 from ....infra.html_render import _clear_background_cache
@@ -43,6 +46,35 @@ def _search_help(*, official: bool = False) -> str:
         "/admin.search import <JSONL路径>\n"
         "/admin.search embedding status\n"
         "/admin.search embedding rebuild <game>"
+    )
+
+
+def _search_help_markdown(*, official: bool = False, group: bool = False) -> str:
+    if official:
+        return render_help_markdown(
+            "搜索诊断命令（只读）",
+            [
+                HelpItem("/admin.search pending", "查看待审核搜索候选", auto_send=True),
+                HelpItem("/admin.search show ", "查看搜索记录详情", label="/admin.search show <编号>"),
+                HelpItem("/admin.search embedding status", "查看 Embedding 缓存状态", auto_send=True),
+            ],
+            group=group,
+            intro="官方私聊只开放只读搜索诊断。",
+        )
+    return render_help_markdown(
+        "搜索审核与诊断命令",
+        [
+            HelpItem("/admin.search pending", "查看待审核搜索候选", auto_send=True),
+            HelpItem("/admin.search show ", "查看搜索记录详情", label="/admin.search show <编号>"),
+            HelpItem("/admin.search submit ", "将旧搜索记录转为新版待审请求", label="/admin.search submit <编号>"),
+            HelpItem("/admin.alias pending", "查看新版别名待审队列", auto_send=True),
+            HelpItem("/admin.alias show ", "查看别名请求详情", label="/admin.alias show <请求ID>"),
+            HelpItem("/admin.search export accepted", "导出已通过搜索候选", auto_send=True),
+            HelpItem("/admin.search import ", "导入 JSONL 候选文件", label="/admin.search import <JSONL路径>"),
+            HelpItem("/admin.search embedding status", "查看 Embedding 缓存状态", auto_send=True),
+            HelpItem("/admin.search embedding rebuild ", "重建指定游戏 Embedding 缓存", label="/admin.search embedding rebuild <game>"),
+        ],
+        group=group,
     )
 
 
@@ -109,6 +141,44 @@ def _format_embedding_status(*, local_details: bool = True) -> str:
 def register_admin_commands(admin_group) -> None:
     """Register cross-domain admin commands."""
 
+    help_cmd = admin_group.command("help", force_whitespace=True, permission=BOT_ADMIN)
+    bare_cmd = bare_command_matcher("admin", permission=BOT_ADMIN)
+    register_feature(help_cmd, "management", stateless=True)
+    register_feature(bare_cmd, "management", stateless=True)
+
+    async def _send_admin_help(bot: Bot, event: Event):
+        plain = (
+            "[admin] 管理员帮助\n"
+            "刷新曲库：/admin.update | /admin.update status\n"
+            "清理图片缓存：/admin.clean\n"
+            "搜索诊断：/admin.search pending | /admin.search embedding status\n"
+            "别名审核：/admin.alias pending | /admin.alias sync <游戏>\n"
+        )
+        markdown = render_help_markdown(
+            "管理员命令帮助",
+            [
+                HelpItem("/admin.update", "后台刷新音游曲库", auto_send=True),
+                HelpItem("/admin.update status", "查看曲库同步状态", auto_send=True),
+                HelpItem("/admin.clean", "清理图片与模板缓存", auto_send=True),
+                HelpItem("/admin.search pending", "查看待审核搜索候选", auto_send=True),
+                HelpItem("/admin.search embedding status", "查看 Embedding 缓存状态", auto_send=True),
+                HelpItem("/admin.alias pending", "查看待审别名队列", auto_send=True),
+                HelpItem("/admin.alias sync ", "同步指定音游曲库", label="/admin.alias sync <游戏>"),
+            ],
+            group=isinstance(event, GroupMessageCreateEvent),
+        )
+        await send_rendered(bot, event, plain_text=plain, markdown=markdown)
+
+    @help_cmd.handle()
+    async def _help(bot: Bot, event: Event):
+        await _send_admin_help(bot, event)
+        await help_cmd.finish()
+
+    @bare_cmd.handle()
+    async def _bare_help(bot: Bot, event: Event):
+        await _send_admin_help(bot, event)
+        await bare_cmd.finish()
+
     update_cmd = admin_group.command("update", force_whitespace=True, permission=BOT_ADMIN)
     register_feature(update_cmd, "management", stateless=True)
 
@@ -151,17 +221,32 @@ def register_admin_commands(admin_group) -> None:
     @search_cmd.handle()
     async def _search(bot: Bot, event: Event, args: Message = CommandArg()):
         official = isinstance(event, C2CMessageCreateEvent)
+        official_any = isinstance(event, (C2CMessageCreateEvent, GroupMessageCreateEvent))
+        group = isinstance(event, GroupMessageCreateEvent)
+
+        async def _finish_search_help(*, readonly: bool):
+            plain = _search_help(official=readonly)
+            if official_any:
+                await send_rendered(
+                    bot,
+                    event,
+                    plain_text=plain,
+                    markdown=_search_help_markdown(official=readonly, group=group),
+                )
+                await search_cmd.finish()
+            await search_cmd.finish(plain)
+
         text = args.extract_plain_text().strip()
         parts = text.split()
         if not parts:
-            await search_cmd.finish(_search_help(official=official))
+            await _finish_search_help(readonly=official)
 
         action = parts[0].lower()
         if official and not (
             action in {"pending", "show"}
             or (action == "embedding" and [part.lower() for part in parts[1:]] in ([], ["status"]))
         ):
-            await search_cmd.finish(_search_help(official=True))
+            await _finish_search_help(readonly=True)
         try:
             if action == "pending":
                 limit = _parse_limit(parts[1] if len(parts) > 1 else None)
@@ -251,4 +336,4 @@ def register_admin_commands(admin_group) -> None:
         except ValueError as exc:
             await search_cmd.finish(str(exc))
 
-        await search_cmd.finish(_search_help(official=official))
+        await _finish_search_help(readonly=official)

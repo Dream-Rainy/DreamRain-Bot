@@ -449,12 +449,17 @@ def daily_data(records, config, now, period=None, status_hint=""):
     records = [row for row in records if max(int(start.timestamp()), period.start if period else 0)
                <= row["time"] < min(now + 1, period.end if period else now + 1)]
     players = daily_members(records, roster)
+    records_by_member = defaultdict(list)
+    for row in records:
+        records_by_member[str(row["pcrid"])].append(row)
     names = Counter(player["name"] for player in players)
     groups = defaultdict(list)
+    player_details = []
     marked = False
     for player in players:
         bounds = player["knife_bounds"]
-        if player["pcrid"] not in roster:
+        in_roster = player["pcrid"] in roster
+        if not in_roster:
             group = "名册外"
         elif player["latest"] is None:
             group = "暂无记录"
@@ -464,13 +469,80 @@ def daily_data(records, config, now, period=None, status_hint=""):
             group = bounds
         else:
             group = player["knife"]
-        name = player["name"] or "未命名"
-        if names[player["name"]] > 1:
-            name += f" ({player['pcrid']})"
-        if player["pending"] or player["knife_pending"] or group == "待核验":
+        base_name = player["name"] or "未命名"
+        display_name = f"{base_name} ({player['pcrid']})" if names[player["name"]] > 1 else base_name
+        name = display_name
+        has_pending = bool(player["pending"] or player["knife_pending"] or group == "待核验")
+        if has_pending:
             name += " *"
             marked = True
         groups[group].append(name)
+
+        member_rows = sorted(
+            records_by_member.get(player["pcrid"], ()),
+            key=lambda r: (r.get("time", 0), r.get("id", 0)),
+        )
+        attacks = []
+        for row in member_rows:
+            boss_raw = row.get("boss")
+            try:
+                boss_num = int(boss_raw) if boss_raw is not None and str(boss_raw).strip() else None
+            except (TypeError, ValueError):
+                boss_num = None
+            time_val = int(row.get("time") or 0)
+            damage_val = int(row.get("damage") or 0)
+            eff_raw = row.get("effective_damage")
+            eff_val = int(eff_raw) if eff_raw is not None else None
+            remain_raw = row.get("remain_time")
+            if remain_raw is None:
+                remain_raw = row.get("tail_seconds")
+            attacks.append(
+                {
+                    "id": row.get("id"),
+                    "boss": boss_num,
+                    "lap": int(row.get("lap") or 0),
+                    "flag": row.get("flag"),
+                    "damage": damage_val,
+                    "effective_damage": eff_val,
+                    "killed": bool(row.get("killed") if "killed" in row else row.get("kill", False)),
+                    "remain_time": int(remain_raw) if remain_raw is not None else None,
+                    "time": time_val,
+                    "time_text": datetime.fromtimestamp(time_val, GAME_TZ).strftime("%H:%M") if time_val else "",
+                    "pending": bool(uncertain(row)),
+                }
+            )
+        if player["latest"] is None:
+            knife_label = "暂无记录"
+        elif bounds is None or bounds[1] > 3:
+            knife_label = "待核验"
+        elif player["knife_pending"]:
+            knife_label = format_knife_count(bounds)
+        else:
+            knife_label = f"{player['knife']:g}刀"
+        status_group = format_knife_count(group) if isinstance(group, tuple) else (
+            f"{group:g}刀" if isinstance(group, (int, float)) else str(group)
+        )
+        player_details.append(
+            {
+                "pcrid": player["pcrid"],
+                "name": display_name,
+                "in_roster": in_roster,
+                "knife": player["knife"],
+                "knife_bounds": list(bounds) if bounds is not None else None,
+                "knife_label": knife_label,
+                "remaining": player["remaining"],
+                "status_group": status_group,
+                "full": player["full"],
+                "tail": player["tail"],
+                "comp": player["comp"],
+                "pending": int(player["pending"]),
+                "knife_pending": bool(player["knife_pending"]),
+                "bosses": sorted({a["boss"] for a in attacks if a["boss"] is not None}),
+                "total_damage": sum(a["damage"] for a in attacks),
+                "attacks": attacks,
+                "notes": list(player["notes"]),
+            }
+        )
     rows = []
     ranges = sorted((group for group in groups if isinstance(group, tuple)), reverse=True)
     for value, label, color in [(3, "3刀", "#10A976"), (2.5, "2.5刀", "#0DACA5"),
@@ -499,7 +571,8 @@ def daily_data(records, config, now, period=None, status_hint=""):
     if marked:
         note = (note + " * 存在待核验信息，逐刀结果见个人战报。").strip()
     return dict(title="今日出刀分布", metadata=metadata, cards=[], sections=[
-        ("", ["刀数", "成员", "人数"], rows or [["—", "暂无名册与战绩", 0]], [180, 1060, 120])], note=note)
+        ("", ["刀数", "成员", "人数"], rows or [["—", "暂无名册与战绩", 0]], [180, 1060, 120])],
+        players=player_details, note=note)
 
 
 def daily_report(records, config, now, period=None, status_hint=""):

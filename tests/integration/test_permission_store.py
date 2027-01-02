@@ -188,3 +188,37 @@ async def test_should_keep_the_serving_v3_file_and_rejected_v4_edits_intact(perm
     assert source.read_text() == legacy
     assert json.loads(exported.read_text()) == first
     assert json.loads((tmp_path / "permissions.v4.current.json").read_text())["plugins"] == {}
+
+
+async def test_should_manage_and_merge_subject_capabilities_without_polluting_v4_snapshot(permissions):
+    from src.platform_identity import ProviderKey, merge_verified, resolve
+
+    store, sessions = permissions
+    old_key = ProviderKey("user", "qq", '["app1","c2c"]', "0123456789ABCDEF0123456789ABCDEF")
+    new_key = ProviderKey.onebot("user", 1001)
+
+    # Arrange
+    async with sessions.begin() as db:
+        source = await resolve(db, old_key)
+        target = await resolve(db, new_key)
+        await store.set_capability(db, " Tournament.Admin ", source, enabled=True)
+        snap = await store.snapshot(db)
+
+    # Assert snapshot stays v4-compatible and capability persists across reload_v4.
+    assert snap["plugins"] == {}
+    async with sessions.begin() as db:
+        await store.reload_v4(db, snap)
+        assert await store.has_capability(db, "tournament.admin", source) is True
+        assert await store.list_capabilities(db, "tournament.admin") == {"tournament.admin": [source]}
+
+    # Act: merge source into target, then verify blacklist overrides and revoke clears.
+    async with sessions.begin() as db:
+        assert await merge_verified(db, old_key, new_key) == target
+        assert await store.has_capability(db, "tournament.admin", target) is True
+        await store.set_rule(db, "blacklist", target, enabled=True)
+        assert await store.has_capability(db, "tournament.admin", target) is False
+        await store.set_rule(db, "blacklist", target, enabled=False)
+        await store.set_capability(db, "tournament.admin", target, enabled=False)
+        assert await store.has_capability(db, "tournament.admin", target) is False
+        assert await store.list_capabilities(db) == {}
+
